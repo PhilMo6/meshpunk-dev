@@ -2328,11 +2328,16 @@ size_t elf_fwrite(const void* src, size_t size, size_t nmemb, FILE* f) {
 // calls per frame, so both operations must be O(1). The previous linear
 // array degraded to a full-table scan per free() once it filled, and
 // printed a warning per allocation — both visibly dragged the frame rate.
-#define MOD_ALLOC_HASH_SIZE 65536              // power of 2, 256KB PSRAM
-#define MOD_ALLOC_MAX_LIVE  (MOD_ALLOC_HASH_SIZE / 2)
+// The table starts at MOD_ALLOC_HASH_MIN entries and doubles once its live
+// entries fill half of it, up to MOD_ALLOC_HASH_MAX, so a module that makes
+// few allocations keeps that PSRAM.
+#define MOD_ALLOC_HASH_MIN  1024               // power of 2, 4KB PSRAM
+#define MOD_ALLOC_HASH_MAX  65536              // power of 2, 256KB PSRAM
+#define MOD_ALLOC_MAX_LIVE  (MOD_ALLOC_HASH_MAX / 2)
 #define MOD_ALLOC_TOMB      ((void*)1)
 
 static void**   s_mod_allocs = nullptr;        // hash table, lazily allocated
+static uint32_t s_mod_alloc_cap = 0;           // its size in entries, a power of 2
 static int      s_mod_alloc_count = 0;         // live entries
 static uint32_t s_mod_alloc_occupied = 0;      // live + tombstones
 static bool     s_mod_tracking = false;
@@ -2343,7 +2348,7 @@ static inline uint32_t mod_hash(void* p) {
     x ^= x >> 16; x *= 0x7feb352d;
     x ^= x >> 15; x *= 0x846ca68b;
     x ^= x >> 16;
-    return x & (MOD_ALLOC_HASH_SIZE - 1);
+    return x & (s_mod_alloc_cap - 1);
 }
 
 static void mod_track_insert(void* ptr) {
@@ -2363,46 +2368,44 @@ static void mod_track_insert(void* ptr) {
         }
         if (v == MOD_ALLOC_TOMB && first_tomb == UINT32_MAX) first_tomb = i;
         if (v == ptr) return;                     // already tracked
-        i = (i + 1) & (MOD_ALLOC_HASH_SIZE - 1);
+        i = (i + 1) & (s_mod_alloc_cap - 1);
     }
 }
 
-// Tombstones eventually exhaust the NULL slots probes terminate on;
-// rebuild when 3/4 of the table is live+tomb (live alone is capped at 1/2).
-static void mod_track_rebuild(void) {
-    if (s_mod_alloc_count == 0) {   // all tombstones — just wipe
-        memset(s_mod_allocs, 0, MOD_ALLOC_HASH_SIZE * sizeof(void*));
-        s_mod_alloc_occupied = 0;
-        return;
-    }
-    void** live = (void**)heap_caps_malloc(
-        (size_t)s_mod_alloc_count * sizeof(void*), MALLOC_CAP_SPIRAM);
-    if (!live) {            // can't rebuild — stop tracking rather than risk
+// Rehash the live entries into a fresh table of `cap` entries. The same size
+// clears the tombstones, which eventually exhaust the NULL slots probes
+// terminate on; twice the size makes room for more live entries.
+static void mod_track_resize(uint32_t cap) {
+    void** t = (void**)heap_caps_calloc(cap, sizeof(void*), MALLOC_CAP_SPIRAM);
+    if (!t) {               // can't rehash — stop tracking rather than risk
         s_mod_tracking = false;  // unterminated probe loops
-        printf("[elf_host] WARNING: alloc tracker rebuild failed, tracking disabled\n");
+        printf("[elf_host] WARNING: alloc tracker resize to %u entries failed, tracking disabled\n",
+               (unsigned)cap);
         return;
     }
-    int n = 0;
-    for (uint32_t i = 0; i < MOD_ALLOC_HASH_SIZE; i++) {
-        void* v = s_mod_allocs[i];
-        if (v && v != MOD_ALLOC_TOMB) live[n++] = v;
-    }
-    memset(s_mod_allocs, 0, MOD_ALLOC_HASH_SIZE * sizeof(void*));
+    void** old = s_mod_allocs;
+    const uint32_t old_cap = s_mod_alloc_cap;
+    s_mod_allocs = t;
+    s_mod_alloc_cap = cap;
     s_mod_alloc_count = 0;
     s_mod_alloc_occupied = 0;
-    for (int i = 0; i < n; i++) mod_track_insert(live[i]);
-    heap_caps_free(live);
+    for (uint32_t i = 0; i < old_cap; i++) {
+        void* v = old[i];
+        if (v && v != MOD_ALLOC_TOMB) mod_track_insert(v);
+    }
+    heap_caps_free(old);
 }
 
 static void mod_track(void* ptr) {
     if (!s_mod_tracking || !ptr) return;
     if (!s_mod_allocs) {
         s_mod_allocs = (void**)heap_caps_calloc(
-            MOD_ALLOC_HASH_SIZE, sizeof(void*), MALLOC_CAP_SPIRAM);
+            MOD_ALLOC_HASH_MIN, sizeof(void*), MALLOC_CAP_SPIRAM);
         if (!s_mod_allocs) {
             printf("[elf_host] WARNING: can't allocate alloc tracker\n");
             return;
         }
+        s_mod_alloc_cap = MOD_ALLOC_HASH_MIN;
     }
     if (s_mod_alloc_count >= MOD_ALLOC_MAX_LIVE) {
         if (!s_mod_track_warned) {
@@ -2412,8 +2415,12 @@ static void mod_track(void* ptr) {
         }
         return;
     }
-    if (s_mod_alloc_occupied > (MOD_ALLOC_HASH_SIZE / 4) * 3) {
-        mod_track_rebuild();
+    // Rehash when 3/4 of the table is live+tomb: at twice the size once the
+    // live entries fill half of it (live is capped at MOD_ALLOC_MAX_LIVE).
+    if (s_mod_alloc_occupied > (s_mod_alloc_cap / 4) * 3) {
+        uint32_t cap = s_mod_alloc_cap;
+        if ((uint32_t)s_mod_alloc_count >= cap / 2 && cap < MOD_ALLOC_HASH_MAX) cap *= 2;
+        mod_track_resize(cap);
         if (!s_mod_tracking) return;
     }
     mod_track_insert(ptr);
@@ -2430,14 +2437,14 @@ static void mod_untrack(void* ptr) {
             s_mod_alloc_count--;
             return;
         }
-        i = (i + 1) & (MOD_ALLOC_HASH_SIZE - 1);
+        i = (i + 1) & (s_mod_alloc_cap - 1);
     }
 }
 
 static void mod_free_tracked() {
     int n = s_mod_alloc_count;
     if (s_mod_allocs) {
-        for (uint32_t i = 0; i < MOD_ALLOC_HASH_SIZE; i++) {
+        for (uint32_t i = 0; i < s_mod_alloc_cap; i++) {
             void* v = s_mod_allocs[i];
             if (v && v != MOD_ALLOC_TOMB)
                 heap_caps_free(v);
@@ -2445,6 +2452,7 @@ static void mod_free_tracked() {
         heap_caps_free(s_mod_allocs);
         s_mod_allocs = nullptr;
     }
+    s_mod_alloc_cap = 0;
     s_mod_alloc_count = 0;
     s_mod_alloc_occupied = 0;
     s_mod_tracking = false;
