@@ -597,6 +597,27 @@
 //                  scratch buffers (384 KB of PSRAM) at its first fetch and
 //                  frees them when it ends; `_tile_fetch_close()` ends it.
 //                  A fetch that finds no block for them reports stage "oom".
+//                  ALSO this level, ELF launches: a launcher's -stackkb N
+//                  (4..64) is the module task's stack exactly, with no
+//                  step-down (level 8 made it a ceiling over 16..64);
+//                  without -stackkb the stack is the first of 64/48/32 KB
+//                  that fits. The stack, the task's control block and the
+//                  8 KB I/O bounce buffer are taken before the module is
+//                  loaded (the task is created on them), so the optional
+//                  copy of a module's hot code into internal RAM takes only
+//                  what is left; a launch that finds no room for them fails
+//                  before the load (bell notice). `_elf_launch_fits(path,
+//                  args...) -> fits, need_kb, largest_kb, ble_running` (the
+//                  arguments of _launch_elf) tries that internal RAM and
+//                  frees it again. `_ble_launch_pause(on)` stops the
+//                  Bluetooth companion for the next module run, its saved
+//                  setting unchanged, and returns whether it was running;
+//                  the firmware starts it again when the run is over, and
+//                  `_ble_launch_pause(false)` starts it now and returns
+//                  whether it runs. lib/elflaunch does the check, offers to
+//                  turn Bluetooth off, and launches. A launcher on older
+//                  firmware gets the 64/48/32 KB ladder for an N under 16.
+//                  No ELF host_export.
 #define MESHPUNK_FW_API 16
 
 // BLE companion protocol identity (reported in the DEVICE_INFO frame — see

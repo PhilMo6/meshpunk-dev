@@ -2848,11 +2848,35 @@ static const elf_symbol_t host_exports[] = {
 
 // Module task stack. Internal RAM, not PSRAM: a task stack must stay
 // accessible while the cache is disabled (e.g. during flash writes) and the
-// module does file I/O. We try 64KB first for maximum headroom, falling back
-// to 48KB or 32KB if not enough contiguous internal RAM is available.
-// A launcher's "-stackkb N" caps this ladder at N (elf_host_run_pending).
-// (ESP-IDF stack sizes are in bytes — StackType_t is 1 byte.)
+// module does file I/O. A launcher's "-stackkb N" (ELF_STACKKB_MIN..MAX)
+// makes it exactly N KB; without one it is the first of 64/48/32 KB that
+// fits. (ESP-IDF stack sizes are in bytes — StackType_t is 1 byte.)
 static const uint32_t ELF_TASK_STACK_CANDIDATES[] = { 64*1024, 48*1024, 32*1024 };
+#define ELF_TASK_STACK_MIN_RUNG \
+    ELF_TASK_STACK_CANDIDATES[sizeof(ELF_TASK_STACK_CANDIDATES) / sizeof(ELF_TASK_STACK_CANDIDATES[0]) - 1]
+#define ELF_STACKKB_MIN 4
+#define ELF_STACKKB_MAX 64
+
+// The launch's "-stackkb N" in bytes; 0 when it has none or N is out of range.
+static uint32_t launch_stack_request(int argc, const char* const* argv) {
+    for (int i = 0; i < argc - 1; i++) {
+        if (strcmp(argv[i], "-stackkb") == 0) {
+            const int kb = atoi(argv[i + 1]);
+            if (kb >= ELF_STACKKB_MIN && kb <= ELF_STACKKB_MAX) return (uint32_t)kb * 1024;
+        }
+    }
+    return 0;
+}
+
+// The bell text of a launch that found no internal RAM for its task.
+static void launch_ram_msg(char* msg, size_t cap, const char* base) {
+    snprintf(msg, cap,
+             "App launch failed: not enough free RAM for %s "
+             "(largest block %uKB). Restart and try again; if it keeps "
+             "failing see Read Me > Freeing up RAM.",
+             base,
+             (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
+}
 
 struct elf_run_ctx {
     elf_module_t*     mod;
@@ -2998,7 +3022,9 @@ static void elf_run_task(void* param) {
                   ctx->result, (unsigned)uxTaskGetStackHighWaterMark(NULL));
     s_elf_run_task = nullptr;
     xSemaphoreGive(ctx->done);
-    vTaskDelete(NULL);
+    // elf_host_run_pending deletes this task: its stack and control block are
+    // that function's allocations. It waits here until then.
+    vTaskSuspend(NULL);
 }
 
 // ---------------------------------------------------------------------------
@@ -3164,6 +3190,57 @@ int elf_host_run_pending(void) {
     }
     SLog.printf("[elf_host] read %u bytes\n", elf_size);
 
+    // Internal RAM before the load: the module task's stack and control block
+    // and the I/O bounce buffer are allocated here, so the loader's optional
+    // hot-code copy (.iram.text, elf_load) takes only what is left. The task
+    // is then created on that stack and control block (a static task), so
+    // nothing of it is allocated after the load.
+    const uint32_t stack_req = launch_stack_request(argc, argv);
+    uint32_t stack_size = 0;
+    StackType_t* task_stack = nullptr;
+    if (stack_req) {
+        task_stack = (StackType_t*)heap_caps_malloc(stack_req, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (task_stack) stack_size = stack_req;
+    } else {
+        for (uint32_t c : ELF_TASK_STACK_CANDIDATES) {
+            task_stack = (StackType_t*)heap_caps_malloc(c, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+            if (task_stack) {
+                stack_size = c;
+                break;
+            }
+        }
+    }
+    StaticTask_t* task_tcb = task_stack
+        ? (StaticTask_t*)heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)
+        : nullptr;
+    if (task_tcb && !s_io_bounce)
+        s_io_bounce = (uint8_t*)heap_caps_malloc(ELF_IO_BOUNCE_SZ, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    if (!task_tcb || !s_io_bounce) {
+        SLog.printf("[elf_host] FAIL: no internal RAM for the %s (%uKB stack%s), largest internal block %u bytes\n",
+                    !task_stack ? "module task's stack"
+                                : (!task_tcb ? "module task's control block" : "8KB I/O bounce buffer"),
+                    (unsigned)((stack_req ? stack_req : ELF_TASK_STACK_MIN_RUNG) / 1024),
+                    stack_req ? ", launcher -stackkb" : "",
+                    (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        heap_caps_free(task_tcb);
+        heap_caps_free(task_stack);
+        heap_caps_free(elf_data);
+        if (s_launch_img.mem) {
+            heap_caps_free(s_launch_img.mem);
+            s_launch_img.mem = nullptr;
+        }
+        const char* base = strrchr(path, '/');
+        base = base ? base + 1 : path;
+        char msg[192];   // == NOTIFY_LOG_TEXT_MAX (notify.cpp truncates above it)
+        launch_ram_msg(msg, sizeof(msg), base);
+        notify_post(msg);
+        ble_launch_resume();
+        s_elf_running = false;
+        return -2;
+    }
+    SLog.printf("[elf_host] %uKB stack allocated (%s)\n", (unsigned)(stack_size / 1024),
+                stack_req ? "launcher -stackkb" : "the first of 64/48/32KB that fits");
+
     // Suspend LVGL, mesh task, BLE companion, and watchdog for module execution.
     lvgl_ticker.detach();
     // Widen the task watchdog timeout so long module init doesn't trip it.
@@ -3287,50 +3364,19 @@ int elf_host_run_pending(void) {
         // messages still arrive, persist, and raise the C-side notification
         // alert (notify.cpp). This loopTask blocks until the module returns —
         // IDLE0 still runs between the module's per-frame yields, feeding the
-        // watchdog.
-        // Try progressively smaller stacks until one fits in available RAM.
+        // watchdog. The task runs on the stack and control block allocated
+        // before the load.
         SemaphoreHandle_t done = xSemaphoreCreateBinary();
         elf_run_ctx ctx = { mod, argc, argv, -1, done };
         TaskHandle_t task = nullptr;
         BaseType_t ok = pdFAIL;
-        uint32_t stack_used = 0;
         if (done) {
-            // Per-app ceiling: "-stackkb N" (from the app's launcher) caps the
-            // ladder at N for THIS launch only, then descends through the
-            // built-in rungs smaller than N. This stack is internal SRAM, the
-            // same pool a module's own worker tasks draw on, so a module that
-            // declares its depth is not handed more than it asked for.
-            // Values outside 16..64 are ignored: the built-in ladder applies.
-            uint32_t req_stack = 0;
-            for (int i = 0; i < argc - 1; i++) {
-                if (strcmp(argv[i], "-stackkb") == 0) {
-                    int kb = atoi(argv[i + 1]);
-                    if (kb >= 16 && kb <= 64) req_stack = (uint32_t)kb * 1024;
-                }
-            }
-            uint32_t ladder[1 + (sizeof(ELF_TASK_STACK_CANDIDATES) /
-                                 sizeof(ELF_TASK_STACK_CANDIDATES[0]))];
-            int nladder = 0;
-            if (req_stack) {
-                ladder[nladder++] = req_stack;
-                SLog.printf("[elf_host] stack ceiling %uKB (launcher -stackkb)\n",
-                            (unsigned)(req_stack / 1024));
-            }
-            for (uint32_t c : ELF_TASK_STACK_CANDIDATES)
-                if (!req_stack || c < req_stack) ladder[nladder++] = c;
-
-            for (int ci = 0; ci < nladder; ci++) {
-                uint32_t candidate = ladder[ci];
-                ok = xTaskCreatePinnedToCore(
-                    elf_run_task, "elf_run", candidate,
-                    &ctx, 1 /* priority == loopTask */, &task, 0 /* Core 0 */);
-                if (ok == pdPASS) {
-                    stack_used = candidate;
-                    SLog.printf("[elf_host] task created with %uKB stack\n", candidate / 1024);
-                    break;
-                }
-                SLog.printf("[elf_host] %uKB stack failed, trying smaller...\n", candidate / 1024);
-            }
+            task = xTaskCreateStaticPinnedToCore(
+                elf_run_task, "elf_run", stack_size, &ctx,
+                1 /* priority == loopTask */, task_stack, task_tcb, 0 /* Core 0 */);
+            ok = task ? pdPASS : pdFAIL;
+            if (ok == pdPASS)
+                SLog.printf("[elf_host] task created with %uKB stack\n", (unsigned)(stack_size / 1024));
         }
         if (ok == pdPASS) {
             // Start the Core 1 keyboard sampler AFTER the big stack landed:
@@ -3341,6 +3387,11 @@ int elf_host_run_pending(void) {
             // per-frame polling (input still works).
             elf_input_start();
             xSemaphoreTake(done, portMAX_DELAY); // wait for module to return
+            // The task suspends itself after giving done. Deleting a task that
+            // is not running releases it before vTaskDelete returns, so its
+            // stack and control block can be freed after that.
+            while (eTaskGetState(task) != eSuspended) vTaskDelay(1);
+            vTaskDelete(task);
             result = ctx.result;
             SLog.printf("[elf_host] module returned %d\n", result);
         } else {
@@ -3381,6 +3432,9 @@ int elf_host_run_pending(void) {
     } else {
         SLog.println("[elf_host] elf_load failed");
     }
+    // The module task, when there was one, was deleted above.
+    heap_caps_free(task_tcb);
+    heap_caps_free(task_stack);
 
     // Restore the user's display orientation (no-op when it is landscape).
     display_dev_module_video(false);
@@ -3452,12 +3506,7 @@ int elf_host_run_pending(void) {
                      base,
                      (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024));
         } else if (result == -2) {
-            snprintf(msg, sizeof(msg),
-                     "App launch failed: not enough free RAM for %s "
-                     "(largest block %uKB). Restart and try again; if it keeps "
-                     "failing see Read Me > Freeing up RAM.",
-                     base,
-                     (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
+            launch_ram_msg(msg, sizeof(msg), base);
         } else if (result == -1) {
             snprintf(msg, sizeof(msg),
                      "%s exited early (aborted - missing ROM/file?)", base);
@@ -3512,9 +3561,42 @@ static int lua_elf_touch_layout(lua_State* L) {
     return 2;
 }
 
+// _elf_launch_fits(path, args...) -> fits, need_kb, largest_kb, ble_running.
+// Takes the arguments of _launch_elf. The internal RAM elf_host_run_pending
+// takes before the module runs is allocated in the same order and freed
+// again: the module task's stack ("-stackkb N", else the ladder's last
+// rung), its control block and the I/O bounce buffer. need_kb = their sum,
+// largest_kb = the largest free internal block before the test, ble_running
+// = the Bluetooth companion runs (_ble_launch_pause stops it for a launch).
+static int lua_elf_launch_fits(lua_State* L) {
+    const int n = lua_gettop(L) < ELF_MAX_ARGS ? lua_gettop(L) : ELF_MAX_ARGS;
+    const char* args[ELF_MAX_ARGS];
+    for (int i = 0; i < n; i++) {
+        const char* a = lua_tostring(L, i + 1);
+        args[i] = a ? a : "";
+    }
+    uint32_t stack = launch_stack_request(n, args);
+    if (!stack) stack = ELF_TASK_STACK_MIN_RUNG;
+    const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    void* s = heap_caps_malloc(stack, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    void* t = s ? heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) : nullptr;
+    void* b = t ? heap_caps_malloc(ELF_IO_BOUNCE_SZ, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL) : nullptr;
+    const bool fits = (b != nullptr);
+    heap_caps_free(b);
+    heap_caps_free(t);
+    heap_caps_free(s);
+    const uint32_t need = stack + (uint32_t)sizeof(StaticTask_t) + ELF_IO_BOUNCE_SZ;
+    lua_pushboolean(L, fits);
+    lua_pushinteger(L, (lua_Integer)((need + 1023) / 1024));
+    lua_pushinteger(L, (lua_Integer)(largest / 1024));
+    lua_pushboolean(L, ble_proto_running());
+    return 4;
+}
+
 void elf_host_register_lua(lua_State* L) {
     lua_register(L, "_launch_elf", lua_launch_elf);
     lua_register(L, "_elf_touch_layout", lua_elf_touch_layout);
+    lua_register(L, "_elf_launch_fits", lua_elf_launch_fits);
     // _ble_launch_pause(on): on = Bluetooth stops now, the saved setting
     // unchanged, and comes back when the next module run is over; returns
     // whether it was running. off = it comes back now (a launch that did not

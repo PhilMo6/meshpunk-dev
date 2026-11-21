@@ -2,16 +2,24 @@
   lib/elflaunch.lua — start an ELF game after a memory check. FW_API 16.
 
       local elflaunch = require("lib/elflaunch")
-      elflaunch.launch("Doom", args, on_cancel)   -- args: _launch_elf's arguments
+      elflaunch.launch("Doom", args, { xtensa = 24, rv32 = 24 }, on_cancel)
 
-  _elf_launch_fits(...) test-allocates the internal RAM the launch takes and
-  returns fits, need_kb, largest_kb, ble_running. When it fits, the game
-  launches at once. When it does not and Bluetooth is running, a prompt
-  offers to turn Bluetooth off until the game exits (_ble_launch_pause: the
-  saved setting does not change, and the firmware turns Bluetooth back on
-  when the game is over), checks again and launches. Otherwise the prompt
-  gives the numbers. on_cancel (optional) runs when no launch happens, so
-  the launcher can restore its status text.
+  args are _launch_elf's arguments. stack_kb holds the module task's stack in
+  KB for each CPU (_device_caps().arch): it becomes the launch's -stackkb,
+  which this firmware takes as the exact stack. On a CPU without an entry the
+  launch keeps the -stackkb args has (without one, the firmware's 64/48/32 KB
+  ladder). The pair is appended when args has none; the firmware keeps the
+  first 16 arguments.
+
+  _elf_launch_fits(...) tries the internal RAM the launch takes and returns
+  fits, need_kb, largest_kb, ble_running. When it fits, the game launches at
+  once. When it does not and Bluetooth is running, a prompt offers to turn
+  Bluetooth off until the game exits (_ble_launch_pause: the saved setting
+  does not change, and the firmware turns Bluetooth back on when the game is
+  over), checks again and launches. Otherwise the prompt gives the numbers.
+  When no launch happens, a touch layout the launcher staged
+  (_elf_touch_layout) is cleared and on_cancel (optional) runs, so the
+  launcher can restore its status text.
 
   Modal conventions follow lib/reboot_prompt: parentless overlay moved to
   the foreground, nav.push(box) for the buttons, nav.pop() before
@@ -65,10 +73,28 @@ local function prompt(title, text, yes_text, on_yes, on_no)
     end)
 end
 
-function M.launch(name, args, on_cancel)
+-- args' -stackkb set to stack_kb's entry for this CPU, when it has one.
+local function set_stack(args, stack_kb)
+    local ok, caps = pcall(_device_caps)
+    local arch = ok and type(caps) == "table" and caps.arch or nil
+    local kb = stack_kb and arch and stack_kb[arch]
+    if not kb then return end
+    for i = 1, #args - 1 do
+        if args[i] == "-stackkb" then
+            args[i + 1] = tostring(kb)
+            return
+        end
+    end
+    args[#args + 1] = "-stackkb"
+    args[#args + 1] = tostring(kb)
+end
+
+function M.launch(name, args, stack_kb, on_cancel)
+    set_stack(args, stack_kb)
     local paused = false
     local function cancel()
         if paused then _ble_launch_pause(false) end
+        if _elf_touch_layout then _elf_touch_layout({}) end
         if on_cancel then on_cancel() end
     end
     local function go()
@@ -82,8 +108,8 @@ function M.launch(name, args, on_cancel)
     local title = name .. ": not enough memory"
     if ble then
         prompt(title,
-            string.format("%s needs %d KB of internal memory in one block and the largest "
-                .. "free block is %d KB. Turn Bluetooth off until the game exits?",
+            string.format("%s needs %d KB of internal memory and the largest free block "
+                .. "is %d KB. Turn Bluetooth off until the game exits?",
                 name, need, largest),
             "Turn off, play",
             function()
@@ -91,16 +117,16 @@ function M.launch(name, args, on_cancel)
                 local fits2, need2, largest2 = _elf_launch_fits(table.unpack(args))
                 if fits2 then return go() end
                 prompt(title,
-                    string.format("With Bluetooth off, %s still needs %d KB in one block and the "
-                        .. "largest free block is %d KB. Restart the device and try again.",
+                    string.format("With Bluetooth off, %s still needs %d KB and the largest "
+                        .. "free block is %d KB. Restart the device and try again.",
                         name, need2, largest2),
                     nil, nil, cancel)
             end,
             cancel)
     else
         prompt(title,
-            string.format("%s needs %d KB of internal memory in one block and the largest free "
-                .. "block is %d KB. Restart the device and try again.", name, need, largest),
+            string.format("%s needs %d KB of internal memory and the largest free block "
+                .. "is %d KB. Restart the device and try again.", name, need, largest),
             nil, nil, cancel)
     end
 end
