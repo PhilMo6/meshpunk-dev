@@ -18,6 +18,6 @@ extern "C" {
 
 void audio_plugin_register_lua(lua_State* L);
 
-// Stop and unload the loaded plugin, if any (Lua teardown, standby). Blocks
-// until the plugin's worker has returned.
+// Stop and unload the loaded plugin, if any (Lua teardown). Blocks until the
+// plugin's worker has returned. Standby leaves a loaded plugin as it is.
 void audio_plugin_unload_all(const char* reason);

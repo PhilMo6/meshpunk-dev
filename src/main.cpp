@@ -8165,10 +8165,11 @@ static void standby_run() {
   if (ble_was_on) ble_proto_stop();
 #endif
   // Lua sockets close before the radio drops (TLS close_notify still has a
-  // link); apps see reason "standby" and reconnect after wake. An audio
-  // plugin's worker stops before the mic session it reads closes.
-  audio_plugin_unload_all("standby");
-  mic_lua_close_all("standby");
+  // link); apps see reason "standby" and reconnect after wake. A mic session
+  // in progress ends: its I2S DMA cannot run across the light-sleep freezes.
+  // A loaded audio plugin and push-to-talk stay as they are; the plugin's
+  // worker is frozen with every other task while the device sleeps.
+  mic_lua_close_session("standby");
   mic_capture_standby(true);    // a held microphone's hardware is down for the sleep
   lua_net_close_all("standby");
   bool wifi_was_on = (WiFi.getMode() != WIFI_OFF);

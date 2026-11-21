@@ -38,8 +38,11 @@
   leaves BLE off until the next boot, as the Snes launcher's borrow does.
   open then arms push-to-talk (_mic_ptt_arm): that makes the capture task
   now and keeps it for every recording, and on keyboards makes the mic key
-  push-to-talk; the engine loads last. Standby unloads the engine (firmware):
-  tick then turns the state to "failed" and ends a recording in progress.
+  push-to-talk; the engine loads last. The engine and push-to-talk stay
+  through standby (firmware), which ends only a recording's microphone
+  session. An unload this library did not make (_audio_plug_unload from
+  elsewhere) turns the state to "failed" at the next tick and ends a
+  recording in progress.
 ]]
 
 local M = { active = nil }
@@ -172,10 +175,10 @@ end
 function M.tick(d)
     if d.state == "closed" or d.state == "failed" then return end
     if not _audio_plug_loaded() then
-        -- Standby (or a Lua-side unload) took the engine away.
+        -- An unload made outside this library took the engine away.
         if d.mic_open then _mic_close(); d.mic_open = false end
         d.state = "failed"
-        d.err = "the speech engine was unloaded (standby); open Voice to Text again"
+        d.err = "the speech engine was unloaded; open Voice to Text again"
         finish(d, nil, d.err)
         return
     end

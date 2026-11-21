@@ -35,6 +35,10 @@ static void session_close(const char* reason) {
   s_owner[0] = 0;
 }
 
+void mic_lua_close_session(const char* reason) {
+  session_close(reason);
+}
+
 void mic_lua_close_all(const char* reason) {
   session_close(reason);
   if (s_ptt_armed) {

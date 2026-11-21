@@ -56,7 +56,9 @@ typedef struct AudioPlugHostApi {
     void     (*delay_ms)(uint32_t ms);
 
     // Worker: true once the firmware wants worker() to return (unload, Lua
-    // teardown, standby). wait() blocks until a command is queued, the stop
+    // teardown). Standby does not stop the worker: it ends a mic session in
+    // progress (mic_session_open turns false) and the worker is frozen while
+    // the device sleeps. wait() blocks until a command is queued, the stop
     // flag is set, or timeout_ms passes.
     bool     (*should_stop)(void);
     void     (*wait)(uint32_t timeout_ms);

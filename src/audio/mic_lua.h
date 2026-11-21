@@ -30,9 +30,9 @@
 //                                       _mic_ptt reads it; the microphone stays off
 //                                       (sounds keep playing) until the app opens a session
 //
-// Playback is suspended for the whole session (mic_dev.h). Lua teardown and
-// standby close the session and disarm push-to-talk; _mic_close() closes
-// only the session.
+// Playback is suspended for the whole session (mic_dev.h). Lua teardown
+// closes the session and disarms push-to-talk; standby and _mic_close()
+// close only the session, so push-to-talk stays armed through standby.
 
 #pragma once
 
@@ -43,9 +43,13 @@ extern "C" {
 
 void mic_register_lua(lua_State* L);
 
-// End the session and disarm push-to-talk from the C side (Lua teardown,
-// standby); no-op without either.
+// End the session and disarm push-to-talk from the C side (Lua teardown);
+// no-op without either.
 void mic_lua_close_all(const char* reason);
+
+// End the session from the C side and leave push-to-talk armed (standby);
+// no-op without a session.
+void mic_lua_close_session(const char* reason);
 
 // Drop every _mic_hold (Lua teardown: no app is left to release its own).
 void mic_lua_release_holds(const char* reason);

@@ -518,9 +518,10 @@
 //                  running between sessions while any owner holds it;
 //                  standby takes it down and the wake brings it back; Lua
 //                  teardown releases every hold). Playback is
-//                  muted while a session is open; standby and Lua teardown
-//                  close it and disarm push-to-talk (`_mic_close()` closes
-//                  only the session); auto-standby waits while one runs.
+//                  muted while a session is open; Lua teardown closes it
+//                  and disarms push-to-talk, standby and `_mic_close()`
+//                  close only the session (push-to-talk stays armed through
+//                  standby); auto-standby waits while one runs.
 //                  `_device_caps().mic` = "es7210" (T-Deck) | "es8311"
 //                  (T-Display P4) | "es7243e" (Wio L2), absent without a
 //                  microphone; `_input_caps().mic_key` = the keyboard has a
@@ -567,10 +568,12 @@
 //                  `_audio_plug_unload()`, `_audio_plug_loaded() -> name,
 //                  running | nil`, `_audio_plug_write(cmd) -> true | nil,
 //                  err` (<= 256 bytes), `_audio_plug_read() -> result | nil`,
-//                  `_audio_plug_status() -> line | nil`. Lua teardown and
-//                  standby unload the plugin. `_device_caps().audioplug` =
-//                  the ABI version; the host loads a plugin only when the
-//                  plugin's own ABI version equals it. Plugins import only
+//                  `_audio_plug_status() -> line | nil`. Lua teardown
+//                  unloads the plugin; it stays loaded through standby,
+//                  which ends only a mic session it reads.
+//                  `_device_caps().audioplug` = the ABI version; the host
+//                  loads a plugin only when the plugin's own ABI version
+//                  equals it. Plugins import only
 //                  audio_plugin.cpp's export table (libc string/memory,
 //                  formatting, libm), not host_exports.
 //                  ALSO this level: `_snapshot_take(obj, format)` takes an
