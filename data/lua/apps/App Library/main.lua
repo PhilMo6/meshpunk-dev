@@ -2134,6 +2134,109 @@ show_others = function(cat)
     end)
 end
 
+-- Update all, the Updates page's button under Back: every update the page
+-- lists, run the way its own row runs it, one after another, each with its
+-- own progress modal. Apps go first (the App Library itself last), then LoRa
+-- protocol packages (a package that is both an update and a BLE repair runs
+-- once), USB drivers and themes. An app whose LoRa protocol is not installed
+-- is left out: its menu asks where the protocol goes first. A failure does
+-- not stop the run; a cancel ends it. The launcher registry refreshes once
+-- at the end (the rescan blocks the UI for seconds), then one notice gives
+-- the count updated and names what failed and what was left out, and the
+-- reboot prompt follows when a protocol package was updated.
+local function update_all()
+    local jobs, left_out, self_job = {}, {}, nil
+    for _, u in ipairs(pending_updates()) do
+        local e, inst = u.entry, u.inst
+        if proto_required(e) then
+            left_out[#left_out + 1] = e.name
+        else
+            local job = { name = e.name, run = function(done)
+                local loc = (fileman.split(inst.dir) == "S") and "sd" or "internal"
+                install_app_at(e, inst, loc, done)
+            end }
+            if e.id == "App_Library" then self_job = job else jobs[#jobs + 1] = job end
+        end
+    end
+    if self_job then jobs[#jobs + 1] = self_job end
+    local packages = {}
+    local function add_package(pe)
+        if packages[pe.id] then return end
+        packages[pe.id] = true
+        jobs[#jobs + 1] = { name = pe.name, proto = true, run = function(done)
+            run_proto_install(pe, nil, done)
+        end }
+    end
+    for _, su in ipairs(pending_proto_updates()) do add_package(su.entry) end
+    for _, bi in ipairs(pending_bleproto_issues()) do add_package(bi.entry) end
+    for _, du in ipairs(pending_driver_updates()) do
+        local de, inst = du.entry, du.inst
+        jobs[#jobs + 1] = { name = de.name or de.id, run = function(done)
+            dl.run_install(root, {
+                entry = de, kind = "drivers", loc = inst.loc,
+                final_dir = inst.dir, old_dir = inst.dir, on_done = done,
+            })
+        end }
+    end
+    for _, tu in ipairs(pending_theme_updates()) do
+        local te = tu.entry
+        jobs[#jobs + 1] = { name = te.name, run = function(done)
+            run_theme_install(te, nil, done)
+        end }
+    end
+    if #jobs == 0 then
+        notice("Each update here needs its LoRa protocol first: open the app to download it.")
+        return
+    end
+
+    local ask = (#jobs == 1) and "Install the update?"
+        or ("Install all " .. #jobs .. " updates?")
+    confirm(ask, nil, function()
+        local i, n_ok, errs, proto_done = 0, 0, {}, false
+        local function finish(n_cancelled)
+            pcall(apps.refresh)   -- launcher registry picks up the changes
+            scan_installed()
+            refresh_view()
+            local lines = {}
+            for _, f in ipairs(errs) do lines[#lines + 1] = f end
+            if n_cancelled > 0 then
+                lines[#lines + 1] = "Cancelled: " .. n_cancelled .. " not updated"
+            end
+            if #left_out > 0 then
+                lines[#lines + 1] = "Left out, protocol not installed: "
+                    .. table.concat(left_out, ", ")
+            end
+            local head = (n_ok == #jobs) and ("Updates complete: " .. n_ok .. " updated")
+                or ("Updated " .. n_ok .. " of " .. #jobs)
+            notice((#lines == 0) and head or (head .. "\n\n" .. table.concat(lines, "\n")))
+            if proto_done then proto_updated_prompt() end
+        end
+        local function next_job()
+            i = i + 1
+            local job = jobs[i]
+            if not job then
+                finish(0)
+                return
+            end
+            job.run(function(err)
+                if err == "cancelled" then
+                    finish(#jobs - i + 1)
+                    return
+                end
+                if err then
+                    print("[APPLIB] " .. job.name .. ": " .. tostring(err))
+                    errs[#errs + 1] = job.name .. ": " .. tostring(err)
+                else
+                    n_ok = n_ok + 1
+                    if job.proto then proto_done = true end
+                end
+                next_job()
+            end)
+        end
+        next_job()
+    end)
+end
+
 -- Updates page: every catalog app whose installed version is behind. Reached
 -- from the root's "Updates (N)" button; that button only exists when N > 0.
 show_updates = function()
@@ -2161,6 +2264,10 @@ show_updates = function()
         local back_btn = content:Button { w = lvgl.PCT(100), h = 24 }
         back_btn:Label { text = "Back", align = lvgl.ALIGN.CENTER }
         back_btn:onClicked(function() show_browse() end)
+
+        local all_btn = content:Button { w = lvgl.PCT(100), h = 24 }
+        all_btn:Label { text = "Update all", align = lvgl.ALIGN.CENTER }
+        all_btn:onClicked(function() update_all() end)
 
         for _, u in ipairs(ups) do
             catalog_row(content, u.entry)
