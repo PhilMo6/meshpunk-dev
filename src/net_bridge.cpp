@@ -11,11 +11,14 @@
 // the run: the Arduino default (WIFI_PS_MIN_MODEM) lets the radio doze
 // between beacons, which adds up to a beacon interval of receive latency per
 // packet — fine for a download, fatal for a lockstep game. The mode in force
-// before is restored at the last close.
+// before is restored at the last close. Sleep stays on while the Bluetooth
+// stack is up: with Bluetooth enabled, WIFI_PS_NONE makes the WiFi library
+// (libpp's pm_set_sleep_type on the S3 boards) call abort().
 
 #include "net_bridge.h"
 #include "elf_host.h"
 #include "meshpunk_sync.h"   // SLog
+#include "radio/ble_proto.h" // ble_transport_stack_running
 
 #include <WiFi.h>
 #include "ethernet.h"   // net_is_up / net_local_ip: WiFi or Ethernet
@@ -31,6 +34,21 @@
 static int            s_socks[NET_MAX_SOCKS] = { -1, -1, -1, -1 };
 static int            s_nsocks = 0;
 static wifi_ps_type_t s_ps_saved = WIFI_PS_MIN_MODEM;
+static bool           s_ps_off   = false;   // this bridge switched modem sleep off
+
+// Modem sleep off for the sockets' run, unless the Bluetooth stack is up.
+static void ps_off_begin(void) {
+    if (ble_transport_stack_running()) return;
+    if (esp_wifi_get_ps(&s_ps_saved) != ESP_OK) s_ps_saved = WIFI_PS_MIN_MODEM;
+    s_ps_off = (esp_wifi_set_ps(WIFI_PS_NONE) == ESP_OK);
+}
+
+// The mode in force before ps_off_begin, back; nothing when it changed none.
+static void ps_off_end(void) {
+    if (!s_ps_off) return;
+    esp_wifi_set_ps(s_ps_saved);
+    s_ps_off = false;
+}
 
 static bool tracked(int fd) {
     if (fd < 0) return false;
@@ -44,10 +62,7 @@ static int track(int fd) {
     if (fd < 0) return -1;
     for (int i = 0; i < NET_MAX_SOCKS; i++) {
         if (s_socks[i] < 0) {
-            if (s_nsocks == 0) {
-                if (esp_wifi_get_ps(&s_ps_saved) != ESP_OK) s_ps_saved = WIFI_PS_MIN_MODEM;
-                esp_wifi_set_ps(WIFI_PS_NONE);
-            }
+            if (s_nsocks == 0) ps_off_begin();
             s_socks[i] = fd;
             s_nsocks++;
             return fd;
@@ -63,7 +78,7 @@ static void untrack(int fd) {
         if (s_socks[i] == fd) {
             s_socks[i] = -1;
             s_nsocks--;
-            if (s_nsocks == 0) esp_wifi_set_ps(s_ps_saved);
+            if (s_nsocks == 0) ps_off_end();
             return;
         }
     }
@@ -77,10 +92,8 @@ void net_bridge_close_all() {
             s_socks[i] = -1;
         }
     }
-    if (s_nsocks) {
-        s_nsocks = 0;
-        esp_wifi_set_ps(s_ps_saved);
-    }
+    s_nsocks = 0;
+    ps_off_end();
 }
 
 static void set_nonblock(int fd) {

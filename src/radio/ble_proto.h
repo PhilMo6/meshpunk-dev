@@ -44,6 +44,9 @@ const char* ble_proto_boot_notice(void);
 // stack_up: controller + host only (open calls it; a no-op once both are
 // up). open: stack_up, then the GATT serial service and advertising.
 bool ble_transport_stack_up(void);
+// The Bluetooth stack is up; a query that starts nothing. The controller on
+// the S3 boards (btStarted), the NimBLE host over the C6 on the T-Display P4.
+bool ble_transport_stack_running(void);
 bool ble_transport_open(const char* name_prefix, const char* dev_name,
                         uint32_t pin);
 void ble_transport_close(void);

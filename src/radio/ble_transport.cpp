@@ -30,6 +30,10 @@ bool ble_transport_stack_up(void) {
     return BLEDevice::getInitialized();
 }
 
+bool ble_transport_stack_running(void) {
+    return BLEDevice::getInitialized();
+}
+
 #else
 
 // The controller, then the Bluedroid host. The order and status checks are
@@ -52,6 +56,10 @@ bool ble_transport_stack_up(void) {
     if (err != ESP_OK)
         SLog.printf("[BLE] FAIL: Bluedroid host bring-up: %s\n", esp_err_to_name(err));
     return err == ESP_OK;
+}
+
+bool ble_transport_stack_running(void) {
+    return btStarted();
 }
 
 #endif  // backend
@@ -103,6 +111,7 @@ int ble_transport_read(uint8_t* buf) {
 #else  // !BLE_COMPANION_ENABLED
 
 bool ble_transport_stack_up(void) { return false; }
+bool ble_transport_stack_running(void) { return false; }
 bool ble_transport_open(const char*, const char*, uint32_t) { return false; }
 void ble_transport_close(void) {}
 void ble_transport_enable(void) {}

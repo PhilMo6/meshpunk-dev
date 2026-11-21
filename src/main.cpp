@@ -2362,11 +2362,15 @@ static int wifi_dl_fail(lua_State *L, const char *err) {
 
 // WiFi modem sleep off for the lifetime of the object; the previous mode is
 // put back by the destructor. Does nothing when the mode can't be read (WiFi
-// not running) or sleep is already off.
+// not running), sleep is already off, or the Bluetooth stack is up: with
+// Bluetooth enabled, WIFI_PS_NONE makes the WiFi library (libpp's
+// pm_set_sleep_type on the S3 boards) log "Should enable WiFi modem sleep
+// when both WiFi and Bluetooth are enabled" and call abort().
 struct WifiSleepOff {
   wifi_ps_type_t saved = WIFI_PS_NONE;
   bool active = false;
   WifiSleepOff() {
+    if (ble_transport_stack_running()) return;
     if (esp_wifi_get_ps(&saved) == ESP_OK && saved != WIFI_PS_NONE)
       active = (esp_wifi_set_ps(WIFI_PS_NONE) == ESP_OK);
   }
