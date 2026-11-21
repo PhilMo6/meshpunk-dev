@@ -154,21 +154,14 @@ bool S9xInitMemory(void)
 
    bytes0x2000 = (uint8_t *)malloc(0x2000);
 
-   // Try to find the biggest (commercial) ROM size that can fit in our available memory.
-   /* MESHPUNK: fine-grained rungs. A coarse ladder strands carts: dropping
-      straight from 0x400000 to 0x200000 leaves a 3MB cart nowhere to go even
-      when a 3MB block is free. Where the module image lands moves the largest
-      free block by hundreds of KB from one launch to the next, so the rung
-      that fits is not predictable. Each rung costs one failed malloc. */
-   const size_t AllocSizes[] = {0x600000, 0x400000, 0x300000, 0x280000,
-                                0x200000, 0x100000, 0x80000, 0};
-   for (const size_t *size = AllocSizes; *size && !Memory.ROM; ++size)
-   {
-      Memory.ROM_AllocSize = *size + 0x10000 + 0x200; // Extra 64KB for mapping purposes
-      Memory.ROM = (uint8_t *)malloc(Memory.ROM_AllocSize);
-   }
+   /* MESHPUNK: no ROM buffer here. LoadROM allocates it from the ROM file's
+      size, after the emulator's other buffers, and SuperFXROMMap grows it for
+      a SuperFX cart. */
+   Memory.ROM = NULL;
+   Memory.ROM_Offset = 0;
+   Memory.ROM_AllocSize = 0;
 
-   if (!Memory.RAM || !Memory.SRAM || !Memory.VRAM || !Memory.ROM || !Memory.Map || !Memory.MapInfo
+   if (!Memory.RAM || !Memory.SRAM || !Memory.VRAM || !Memory.Map || !Memory.MapInfo
       || !IPPU.ScreenColors || !IPPU.TileCache || !IPPU.TileCached || !bytes0x2000)
    {
       S9xDeinitMemory();
@@ -222,12 +215,41 @@ void S9xDeinitMemory(void)
 /* This function loads a Snes-Backup image                                                    */
 /**********************************************************************************************/
 
+/* MESHPUNK: set by rom_buffer_reserve when the ROM buffer cannot grow to
+ * what the cart needs; LoadROM then refuses the cart. */
+static bool s_rom_no_room = false;
+
+/* MESHPUNK: grows the ROM buffer so that Memory.ROM[0 .. bytes) exists. The
+ * ROM_Offset bytes of copier header in front of Memory.ROM move with it.
+ * false, with s_rom_no_room set, when PSRAM has no room; the buffer is then
+ * unchanged. */
+static bool rom_buffer_reserve(uint32_t bytes, const char* what)
+{
+   size_t need = Memory.ROM_Offset + bytes;
+   uint8_t* base;
+   if (Memory.ROM_AllocSize >= need)
+      return true;
+   base = (uint8_t*) realloc(Memory.ROM - Memory.ROM_Offset, need);
+   if (!base)
+   {
+      printf("No memory to grow the ROM buffer to %u bytes for %s\n", (unsigned)need, what);
+      s_rom_no_room = true;
+      return false;
+   }
+   Memory.ROM = base + Memory.ROM_Offset;
+   Memory.ROM_AllocSize = need;
+   printf("ROM buffer grown to %u bytes for %s\n", (unsigned)need, what);
+   return true;
+}
+
 bool LoadROM(const char* filename)
 {
    size_t TotalFileSize = 0;
    FILE *fp;
 
    printf("Loading ROM: '%s'\n", filename ?: "(Memory.ROM)");
+
+   s_rom_no_room = false;
 
    if (Memory.ROM_Offset)
    {
@@ -244,6 +266,19 @@ bool LoadROM(const char* filename)
       fseek(fp, 0, SEEK_END);
       TotalFileSize = ftell(fp);
       fseek(fp, 0, SEEK_SET);
+      /* MESHPUNK: the ROM buffer is the file plus the 64KB snes9x allocates
+         for mapping purposes and 512 bytes for a copier header. */
+      free(Memory.ROM);
+      Memory.ROM_AllocSize = TotalFileSize + 0x10000 + 0x200;
+      Memory.ROM = (uint8_t *)malloc(Memory.ROM_AllocSize);
+      if (!Memory.ROM)
+      {
+         printf("No memory for the ROM buffer (%u bytes)\n", (unsigned)Memory.ROM_AllocSize);
+         Memory.ROM_AllocSize = 0;
+         fclose(fp);
+         return false;
+      }
+      printf("ROM buffer: %u bytes\n", (unsigned)Memory.ROM_AllocSize);
       fread(Memory.ROM, Memory.ROM_AllocSize, 1, fp);
       fclose(fp);
    }
@@ -276,6 +311,11 @@ bool LoadROM(const char* filename)
    Memory.ExtendedFormat = NOPE;
 
    ApplyROMPatches();
+
+   /* MESHPUNK: a patch found no memory to grow the ROM buffer (the size was
+    * printed). */
+   if (s_rom_no_room)
+      return false;
 
    /* CalculatedSize is now set, so rescore */
    int32_t hi_score = ScoreHiROM(false, 0);
@@ -372,6 +412,11 @@ bool LoadROM(const char* filename)
 
    bool Tales = Memory.ExtendedFormat == SMALLFIRST;
    InitROM(Tales);
+
+   /* MESHPUNK: SuperFXROMMap found no memory for the GSU's copy of the cart
+    * (the size was printed). */
+   if (s_rom_no_room)
+      return false;
 
    /* MESHPUNK: no S-DD1, SPC7110 or SETA emulation exists in this port —
     * booting such a cart executes garbage (the S-CPU reads open bus where
@@ -859,6 +904,18 @@ void LoROMMap(void)
    WriteProtectROM();
 }
 
+/* MESHPUNK: the most 32KB cart blocks SuperFXROMMap copies for the GSU's
+ * LoROM view, one 64KB bank each. All 64 blocks of a 2MB cart need a 6MB
+ * buffer, more than the 4.4MB of PSRAM a Wio L2 has free at that point, so
+ * the S3 build copies 32: the buffer is 4MB plus the mapping margin, and the
+ * copy loop fills banks 00-20. Yoshi's Island (2MB) runs that way. Low-view
+ * banks past the copied ones point past the buffer. */
+#if defined(__riscv)
+#define SUPERFX_COPY_BLOCKS 64
+#else
+#define SUPERFX_COPY_BLOCKS 32
+#endif
+
 /* MESHPUNK: SuperFX cart map. memmap.h declares SuperFXROMMap but this port
  * never defined it, so FX carts ran as plain LoROM with the chip inert.
  * Layout follows snes9x's Map_SuperFXLoROMMap. */
@@ -871,10 +928,18 @@ void SuperFXROMMap(void)
     * 32KB halves, so the image is replicated at ROM+2MB with each 32KB
     * block repeated TWICE per 64KB bank — the upper half is not padding,
     * and leaving it stale makes the chip fetch noise, never reach a STOP
-    * and hold its GO flag forever. Bounded to the ROM allocation: snes9x
-    * assumes a 6MB buffer and this port sizes to the cart (4.06MB for a
-    * 2MB game). Banks past the limit are never fetched by carts that fit. */
-   lim = Memory.ROM_AllocSize > 0x208000 ? Memory.ROM_AllocSize : 0x208000;
+    * and hold its GO flag forever. snes9x assumes a 6MB buffer; LoadROM
+    * sizes this one to the file, so it grows here by one bank per 32KB
+    * block of the cart, up to SUPERFX_COPY_BLOCKS, plus the 64KB mapping
+    * margin. */
+   {
+      uint32_t blocks = (Memory.CalculatedSize + 0x7FFF) / 0x8000;
+      if (blocks > SUPERFX_COPY_BLOCKS)
+         blocks = SUPERFX_COPY_BLOCKS;
+      if (!rom_buffer_reserve(0x200000 + blocks * 0x10000 + 0x10000, "the SuperFX map"))
+         return;
+   }
+   lim = Memory.ROM_AllocSize - Memory.ROM_Offset;
    for (c = 0; c < 64; c++)
    {
       if ((uint32_t)(0x208000 + c * 0x10000 + 0x8000) > lim)
@@ -1567,6 +1632,10 @@ void ApplyROMPatches(void)
    else if(Memory.CalculatedSize == 0x100000 && strncmp ((char *) &Memory.ROM [0xffc0], "WWF SUPER WRESTLEMANIA", 22) == 0)
    {
       int32_t cvcount;
+      /* MESHPUNK: the de-interleave works from a copy of the cart at
+       * ROM+1MB, past the end of a buffer sized to the file. */
+      if (!rom_buffer_reserve(0x200000, "the WWF de-interleave"))
+         return;
       memcpy(&Memory.ROM[0x100000], Memory.ROM, 0x100000);
       for(cvcount = 0; cvcount < 16; cvcount++)
       {
