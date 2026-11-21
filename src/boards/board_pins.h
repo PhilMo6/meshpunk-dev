@@ -176,8 +176,9 @@ SPIClass& board_sd_spi(void);
 #define PIN_LORA_RST   -1
 #define PIN_LORA_BUSY  6
 
-// Radio SPI bus (the radio has it to itself: the panel is MIPI-DSI and the
-// microSD slot is SDMMC)
+// Radio SPI bus (the panel is MIPI-DSI and the microSD slot is SDMMC; the
+// keyboard expansion's T-MixRF radios share it through the 2x8 header, their
+// chip selects held HIGH by input_tdisplay_p4.cpp)
 #define PIN_SPI_SCK    2
 #define PIN_SPI_MISO   4
 #define PIN_SPI_MOSI   3

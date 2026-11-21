@@ -15,9 +15,10 @@
 // which IDF 5.5.5 still builds for this chip and which the vendored library
 // uses on every board.
 //
-// The codec's I2C bus is Arduino's Wire1 (I2C port 1): port 0 is the board
-// layer's IDF-driver bus (tdisplay_p4_board.cpp) and cannot be opened a
-// second time through Wire.
+// The codec's I2C bus is Arduino's Wire1 (I2C port 1). The board bus is on
+// the LP I2C controller (tdisplay_p4_board.h) and HP port 0 runs the
+// keyboard expansion's IDF-driver bus (input_tdisplay_p4.cpp); Wire (port 0)
+// is not opened.
 
 #if defined(BOARD_TDISPLAY_P4)
 

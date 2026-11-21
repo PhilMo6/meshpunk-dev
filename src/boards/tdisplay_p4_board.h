@@ -1,8 +1,8 @@
 // tdisplay_p4_board.h — LilyGo T-Display P4 (v1) board layer: the shared
-// I2C bus, the XL9535 I/O expander, the 3.3 V peripheral LDO rail and the
-// power-up sequence. Every subsystem backend for this board (display,
-// input, SD, radio, GPS, power) reaches its expander-controlled lines
-// through here.
+// I2C bus, the XL9535 I/O expander, the 3.3 V peripheral LDO rail, the
+// power-up sequence and the panel check (AMOLED or TFT version). Every
+// subsystem backend for this board (display, input, SD, radio, GPS, power)
+// reaches its expander-controlled lines through here.
 //
 // Sources: LilyGo's lilygo_device_driver t_display_p4/v1 config and the
 // wadamesh variants/tdisplay_p4 port (Xl9535.cpp, power-up order), both
@@ -16,8 +16,12 @@
 #include <stdint.h>
 #include "driver/i2c_master.h"
 
-// ── Shared I2C bus (expander, touch, RTC, gauge, codec, IMU) ───────────────
-#define TDP4_I2C_PORT        0
+// ── Shared I2C bus (expander, touch, RTC, gauge) ────────────────────────────
+// On the P4's LP I2C controller (LilyGo's v1 driver does the same: GPIO 7/8
+// are LP IOs): HP controller 1 runs the codec bus (GPIO 20/21, Wire1,
+// audio_tdisplay_p4.cpp) and HP controller 0 the keyboard expansion's bus
+// (input_tdisplay_p4.cpp).
+#define TDP4_I2C_PORT        LP_I2C_NUM_0
 #define TDP4_I2C_SDA         7
 #define TDP4_I2C_SCL         8
 
@@ -46,34 +50,58 @@
 #define TDP4_IO_RADIO_RST    16   // SX1262 and LR2021 SKUs alike
 #define TDP4_IO_RADIO_DIO1   17   // input
 
+// ── Panel ───────────────────────────────────────────────────────────────────
+// Two versions of the board, told apart by tdp4_board_init()'s panel check:
+//  - AMOLED: RM69A10 panel, 568x1232, GT9895 touch controller at I2C 0x5D,
+//    brightness in a panel register.
+//  - TFT: HI8561 IPS panel, 540x1168, the HI8561's own touch controller at
+//    I2C 0x68, backlight = the PT4103 LED boost converter (EN = GPIO51).
+// Both panels are portrait-native.
+typedef enum {
+  TDP4_PANEL_NONE = 0,   // before the check, or the check failed
+  TDP4_PANEL_AMOLED,
+  TDP4_PANEL_TFT,
+} tdp4_panel_t;
+
+#define TDP4_AMOLED_PANEL_W  568
+#define TDP4_AMOLED_PANEL_H  1232
+#define TDP4_TFT_PANEL_W     540
+#define TDP4_TFT_PANEL_H     1168
+
+// The panel the check found.
+tdp4_panel_t tdp4_panel(void);
+
 // ── Panel geometry shared by the display and input backends ────────────────
-// The RM69A10 is 568x1232 portrait-native. The UI renders at a logical
-// 616x284 native landscape (plan D3): each logical pixel is a 2x2 panel
-// block; logical x runs along the panel's long axis from its bottom (panel
-// row 1231 = logical x 0) and logical y runs across the short axis from the
-// panel's left edge (panel column 0 = logical y 0). That is the panel held
-// with its top edge to the viewer's right — the keyboard connector's pogo
-// pins facing down; orientation 2 (display_dev.h: landscape flipped) is the
-// other way round.
-#define TDP4_PANEL_W         568
-#define TDP4_PANEL_H         1232
-#define TDP4_UI_W            616  // = TDP4_PANEL_H / 2
-#define TDP4_UI_H            284  // = TDP4_PANEL_W / 2
+// The panel's size: the TFT's for TDP4_PANEL_TFT, the AMOLED's otherwise.
+// The UI renders at a logical native landscape of half the panel in each
+// axis (plan D3), 616x284 on the AMOLED and 584x270 on the TFT: each logical
+// pixel is a 2x2 panel block; logical x runs along the panel's long axis
+// from its bottom (the last panel row = logical x 0) and logical y runs
+// across the short axis from the panel's left edge (panel column 0 =
+// logical y 0). On the AMOLED that is the panel held with its top edge to
+// the viewer's right — the keyboard connector's pogo pins facing down;
+// orientation 2 (display_dev.h: landscape flipped) is the other way round.
+int tdp4_panel_w(void);
+int tdp4_panel_h(void);
+static inline int tdp4_ui_w(void) { return tdp4_panel_h() / 2; }
+static inline int tdp4_ui_h(void) { return tdp4_panel_w() / 2; }
 
 // Even (top-left) corner of the 2x2 panel block of native-landscape pixel
 // (lx, ly): the block is columns px, px+1 and rows py, py+1.
 static inline void tdp4_ui_to_panel(int lx, int ly, int* px, int* py) {
   *px = 2 * ly;
-  *py = TDP4_PANEL_H - 2 - 2 * lx;
+  *py = tdp4_panel_h() - 2 - 2 * lx;
 }
 
 // Bring the board up: I2C bus clear + bus create, expander probe, the
 // expander base state, the power-rail cycle, the card/radio/touch lines,
 // the C6 power cycle, esp-hosted's C6 reset callback (the EN line is
-// expander IO14), then the 3.3 V peripheral LDO (channel 4). Runs once;
-// later calls return the first result. Returns false (after logging which
-// step failed) when the expander does not answer — nothing downstream works
-// without it.
+// expander IO14), the 3.3 V peripheral LDO (channel 4), then the panel
+// check (tdp4_panel()). Runs once; later calls return the first result.
+// Returns false (after logging which step failed) when the expander does
+// not answer — nothing downstream works without it. A failed panel check
+// logs its FAIL line and leaves tdp4_panel() at TDP4_PANEL_NONE; the board
+// still comes up.
 bool tdp4_board_init(void);
 
 // True once tdp4_board_init() has completed successfully.
@@ -96,5 +124,15 @@ bool tdp4_exp_dir(uint8_t io, bool input);
 // in bits 8-15. Reading them releases the INT line. false = an I2C read
 // failed.
 bool tdp4_exp_read_inputs(uint16_t* in);
+
+// Release the touch controller's reset (TDP4_IO_TOUCH_RST high) and count
+// the release. Code outside the touch backend that releases the reset (the
+// standby wake, power_tdisplay_p4.cpp) goes through here: on the TFT the
+// touch backend initialises its controller again when the count has moved
+// (input_tdisplay_p4.cpp). false = the I2C write failed.
+bool tdp4_touch_reset_release(void);
+
+// Releases counted by tdp4_touch_reset_release() since boot.
+uint32_t tdp4_touch_reset_count(void);
 
 #endif // BOARD_TDISPLAY_P4

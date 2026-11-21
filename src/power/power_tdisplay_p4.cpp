@@ -120,7 +120,8 @@ void power_dev_standby_enter(void) {
   gpio_config(&io);
   gpio_sleep_sel_dis((gpio_num_t)TDP4_EXP_INT_GPIO);   // runtime config kept through light sleep
   // The GT9895 samples its INT line only as reset releases: reset first,
-  // then the line becomes an output at LOW.
+  // then the line becomes an output at LOW. The TFT version's touch
+  // controller is held the same way.
   tdp4_exp_set(TDP4_IO_TOUCH_RST, false);
   tdp4_exp_set(TDP4_IO_TOUCH_INT, false);
   tdp4_exp_dir(TDP4_IO_TOUCH_INT, false);
@@ -129,11 +130,13 @@ void power_dev_standby_enter(void) {
 // The touch controller comes back in its power-on order: INT an input
 // again, then reset released. It boots (touch_init() allows 100 ms) while
 // standby_run() wakes the display and repaints; the first touch poll runs
-// after standby_run() returns.
+// after standby_run() returns. The release is counted
+// (tdp4_touch_reset_release): on the TFT that first poll initialises the
+// controller again (input_tdisplay_p4.cpp).
 void power_dev_standby_exit(void) {
   tdp4_exp_dir(TDP4_IO_TOUCH_INT, true);
   tdp4_exp_set(TDP4_IO_TOUCH_INT, true);   // output latch back to the base state
-  tdp4_exp_set(TDP4_IO_TOUCH_RST, true);
+  tdp4_touch_reset_release();
 }
 
 // Reading the input ports releases INT. DIO1 already HIGH at that read means

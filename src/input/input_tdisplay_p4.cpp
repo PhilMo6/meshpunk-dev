@@ -1,10 +1,12 @@
 // input_tdisplay_p4.cpp — LilyGo T-Display P4 input backend (contract:
 // input_dev.h).
 //
-// Touch-first board, like the Heltec and the Wio L2: a GT9895 capacitive
-// controller (10 points) on the shared I2C bus (tdisplay_p4_board.h) and the
-// BOOT button on GPIO35, the board's only button, as the input-mode (aux)
-// button that cycles the shared touch mode; touch selects. No trackball.
+// Touch-first board, like the Heltec and the Wio L2: a capacitive touch
+// controller (10 points) on the shared I2C bus (tdisplay_p4_board.h), the
+// GT9895 on the AMOLED version and the HI8561 panel driver's own on the TFT
+// version (tdp4_panel(), the HI8561 section below), and the BOOT button on
+// GPIO35, the board's only button, as the input-mode (aux) button that
+// cycles the shared touch mode; touch selects. No trackball.
 // LilyGo's keyboard expansion (a TCA8418 scanner on its own I2C bus, the
 // keyboard section below) is probed at init: attached, it is the keyboard;
 // absent, the on-screen keyboard and the touch pads carry text and games.
@@ -449,7 +451,7 @@ static void touch_corner_zones_off(void) {
   else SLog.printf("[TOUCH] corner zones off (0x64 %d -> 0, 0x65 %d -> 0)\n", was_tl, was_bl);
 }
 
-static bool touch_init(void) {
+static bool gt_touch_init(void) {
   if (!tdp4_board_ready()) {
     SLog.println("[TOUCH] no controller: board layer not up");
     return false;
@@ -499,19 +501,166 @@ static bool touch_init(void) {
   s_touch_ready = true;
   SLog.printf("[TOUCH] GT9895 up: id at fw-info +%d, touch data @0x%05lX, command @0x%05lX (max %u), raw %dx%d -> UI %dx%d\n",
               id_at, (unsigned long)s_touch_addr, (unsigned long)s_cmd_addr, s_cmd_max_len,
-              GT_RAW_W, GT_RAW_H, TDP4_UI_W, TDP4_UI_H);
+              GT_RAW_W, GT_RAW_H, tdp4_ui_w(), tdp4_ui_h());
   return true;
 }
 
+// ── HI8561 touch (TFT version) ──────────────────────────────────────────────
+// The touch controller in the TFT panel's HI8561 driver chip, read the way
+// LilyGo's cpp_bus_driver hi8561_touch driver reads it (Lewis He's SensorLib
+// TouchDrvHI8561 reads the same addresses):
+//  - address 0x68 at 400 kHz; it answers only after the panel is
+//    initialised (display_dev_init runs before input_dev_init).
+//  - memory read: write F3, the 32-bit address big-endian, 03, then a
+//    repeated-start read.
+//  - after a reset (TOUCH_RST low 10 ms, high, 100 ms) the u16 at 0x20011000
+//    reads 0xA55A once the controller has set up its section tables; the u16
+//    at 0x200110CC counts the ESRAM sections, whose table at 0x200110D0 holds
+//    8 bytes per section (u32 address, u32 length, both little-endian);
+//    section 1 is the touch report, inside the 4 KB at 0x20011000.
+//  - touch report: byte 0 = contacts (at most 10), byte 1 = sequence,
+//    byte 2 = gesture, then 10 slots of 5 bytes: x u16 big-endian, y u16
+//    big-endian, pressure. x = y = 0xFFFF is an empty slot; FF FF FF FF 00
+//    is an edge mark, counted in byte 0 without a point. A read returns the
+//    live state; nothing is acknowledged.
+//  - x runs across the panel's short axis (0-539) and y along its long axis
+//    (0-1167): panel pixels, as LilyGo's driver and the Launcher take them.
+//  - after a reset released outside this backend (tdp4_touch_reset_release:
+//    the standby wake) the next read runs this init again.
+#define HI_ADDR            0x68
+#define HI_ERAM            0x20011000u
+#define HI_ERAM_SIZE       4096u
+#define HI_READY           0xA55Au
+#define HI_READY_POLLS     25
+#define HI_READY_POLL_MS   2
+#define HI_ESRAM_COUNT     0x200110CCu
+#define HI_ESRAM_TABLE     0x200110D0u
+#define HI_ESRAM_MAX       10
+#define HI_REPORT_SECTION  1
+#define HI_HEAD_LEN        3
+#define HI_SLOTS           10
+#define HI_SLOT_LEN        5
+#define HI_REPORT_LEN      (HI_HEAD_LEN + HI_SLOTS * HI_SLOT_LEN)
+#define HI_RAW_W           TDP4_TFT_PANEL_W
+#define HI_RAW_H           TDP4_TFT_PANEL_H
+
+static i2c_master_dev_handle_t s_hi        = NULL;
+static uint32_t                s_hi_report = 0;   // touch report address
+static uint32_t                s_hi_resets = 0;   // tdp4_touch_reset_count() at the last init
+
+static bool hi_read(uint32_t addr, uint8_t* buf, size_t len) {
+  const uint8_t cmd[6] = { 0xF3, (uint8_t)(addr >> 24), (uint8_t)(addr >> 16),
+                           (uint8_t)(addr >> 8), (uint8_t)addr, 0x03 };
+  return i2c_master_transmit_receive(s_hi, cmd, sizeof(cmd), buf, len, 100) == ESP_OK;
+}
+
+static bool hi_touch_init(void) {
+  s_touch_ready = false;
+  s_hi_resets = tdp4_touch_reset_count();
+  if (!tdp4_exp_set(TDP4_IO_TOUCH_RST, false)) {
+    SLog.println("[TOUCH] FAIL: expander write (reset low)");
+    return false;
+  }
+  delay(10);
+  if (!tdp4_exp_set(TDP4_IO_TOUCH_RST, true)) {
+    SLog.println("[TOUCH] FAIL: expander write (reset high)");
+    return false;
+  }
+  delay(100);
+
+  if (!s_hi) {
+    i2c_device_config_t dev_cfg = {};
+    dev_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+    dev_cfg.device_address = HI_ADDR;
+    dev_cfg.scl_speed_hz = 400000;
+    if (i2c_master_bus_add_device(tdp4_i2c_bus(), &dev_cfg, &s_hi) != ESP_OK) {
+      s_hi = NULL;
+      SLog.println("[TOUCH] FAIL: device add");
+      return false;
+    }
+  }
+
+  uint8_t b[8];
+  uint16_t ready = 0;
+  for (int i = 0; i < HI_READY_POLLS; i++) {
+    if (!hi_read(HI_ERAM, b, 2)) {
+      SLog.println("[TOUCH] FAIL: HI8561 touch controller not answering at 0x68");
+      return false;
+    }
+    ready = rd_le16(b);
+    if (ready == HI_READY) break;
+    delay(HI_READY_POLL_MS);
+  }
+  if (ready != HI_READY) {
+    SLog.printf("[TOUCH] FAIL: HI8561 section tables not ready (0x%04X at 0x%08lX)\n",
+                ready, (unsigned long)HI_ERAM);
+    return false;
+  }
+  if (!hi_read(HI_ESRAM_COUNT, b, 2)) {
+    SLog.println("[TOUCH] FAIL: HI8561 section count read");
+    return false;
+  }
+  const uint16_t sections = rd_le16(b);
+  if (sections <= HI_REPORT_SECTION || sections > HI_ESRAM_MAX) {
+    SLog.printf("[TOUCH] FAIL: HI8561 section count %u\n", sections);
+    return false;
+  }
+  if (!hi_read(HI_ESRAM_TABLE + HI_REPORT_SECTION * 8, b, 8)) {
+    SLog.println("[TOUCH] FAIL: HI8561 section table read");
+    return false;
+  }
+  const uint32_t addr = rd_le32(b), len = rd_le32(b + 4);
+  if (addr < HI_ERAM || addr > HI_ERAM + HI_ERAM_SIZE - HI_REPORT_LEN || len < HI_REPORT_LEN) {
+    SLog.printf("[TOUCH] FAIL: HI8561 report section 0x%08lX, %lu bytes\n",
+                (unsigned long)addr, (unsigned long)len);
+    return false;
+  }
+  s_hi_report = addr;
+  s_touch_ready = true;
+  SLog.printf("[TOUCH] HI8561 up: report @0x%08lX (%lu bytes), raw %dx%d -> UI %dx%d\n",
+              (unsigned long)addr, (unsigned long)len, HI_RAW_W, HI_RAW_H,
+              tdp4_ui_w(), tdp4_ui_h());
+  return true;
+}
+
+// The detected panel's touch controller (tdp4_panel()).
+static bool touch_init(void) {
+  if (!tdp4_board_ready()) {
+    SLog.println("[TOUCH] no controller: board layer not up");
+    return false;
+  }
+  switch (tdp4_panel()) {
+    case TDP4_PANEL_AMOLED: return gt_touch_init();
+    case TDP4_PANEL_TFT:    return hi_touch_init();
+    default:
+      SLog.println("[TOUCH] no controller: the board's panel check found no panel");
+      return false;
+  }
+}
+
 // ── Keyboard expansion (LilyGo T-Display-P4-Keyboard) ──────────────────────
-// Pogo-pin accessory: a TCA8418 keypad scanner and an XL9555 expander on
-// their own I2C bus (the 1x4 expansion header P2, "I2C port 3" in LilyGo's
-// lilygo_device_driver, v1 keyboard_expansion_config.h), the SY7200A
-// backlight EN and the scanner's INT line on header P1. INT is pulled up on
+// Accessory on the 2x8 GPIO expansion header and the two QWIIC sockets (P4
+// V1.0 schematic: CNC2 = SDA 46 / SCL 45, CNC3 = INT 48 / backlight 47;
+// keyboard schematic V1.1): a TCA8418 keypad scanner and an XL9555
+// expander on their own I2C bus ("I2C port 3" in LilyGo's
+// lilygo_device_driver, v1 keyboard_expansion_config.h), run by the P4's HP
+// I2C controller 0 (tdisplay_p4_board.h: the board bus is on the LP
+// controller, the codec on HP controller 1), the SY7200A backlight EN and
+// the scanner's INT line. INT is pulled up on
 // the keyboard; with the P4's pull-down it reads high only while the
 // keyboard is attached. Probed once in input_dev_init: absent, this board
-// stays touch-only. The T-MixRF radios on the keyboard are left disabled.
-#define KBD_I2C_PORT   1
+// stays touch-only. The keyboard's T-MixRF module is powered (XL9555 IO0
+// high), as LilyGo's lilygo_device_driver and bmorcelli's Launcher power
+// it; its radios are not used.
+// They sit on the board's radio SPI bus (SCLK 2, MOSI 3, MISO 4, through
+// the 2x8 expansion header) with their chip selects on GPIO 27 (ST25R3916),
+// 36 (CC1101) and 54 (nRF24L01) (LilyGo v1 keyboard_expansion_config.h);
+// input_dev_preinit drives the three HIGH, deselected, before the LoRa radio
+// starts, with or without a keyboard docked.
+#define KBD_CS_ST25R3916 27
+#define KBD_CS_CC1101    36
+#define KBD_CS_NRF24L01  54
+#define KBD_I2C_PORT   0
 #define KBD_I2C_SDA    46
 #define KBD_I2C_SCL    45
 #define KBD_INT_GPIO   48
@@ -656,7 +805,66 @@ static void kbd_backlight_set(uint8_t value) {
   ledcWrite(KBD_BL_GPIO, value);
 }
 
+// Diagnostic: the levels of GPIO 45-48 under the P4's pull-down and under its
+// pull-up, then an address scan of the keyboard bus with SDA 46 / SCL 45
+// (LilyGo v1 keyboard_expansion_config.h) and with SDA 45 / SCL 46 (LilyGo
+// v2). A scan stops at its first probe that neither ACKs nor NACKs. The four
+// pins end as inputs with pull-down.
+static void kbd_diag(void) {
+  static const uint8_t k_pins[4] = { 45, 46, 47, 48 };
+  for (int i = 0; i < 4; i++) {
+    pinMode(k_pins[i], INPUT_PULLDOWN);
+    delay(2);
+    const int dn = digitalRead(k_pins[i]);
+    pinMode(k_pins[i], INPUT_PULLUP);
+    delay(2);
+    const int up = digitalRead(k_pins[i]);
+    pinMode(k_pins[i], INPUT_PULLDOWN);
+    SLog.printf("[KBD DIAG] GPIO%u: pull-down %s, pull-up %s\n",
+                k_pins[i], dn ? "HIGH" : "LOW", up ? "HIGH" : "LOW");
+  }
+  static const int k_map[2][2] = { { 46, 45 }, { 45, 46 } };   // SDA, SCL
+  for (int m = 0; m < 2; m++) {
+    i2c_master_bus_config_t cfg = {};
+    cfg.i2c_port = KBD_I2C_PORT;
+    cfg.sda_io_num = (gpio_num_t)k_map[m][0];
+    cfg.scl_io_num = (gpio_num_t)k_map[m][1];
+    cfg.clk_source = I2C_CLK_SRC_DEFAULT;
+    cfg.glitch_ignore_cnt = 7;
+    cfg.flags.enable_internal_pullup = true;
+    i2c_master_bus_handle_t bus = NULL;
+    if (i2c_new_master_bus(&cfg, &bus) != ESP_OK) {
+      SLog.printf("[KBD DIAG] SDA %d / SCL %d: bus create FAILED\n", k_map[m][0], k_map[m][1]);
+      continue;
+    }
+    char line[160];
+    int len = snprintf(line, sizeof(line), "[KBD DIAG] SDA %d / SCL %d: ACK at", k_map[m][0], k_map[m][1]);
+    int acks = 0;
+    esp_err_t stop = ESP_OK;
+    uint8_t stop_at = 0;
+    for (uint8_t a = 0x08; a <= 0x77; a++) {
+      const esp_err_t r = i2c_master_probe(bus, a, 20);
+      if (r == ESP_OK) {
+        acks++;
+        if (len < (int)sizeof(line) - 6) len += snprintf(line + len, sizeof(line) - len, " 0x%02X", a);
+      } else if (r != ESP_ERR_NOT_FOUND) {
+        stop = r;
+        stop_at = a;
+        break;
+      }
+    }
+    if (stop != ESP_OK) {
+      SLog.printf("%s%s; scan stopped at 0x%02X: %s\n", line, acks ? "" : " none",
+                  stop_at, esp_err_to_name(stop));
+    } else {
+      SLog.printf("%s%s\n", line, acks ? "" : " none");
+    }
+    i2c_del_master_bus(bus);
+  }
+}
+
 static bool kbd_init(uint8_t backlight_boot) {
+  kbd_diag();
   pinMode(KBD_INT_GPIO, INPUT_PULLDOWN);
   const bool int_high = digitalRead(KBD_INT_GPIO) == HIGH;
 
@@ -697,9 +905,11 @@ static bool kbd_init(uint8_t backlight_boot) {
     return false;
   }
 
-  // Expander: LEDs off (high), T-MixRF disabled (low), the scanner held in
+  // Expander: LEDs off (high), T-MixRF power off (low), the scanner held in
   // reset (low); those five lines as outputs, the rest inputs. Then the
-  // reset released (LilyGo: 10 ms low, 10 ms high).
+  // reset released (LilyGo: 10 ms low, 10 ms high) and the T-MixRF powered
+  // (LilyGo's InitKeyboardExpansion: RF_EN written 0, made an output, then
+  // written 1).
   s_kbd_exp_out0 = KBD_XL_LED1 | KBD_XL_LED2 | KBD_XL_LED3;
   if (!kbd_exp_write(KBD_XL_REG_OUT0, s_kbd_exp_out0) ||
       !kbd_exp_write(KBD_XL_REG_CFG0, (uint8_t)~KBD_XL_OUTPUTS)) {
@@ -712,6 +922,10 @@ static bool kbd_init(uint8_t backlight_boot) {
     return false;
   }
   delay(10);
+  if (!kbd_exp_out(KBD_XL_TMIXRF_EN, true)) {
+    SLog.println("[KBD] FAIL: XL9555 write (T-MixRF power)");
+    return false;
+  }
 
   // Scanner: auto-increment + overflow flush, rows 0-6 and columns 0-9 as
   // the keypad (KP_GPIO1-3 in one auto-incremented write), FIFO and flags
@@ -733,7 +947,7 @@ static bool kbd_init(uint8_t backlight_boot) {
   kbd_backlight_set(backlight_boot);
 
   s_kbd_present = true;
-  SLog.printf("[KBD] T-Display-P4-Keyboard up: TCA8418 10x7 at 0x%02X, XL9555 at 0x%02X, I2C port %d (SDA %d, SCL %d), INT %s, backlight %u\n",
+  SLog.printf("[KBD] T-Display-P4-Keyboard up: TCA8418 10x7 at 0x%02X, XL9555 at 0x%02X, I2C port %d (SDA %d, SCL %d), INT %s, backlight %u, T-MixRF powered\n",
               KBD_TCA_ADDR, KBD_EXP_ADDR, KBD_I2C_PORT, KBD_I2C_SDA, KBD_I2C_SCL,
               int_high ? "high" : "low", backlight_boot);
   return true;
@@ -744,6 +958,12 @@ static bool kbd_init(uint8_t backlight_boot) {
 void input_dev_preinit(void) {
   pinMode(PIN_BOOT_BTN, INPUT_PULLUP);
   attachInterrupt(PIN_BOOT_BTN, ISR_boot_btn, FALLING);
+  // The keyboard's T-MixRF chip selects, deselected (keyboard section).
+  static const uint8_t k_kbd_cs[3] = { KBD_CS_ST25R3916, KBD_CS_CC1101, KBD_CS_NRF24L01 };
+  for (int i = 0; i < 3; i++) {
+    pinMode(k_kbd_cs[i], OUTPUT);
+    digitalWrite(k_kbd_cs[i], HIGH);
+  }
 }
 
 void input_dev_init(uint8_t kbd_backlight_boot) {
@@ -891,29 +1111,33 @@ static volatile uint8_t  s_raw_n  = 0;
 static volatile uint32_t s_raw_drops = 0;
 
 // Raw (x across the panel's short axis from its left edge, y along the long
-// axis from its top) -> native landscape 616x284: a panel column is a
-// logical y counted from the left edge, a panel row is a logical x counted
-// from the bottom (the tdp4_ui_to_panel relation, tdisplay_p4_board.h); then
-// the user orientation.
-static void raw_to_ui(uint16_t rx, uint16_t ry, int16_t* sx, int16_t* sy) {
-  int lx = (TDP4_UI_W - 1) - (int)(((uint32_t)ry * TDP4_UI_W) / GT_RAW_H);
-  int ly = (int)(((uint32_t)rx * TDP4_UI_H) / GT_RAW_W);
+// axis from its top, in a raw_w x raw_h space) -> native landscape
+// (tdp4_ui_w() x tdp4_ui_h()): a panel column is a logical y counted from
+// the left edge, a panel row is a logical x counted from the bottom (the
+// tdp4_ui_to_panel relation, tdisplay_p4_board.h); then the user
+// orientation.
+static void raw_to_ui(uint16_t rx, uint16_t ry, uint32_t raw_w, uint32_t raw_h,
+                      int16_t* sx, int16_t* sy) {
+  const int uw = tdp4_ui_w(), uh = tdp4_ui_h();
+  int lx = (uw - 1) - (int)(((uint32_t)ry * uw) / raw_h);
+  int ly = (int)(((uint32_t)rx * uh) / raw_w);
   if (lx < 0) lx = 0;
-  if (lx > TDP4_UI_W - 1) lx = TDP4_UI_W - 1;
+  if (lx > uw - 1) lx = uw - 1;
   if (ly < 0) ly = 0;
-  if (ly > TDP4_UI_H - 1) ly = TDP4_UI_H - 1;
+  if (ly > uh - 1) ly = uh - 1;
   int16_t x = (int16_t)lx, y = (int16_t)ly;
   display_dev_orient_point(&x, &y);
   *sx = x;
   *sy = y;
 }
 
-// Contact state between polls. The controller posts a frame only when it has
+// Contact state between polls. The GT9895 posts a frame only when it has
 // news — coordinates while touched (faster than 10 Hz), a zero-contact frame
 // at release — so a poll that finds no new frame, or a frame that fails a
 // check, leaves the held contacts as they were. Release = a zero-contact
 // frame, or GT_HOLD_MS without any frame while contacts are held (a lost
-// release frame ends the contact within that time).
+// release frame ends the contact within that time). The HI8561 path
+// (hi_touch_read) uses the same state.
 #define GT_HOLD_MS        100
 #define GT_DROP_LOG_MAX   20    // bounded: cannot flood the log
 #define GT_EVENT_LOG_MAX  20
@@ -1006,9 +1230,67 @@ static GtRead gt_frame_read(uint8_t* f, const char** why, size_t* bad_len) {
   return GT_RD_FAILED;
 }
 
+// TFT: one live report per poll. The filled slots are the contacts, up to
+// INPUT_DEV_TOUCH_MAX; a count of 0 (or edge marks only) is a release. A
+// failed read or a contact count above 10 is a drop (note_drop), and the
+// held contacts stand for up to GT_HOLD_MS (held_out), as on the GT9895
+// path.
+static int hi_touch_read(int16_t* xs, int16_t* ys, int max) {
+  if (!xs || !ys || max <= 0) return 0;
+  if (s_hi_resets != tdp4_touch_reset_count()) hi_touch_init();
+  if (!s_touch_ready) return 0;
+
+  uint8_t r[HI_REPORT_LEN];
+  if (!hi_read(s_hi_report, r, sizeof(r))) {
+    if (!s_read_failing) {
+      SLog.println("[TOUCH] frame read FAILING");
+      s_read_failing = true;
+    }
+    note_drop("i2c read", r, 0);
+    return held_out(xs, ys, max);
+  }
+  if (s_read_failing) {
+    SLog.println("[TOUCH] frame read recovered");
+    s_read_failing = false;
+  }
+  const unsigned count = r[0];
+  if (count > HI_SLOTS) {
+    note_drop("contact count", r, HI_HEAD_LEN);
+    return held_out(xs, ys, max);
+  }
+
+  int n = 0;
+  unsigned seen = 0;
+  int16_t dx0 = -1, dy0 = -1, dx1 = -1, dy1 = -1;
+  for (unsigned s = 0; s < HI_SLOTS && seen < count; s++) {
+    const uint8_t* c = r + HI_HEAD_LEN + s * HI_SLOT_LEN;
+    const uint16_t x = (uint16_t)((c[0] << 8) | c[1]);
+    const uint16_t y = (uint16_t)((c[2] << 8) | c[3]);
+    if (x == 0xFFFF && y == 0xFFFF) {
+      if (c[4] == 0) seen++;   // edge mark
+      continue;
+    }
+    seen++;
+    if (n >= INPUT_DEV_TOUCH_MAX) continue;
+    if (n == 0)      { dx0 = (int16_t)x; dy0 = (int16_t)y; }
+    else if (n == 1) { dx1 = (int16_t)x; dy1 = (int16_t)y; }
+    raw_to_ui(x, y, HI_RAW_W, HI_RAW_H, &s_held_x[n], &s_held_y[n]);
+    n++;
+  }
+  s_held_n  = n;
+  s_held_ms = millis();
+  if (n == 0) return 0;
+
+  s_raw_x0 = dx0; s_raw_y0 = dy0;
+  s_raw_x1 = dx1; s_raw_y1 = dy1;
+  s_raw_n  = (uint8_t)count;
+  return held_out(xs, ys, max);
+}
+
 // A frame is acknowledged only after it passed its checks; a failed read is
 // left in place, so the next poll reads whatever the controller holds then.
 int input_dev_touch_read_multi(int16_t* xs, int16_t* ys, int max) {
+  if (tdp4_panel() == TDP4_PANEL_TFT) return hi_touch_read(xs, ys, max);
   if (!s_touch_ready || !xs || !ys || max <= 0) return 0;
 
   uint8_t f[GT_FRAME_MAX];
@@ -1050,7 +1332,7 @@ int input_dev_touch_read_multi(int16_t* xs, int16_t* ys, int max) {
     uint16_t ry = rd_le16(c + 4);
     if (n == 0)      { dx0 = (int16_t)rx; dy0 = (int16_t)ry; }
     else if (n == 1) { dx1 = (int16_t)rx; dy1 = (int16_t)ry; }
-    raw_to_ui(rx, ry, &s_held_x[n], &s_held_y[n]);
+    raw_to_ui(rx, ry, GT_RAW_W, GT_RAW_H, &s_held_x[n], &s_held_y[n]);
     n++;
   }
   s_held_n  = n;

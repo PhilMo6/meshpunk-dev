@@ -209,8 +209,10 @@ static void board_init(void) {
   tdp4_board_init();   // logs its own FAIL line
 }
 
-// RM69A10 AMOLED: the level is a panel register (display_dev_brightness,
-// 0..16); display_dev_backlight_init() parks the unused boost converter.
+// display_dev_brightness() takes 0..16 on both versions of the board. AMOLED:
+// the level is a panel register and display_dev_backlight_init() parks the
+// unused boost converter. TFT: display_dev_backlight_init() puts the PT4103
+// backlight's EN pin on PWM.
 static void board_backlight_on(void) {
   display_dev_backlight_init();
   display_dev_brightness(16);
@@ -222,11 +224,13 @@ static void board_backlight_on(void) {
 
 #if defined(BOARD_TDISPLAY_P4)
 
-// The TFT boards' 320 x 240 layout, centred on the panel backend's 616 x 284
-// native landscape (boards/tdisplay_p4_board.h). Everything is drawn as RGB565
-// rectangles through display_dev_blit(), from s_strip: up to 320 x 32 pixels.
-static const int      kUiX   = (TDP4_UI_W - 320) / 2;
-static const int      kUiY   = (TDP4_UI_H - 240) / 2;
+// The S3 boards' 320 x 240 layout, centred on the panel backend's native
+// landscape (616 x 284 on the AMOLED version, 584 x 270 on the TFT version,
+// boards/tdisplay_p4_board.h); ui_init() sets the origin. Everything is drawn
+// as RGB565 rectangles through display_dev_blit(), from s_strip: up to
+// 320 x 32 pixels.
+static int            s_ui_x = 0;
+static int            s_ui_y = 0;
 static const int      kStripRows = 32;
 static const uint16_t kBlack = 0x0000;
 static const uint16_t kWhite = 0xFFFF;
@@ -240,7 +244,7 @@ static void ui_fill(int x, int y, int w, int h, uint16_t color) {
   for (int i = 0; i < w * rows; i++) s_strip[i] = color;
   for (int done = 0; done < h; done += kStripRows) {
     int n = (h - done) < kStripRows ? (h - done) : kStripRows;
-    display_dev_blit(kUiX + x, kUiY + y + done, w, n, s_strip);
+    display_dev_blit(s_ui_x + x, s_ui_y + y + done, w, n, s_strip);
   }
 }
 
@@ -281,11 +285,13 @@ static void ui_text(int x, int y, const char* text, int scale) {
     }
     cx += advance * scale;
   }
-  display_dev_blit(kUiX + x, kUiY + y, w, h, s_strip);
+  display_dev_blit(s_ui_x + x, s_ui_y + y, w, h, s_strip);
 }
 
 static void ui_init(void) {
   display_dev_init();   // logs its own FAIL line
+  s_ui_x = (tdp4_ui_w() - 320) / 2;
+  s_ui_y = (tdp4_ui_h() - 240) / 2;
   display_dev_fill_black();
   ui_text(10, 8, "MeshPunk updater", 2);
 }

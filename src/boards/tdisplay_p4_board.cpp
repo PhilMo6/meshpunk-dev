@@ -25,6 +25,8 @@ static uint8_t s_out[2];            // output-register shadows, port 0 / port 1
 static uint8_t s_cfg[2];            // configuration-register shadows (bit 1 = input)
 static bool    s_ready = false;
 static bool    s_done  = false;     // init ran, whatever its result
+static tdp4_panel_t      s_panel = TDP4_PANEL_NONE;
+static volatile uint32_t s_touch_releases = 0;   // tdp4_touch_reset_release() calls
 
 static inline uint8_t io_port(uint8_t io) { return io >= 10 ? 1 : 0; }
 static inline uint8_t io_bit(uint8_t io)  { return io >= 10 ? (uint8_t)(io - 10) : io; }
@@ -76,6 +78,18 @@ bool tdp4_board_ready(void) { return s_ready; }
 
 i2c_master_bus_handle_t tdp4_i2c_bus(void) { return s_bus; }
 
+tdp4_panel_t tdp4_panel(void) { return s_panel; }
+
+int tdp4_panel_w(void) { return s_panel == TDP4_PANEL_TFT ? TDP4_TFT_PANEL_W : TDP4_AMOLED_PANEL_W; }
+int tdp4_panel_h(void) { return s_panel == TDP4_PANEL_TFT ? TDP4_TFT_PANEL_H : TDP4_AMOLED_PANEL_H; }
+
+bool tdp4_touch_reset_release(void) {
+  s_touch_releases = s_touch_releases + 1;
+  return tdp4_exp_set(TDP4_IO_TOUCH_RST, true);
+}
+
+uint32_t tdp4_touch_reset_count(void) { return s_touch_releases; }
+
 // esp-hosted's co-processor reset (libraries/esp_hosted, MESHPUNK patch):
 // `level` is the C6 EN level, high = run. The host library pulses it inside
 // esp_hosted_connect_to_slave(), which Arduino's esp32-hal-hosted.c runs at
@@ -119,6 +133,39 @@ static void bus_clear(void) {
   esp_rom_delay_us(5);
 }
 
+// Panel check, LilyGo's sequence (lilygo_device_driver t_display_p4
+// DetectScreenType): the touch controller's reset, 30 ms low then 100 ms
+// high, then an address probe at 0x5D. The AMOLED version's GT9895 answers
+// there once out of reset. The TFT version's touch controller is part of
+// the HI8561 panel driver, at 0x68, and answers only after the panel is
+// initialised; no other device on this bus uses 0x5D (LilyGo's v1 config).
+// ACK = AMOLED, NACK = TFT (the display backend then checks the HI8561's
+// panel id), any other probe result = no panel.
+#define PANEL_PROBE_ADDR 0x5D
+
+static void panel_check(void) {
+  if (!tdp4_exp_set(TDP4_IO_TOUCH_RST, false)) {
+    SLog.println("[P4] FAIL: panel check: expander write (touch reset low)");
+    return;
+  }
+  delay(30);
+  if (!tdp4_exp_set(TDP4_IO_TOUCH_RST, true)) {
+    SLog.println("[P4] FAIL: panel check: expander write (touch reset high)");
+    return;
+  }
+  delay(100);
+  const esp_err_t r = i2c_master_probe(s_bus, PANEL_PROBE_ADDR, 50);
+  if (r == ESP_OK) {
+    s_panel = TDP4_PANEL_AMOLED;
+    SLog.println("[P4] panel: AMOLED version (GT9895 answers at 0x5D)");
+  } else if (r == ESP_ERR_NOT_FOUND) {
+    s_panel = TDP4_PANEL_TFT;
+    SLog.println("[P4] panel: TFT version (nothing at 0x5D; the display backend checks the HI8561's id)");
+  } else {
+    SLog.printf("[P4] FAIL: panel check: probe at 0x5D returned %s\n", esp_err_to_name(r));
+  }
+}
+
 // Power-up sequence = the wadamesh powerOnSequence (200 ms phases, final
 // states VCCA LOW, 5V HIGH, 3V3 LOW), then the card, radio and touch lines,
 // then a C6 power cycle — the order rung 2 ran before every panel bring-up
@@ -133,7 +180,7 @@ bool tdp4_board_init(void) {
   bus_cfg.i2c_port = TDP4_I2C_PORT;
   bus_cfg.sda_io_num = (gpio_num_t)TDP4_I2C_SDA;
   bus_cfg.scl_io_num = (gpio_num_t)TDP4_I2C_SCL;
-  bus_cfg.clk_source = I2C_CLK_SRC_DEFAULT;
+  bus_cfg.lp_source_clk = LP_I2C_SCLK_DEFAULT;   // the LP controller's clock (RTC_FAST)
   bus_cfg.glitch_ignore_cnt = 7;
   bus_cfg.flags.enable_internal_pullup = true;
   if (i2c_new_master_bus(&bus_cfg, &s_bus) != ESP_OK) {
@@ -228,6 +275,7 @@ bool tdp4_board_init(void) {
   s_ready = true;
   SLog.printf("[P4] board up: XL9535 out=%02X/%02X, rails cycled (IO10 high, 5V high, 3V3 low), Ethernet PHY in reset, LDO4 3300 mV\n",
               s_out[0], s_out[1]);
+  panel_check();
   return true;
 }
 
