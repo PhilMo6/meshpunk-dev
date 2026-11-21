@@ -27,7 +27,7 @@ void ble_proto_select_and_init(void);
 void ble_proto_start(void);
 void ble_proto_loop(void);
 void ble_proto_stop(void);               // full stop of the current selection
-void ble_proto_resume(void);             // init+start the current selection again
+bool ble_proto_resume(void);             // init+start the current selection again; true once it runs
 void ble_proto_flush(void);
 
 // Live selection change (picker/bindings): validates the target against the

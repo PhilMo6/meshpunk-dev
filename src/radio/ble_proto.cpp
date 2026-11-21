@@ -218,14 +218,16 @@ void ble_proto_stop(void) {
     s_running = false;
 }
 
-void ble_proto_resume(void) {
-    if (!s_ops || s_running) return;
+bool ble_proto_resume(void) {
+    if (!s_ops) return false;
+    if (s_running) return true;
     MESH_LOCK();
     bool ok = s_ops->init && s_ops->init(&s_host_api) &&
               s_ops->start && s_ops->start();
     MESH_UNLOCK();
     if (ok) s_running = true;
     else    SLog.printf("[BLEPROTO] '%s' resume failed\n", s_ops->id);
+    return ok;
 }
 
 // ── Live selection ───────────────────────────────────────────────────────────

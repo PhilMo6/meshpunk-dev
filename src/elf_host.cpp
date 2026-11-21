@@ -13,6 +13,7 @@
 #include "tdeck_link.h"    // peer link: gblink + dgram veneers, module-exit detach
 #include "net_bridge.h"    // module sockets: close-all after every run
 #include "screenshot.h"    // screen capture staging + PNG writer
+#include "radio/ble_proto.h"    // ble_proto_stop/resume: _ble_launch_pause
 
 #include <Arduino.h>
 #include <Ticker.h>
@@ -3084,6 +3085,17 @@ static void* launch_image_take(size_t size, void* ctx) {
     return im->mem;
 }
 
+// Bluetooth that _ble_launch_pause stopped for a launch comes back when the
+// module run is over, before Lua is rebuilt; a failure is posted to the bell.
+static bool s_ble_resume_after_module = false;
+
+static void ble_launch_resume(void) {
+    if (!s_ble_resume_after_module) return;
+    s_ble_resume_after_module = false;
+    if (!ble_proto_resume())
+        notify_post("Bluetooth did not come back after the game: select it again in Settings > Ble.");
+}
+
 // elf_image_size() of a module file, from the file's first bytes. 0 when
 // they cannot be read or do not hold the file's program header table.
 static uint32_t launch_image_size(const char* path) {
@@ -3146,6 +3158,7 @@ int elf_host_run_pending(void) {
             snprintf(msg, sizeof(msg), "App launch failed: can't read %s", base);
             notify_post(msg);
         }
+        ble_launch_resume();
         s_elf_running = false;
         return -3;
     }
@@ -3453,6 +3466,7 @@ int elf_host_run_pending(void) {
         }
         notify_post(msg);
     }
+    ble_launch_resume();
     s_elf_running = false;
     return result;
 }
@@ -3501,4 +3515,26 @@ static int lua_elf_touch_layout(lua_State* L) {
 void elf_host_register_lua(lua_State* L) {
     lua_register(L, "_launch_elf", lua_launch_elf);
     lua_register(L, "_elf_touch_layout", lua_elf_touch_layout);
+    // _ble_launch_pause(on): on = Bluetooth stops now, the saved setting
+    // unchanged, and comes back when the next module run is over; returns
+    // whether it was running. off = it comes back now (a launch that did not
+    // happen); returns whether it runs.
+    lua_register(L, "_ble_launch_pause", [](lua_State* L) -> int {
+        if (lua_toboolean(L, 1)) {
+            const bool was = ble_proto_running();
+            if (was) {
+                ble_proto_stop();
+                s_ble_resume_after_module = true;
+            }
+            lua_pushboolean(L, was);
+        } else {
+            bool runs = ble_proto_running();
+            if (s_ble_resume_after_module) {
+                s_ble_resume_after_module = false;
+                runs = ble_proto_resume();
+            }
+            lua_pushboolean(L, runs);
+        }
+        return 1;
+    });
 }
