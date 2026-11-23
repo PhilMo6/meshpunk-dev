@@ -4,16 +4,23 @@
 # every board: ELF module artifacts are per CPU architecture — the Xtensa
 # boards' "<x>.elf" files and the RISC-V (T-Display P4) "<x>.rv32.elf"
 # files sit side by side (docs/DEVICE_EXPANSION_PLAN_2026-09-08.md 3.1).
-# ships(rel_path, arch, board) is the single rule set; two consumers apply
-# it:
+# ships(rel_path, arch, board) is the single rule set and
+# shipped_bytes(rel_path, full_path, arch) the content a kept file ships
+# with; three consumers apply them:
 #
-#  * make_data_pack.py (the S3 release envs' embedded pack) skips the files
-#    the board does not ship;
+#  * make_data_pack.py (the release envs' embedded first-boot pack) skips
+#    the files the board does not ship and packs shipped_bytes();
 #  * this file as an extra_script (pre:) for the buildfs/uploadfs targets:
-#    it stages the kept files into $BUILD_DIR/data_filtered and points the
-#    filesystem-image builder (PROJECT_DATA_DIR) at that copy, so the image
-#    on the device carries only the board's files. Firmware builds are not
-#    touched.
+#    stage() copies the kept files into $BUILD_DIR/data_filtered and points
+#    the filesystem-image builder (PROJECT_DATA_DIR) at that copy, so the
+#    image on the device carries only the board's files. Firmware builds are
+#    not touched;
+#  * merge_bin.py builds the Launcher payload image from stage()'s copy.
+#
+# A ".version" marker ships with a "target=<arch>" line added: the App
+# Library takes a marker without one as another target's build whenever the
+# catalog entry lists files for this target (App Library build_missing).
+# The markers in data/ carry no target line: one tree serves every board.
 #
 # Arch comes from the board's MCU (board_build / board JSON "build.mcu"):
 # esp32s3 -> "xtensa", esp32p4 -> "rv32". Board-specific skips go into
@@ -50,6 +57,8 @@ MCU_ARCH = {
 
 FS_TARGETS = {"buildfs", "uploadfs", "uploadfsota"}
 
+MARKER_NAME = ".version"
+
 
 def arch_of(mcu):
     """CPU architecture name for a board JSON "build.mcu" value."""
@@ -67,6 +76,34 @@ def ships(rel_path, arch, board=None):
         if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(name, pattern):
             return arch in archs
     return True
+
+
+def shipped_bytes(rel_path, full_path, arch):
+    """The content the board of architecture `arch` ships for data/<rel_path>.
+
+    A ".version" marker gets "target=<arch>" appended, in the shape
+    lib/downloader.lua writes: version, location and category lines, then
+    the prefix-tagged lines, joined by "\\n" with no trailing newline. Lines
+    1-3 are positional (downloader read_version), so empty lines after them
+    at the end are dropped and a shorter marker gets an empty category line
+    first. A marker that already has a target line stops the build. Every
+    other file ships unchanged.
+    """
+    with open(full_path, "rb") as f:
+        data = f.read()
+    if rel_path.replace(os.sep, "/").rsplit("/", 1)[-1] != MARKER_NAME:
+        return data
+    lines = data.decode("utf-8").replace("\r", "").split("\n")
+    if any(ln.startswith("target=") for ln in lines):
+        raise RuntimeError("data_filter: data/%s already has a target= line; "
+                           "the markers in data/ serve every board"
+                           % rel_path.lstrip("/"))
+    while len(lines) > 3 and lines[-1] == "":
+        lines.pop()
+    while len(lines) < 3:
+        lines.append("")
+    lines.append("target=" + arch)
+    return "\n".join(lines).encode("utf-8")
 
 
 def walk_kept(data_dir, arch, board=None):
@@ -96,7 +133,11 @@ def stage(data_dir, out_dir, arch, board=None):
                 continue
             dst = os.path.join(out_dir, rel.replace("/", os.sep))
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copy2(full, dst)
+            if name == MARKER_NAME:
+                with open(dst, "wb") as f:
+                    f.write(shipped_bytes(rel, full, arch))
+            else:
+                shutil.copy2(full, dst)
             kept += 1
     return kept, skipped
 

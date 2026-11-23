@@ -547,6 +547,8 @@ end
 function M.home_shortcut()
     local ok, ep = pcall(require, "lib/emoji_popup")
     if ok and ep and ep.close then pcall(ep.close) end
+    local ok_osk, osk = pcall(require, "lib/osk")
+    if ok_osk and osk and osk.close then pcall(osk.close) end
     if topbar.closeNotifPanel then pcall(topbar.closeNotifPanel) end
     if topbar.closePowerPanel then pcall(topbar.closePowerPanel) end
     M.go_home()

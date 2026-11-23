@@ -842,21 +842,8 @@ show_inbox = function()
         return b
     end
 
-    ctrl("Exit", 50, function()
-        messages:onMessage(nil)
-        messages:onDirectMessage(nil)
-        messages:onContactUpdate(nil)
-        messages:onAck(nil)
-        -- Drop everything this session loaded: the summaries and any open
-        -- chat's history bucket. Rebuilt from disk on the next Messenger open.
-        -- The unread badge is counter-based, so it's unaffected.
-        messages:freePersisted()
-        -- Also drop the cached 500-contact Lua table (~388KB, pinned in the
-        -- registry by _mesh_get_contacts) — the Messenger is its other consumer.
-        -- go_home's collectgarbage reclaims it; rebuilt on demand next open.
-        pcall(_mesh_drop_contacts_cache)
-        apps.go_home()
-    end)
+    -- go_home runs the close hook (apps.set_on_close, end of file).
+    ctrl("Exit", 50, function() apps.go_home() end)
     ctrl("Channels", 72, function() show_channels() end)
     ctrl("Contacts", 70, function() show_contacts() end)
     ctrl("Node", 48, function() show_my_node() end)
@@ -3061,6 +3048,35 @@ show_contact_detail = function(contact_name)
     close_btn:Label { text = "Close", align = lvgl.ALIGN.CENTER }
     close_btn:onevent(lvgl.EVENT.RELEASED, function() close_popup() end)
 end
+
+-- ── Close ───────────────────────────────────────────────────────
+-- Cleanup for every exit through apps.go_home(): the Exit button and the home
+-- chord. go_home runs it before the manager tears the UI down. Registered
+-- after apps.new_root, which clears an earlier callback.
+apps.set_on_close(function()
+    -- The chat's deferred work (run_live, run_page, run_rebake) returns at its
+    -- alive() check unless current_mode is "chat"; "closed" matches no view.
+    current_mode = "closed"
+    -- Every listener slot this app sets. Each handler is a closure over
+    -- widgets the manager is about to delete.
+    messages:onMessage(nil)
+    messages:onDirectMessage(nil)
+    messages:onRoomMessage(nil)
+    messages:onCliResponse(nil)
+    messages:onConnectionLost(nil)
+    messages:onContactUpdate(nil)
+    messages:onAck(nil)
+    messages:onLoginResult(nil)
+    messages:onStatusText(nil)
+    -- Drop everything this session loaded: the summaries and any open
+    -- chat's history bucket. Rebuilt from disk on the next Messenger open.
+    -- The unread badge is counter-based, so it's unaffected.
+    messages:freePersisted()
+    -- Release the contact tables _mesh_get_contacts pins in the Lua registry
+    -- (~388 KB for 500 contacts); go_home's collectgarbage reclaims them and
+    -- the next _mesh_get_contacts call rebuilds them.
+    pcall(_mesh_drop_contacts_cache)
+end)
 
 -- ── Initial view ────────────────────────────────────────────────
 show_inbox()

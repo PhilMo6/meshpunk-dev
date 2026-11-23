@@ -72,8 +72,8 @@ def build_pack(source, target, env):
             if not data_filter.ships(rel, arch, board):
                 skipped += 1
                 continue
-            with open(full, "rb") as f:
-                files.append((rel, f.read()))
+            # .version markers gain this board's target= line (data_filter).
+            files.append((rel, data_filter.shipped_bytes(rel, full, arch)))
     if skipped:
         print("make_data_pack: %s/%s skips %d file(s) the board does not ship"
               % (board, arch, skipped))

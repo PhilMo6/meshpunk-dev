@@ -1797,6 +1797,23 @@ static void nav_check_valid() {
     nav_depth = w;
 }
 
+// A scope is usually popped from inside the event of the key press that
+// closes it (Enter in a popup's text field or on its button), and the keypad
+// indev keeps dispatching that press after the handler returns. When the
+// object a keypad or encoder is pressing on is deleted, LVGL cancels the rest
+// of the press and ignores the key until it is released, but only when the
+// object is in that indev's group (lv_obj_tree.c obj_delete_core); a pop
+// takes the scope out of the group before the caller deletes it. So the pop
+// does the same for every keypad and encoder indev.
+static void nav_keypad_release_reset() {
+    for (lv_indev_t *i = lv_indev_get_next(NULL); i; i = lv_indev_get_next(i)) {
+        lv_indev_type_t t = lv_indev_get_type(i);
+        if (t != LV_INDEV_TYPE_KEYPAD && t != LV_INDEV_TYPE_ENCODER) continue;
+        if (lv_indev_get_state(i) != LV_INDEV_STATE_RELEASED) lv_indev_wait_release(i);
+        lv_indev_reset(i, NULL);
+    }
+}
+
 static lv_obj_t *nav_find_visible_child(lv_obj_t *cont) {
     int32_t scroll_top = lv_obj_get_scroll_top(cont);
     int32_t cont_h = lv_obj_get_content_height(cont);
@@ -6609,6 +6626,7 @@ void setupLuaVGL() {
   // here and finalized by its own DELETE handler); the parent is re-armed.
   lua_register(L, "_nav_pop", [](lua_State *L) -> int {
     (void)L;
+    nav_keypad_release_reset();
     nav_check_valid();
     NavScope *top = nav_top();
     if (top) {
@@ -7644,6 +7662,26 @@ void setup() {
       bool ok = copyFile(sd_dev_fs(), "/meshpunk/wifi_creds", LittleFS, "/wifi_creds");
       sd_spi_release();
       SLog.printf("[WIFI_CREDS] %s from SD after reflash\n", ok ? "Imported" : "Import FAILED");
+    }
+
+    // The other direction: a card without a copy the internal drive has
+    // (a new card) gets one now. firmware_prefs_save() and wifi_creds_save()
+    // write the card copy only when they run, and wifi_creds_save() runs
+    // only when a network is added, changed or forgotten.
+    if (use_sd_pref && LittleFS.exists("/firmware_prefs") &&
+        !sd_dev_fs().exists("/meshpunk/firmware_prefs")) {
+      sd_spi_take();
+      bool ok = copyFile(LittleFS, "/firmware_prefs", sd_dev_fs(), "/meshpunk/firmware_prefs");
+      sd_spi_release();
+      SLog.printf("[FW_PREFS] %s to SD\n", ok ? "Backed up" : "Backup FAILED");
+    }
+
+    if (use_sd_pref && LittleFS.exists("/wifi_creds") &&
+        !sd_dev_fs().exists("/meshpunk/wifi_creds")) {
+      sd_spi_take();
+      bool ok = copyFile(LittleFS, "/wifi_creds", sd_dev_fs(), "/meshpunk/wifi_creds");
+      sd_spi_release();
+      SLog.printf("[WIFI_CREDS] %s to SD\n", ok ? "Backed up" : "Backup FAILED");
     }
   } else {
     SLog.println("[SD] Card mount FAILED");
