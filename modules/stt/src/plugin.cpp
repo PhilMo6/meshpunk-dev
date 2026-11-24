@@ -5,6 +5,8 @@
 //
 // App commands (_audio_plug_write):
 //   model <path>  open the model file and load its resident tensors
+//   words <path>  the custom words become those of this word file (words.h);
+//                 the reply is "S:words <n>"
 //   start         begin taking audio from the open mic session (key down)
 //   stop          stop taking audio; what is left is transcribed (key up)
 //   cancel        drop the audio not transcribed yet, end the pass running
@@ -29,10 +31,17 @@
 // clip and starts the next one too (the overlap); this clip's text keeps
 // the tokens of the overlap's first half, the next clip's text those of its
 // second half, and a word that both clips (or neither) put on their side is
-// matched by its token id, so a word at the cut comes out once. A clip after a cut
-// whose chunks, past the overlap, are all no louder than 1.5x the overlap
-// (the pause the cut found) is skipped as silence. A listen or file of
-// fewer than 2 chunks is not transcribed.
+// matched by its token id, so a word at the cut comes out once. A custom
+// word (words.h) that begins before the overlap and reaches into it is
+// written by this clip, and the next clip does not look for it again; one
+// that begins in the overlap is left to the next clip, which sees all of
+// the overlap and what follows, and this clip's text ends where that word
+// begins when that is before the overlap's middle. A clip after a cut is
+// skipped as silence when the cut found a pause (the overlap is no louder
+// than a quarter of the loudest chunk of the listen or file) and its chunks
+// past the overlap are all no louder than 1.5x the overlap, unless a custom
+// word was left to it. A listen or file of fewer than 2 chunks is not
+// transcribed.
 //
 // Timing: commands and the microphone's audio are taken after each block of
 // a tiled matrix multiply (port.h stt_tile_done), after each layer and
@@ -66,6 +75,7 @@
 #include <conformer_pre_encode.h>
 #include <conformer_tokenizer.h>
 #include <conformer_tensor_ids.h>
+#include <words.h>
 
 namespace
 {
@@ -110,6 +120,7 @@ namespace
     bool g_stop_pending = false;   // stop taken: finish the rest
     bool g_cancel = false;         // cancel taken: drop the rest, end the pass
     uint32_t g_session_chunks = 0; // chunks through the front end this listen/file
+    uint32_t g_session_peak = 0;   // the loudest chunk (mean |sample|) of this listen/file
     uint32_t g_mic_dropped0 = 0;   // the mic ring's drop count at start
     uint32_t g_mic_dropped = 0;    // samples the ring dropped from start to the end of capture
 
@@ -119,6 +130,7 @@ namespace
     int16_t g_scratch[256];                   // mic audio that is dropped
 
     constexpr uint32_t kNoToken = 0xFFFFFFFFu;
+    constexpr uint16_t kNoFrame = 0xFFFFu;
 
     struct Engine
     {
@@ -128,12 +140,23 @@ namespace
         uint8_t count = 0;
         bool overlap = false;                     // chunks[0] is the last cut's chunk
         // The last cut's chunk as the clip before it decoded it (CTC token
-        // ids, kNoToken = none): its last emission in the chunk's first half
-        // (kept there) and its first emission in the second half (left to
-        // this clip).
+        // ids, kNoToken = none): its last emission in the part of the chunk
+        // its text kept (the first half, or less: carry_held) and its first
+        // emission in the rest (left to this clip).
         uint32_t carry_kept = kNoToken;
         uint32_t carry_next = kNoToken;
+        // Custom words (words.h) at the last cut, for the clip after it
+        // (kNoFrame = none). carry_word_last: the last frame of the cut's
+        // chunk that a word the clip before wrote reaches to (a word that
+        // began before the chunk). carry_held: the frame of the chunk where
+        // a word begins that the clip before left to this clip; the clip
+        // before ended its text there, or at the chunk's middle when the
+        // word begins after it.
+        uint16_t carry_word_last = kNoFrame;
+        uint16_t carry_held = kNoFrame;
     };
+    // Custom words Transcribe takes from words::Spot per clip.
+    constexpr uint32_t kMaxPlaced = 8;
     alignas(Engine) uint8_t g_engine_mem[sizeof(Engine)];
     Engine *g_engine = nullptr;
 
@@ -224,6 +247,8 @@ namespace
             g_engine->overlap = false;
             g_engine->carry_kept = kNoToken;
             g_engine->carry_next = kNoToken;
+            g_engine->carry_word_last = kNoFrame;
+            g_engine->carry_held = kNoFrame;
         }
     }
 
@@ -305,6 +330,10 @@ namespace
         const uint8_t at = g_engine->count;
         g_engine->chunks[at] = conformer::PreEncode(g_engine->pre.Forward(pcm, kChunkSize));
         g_engine->energy[at] = sum / kChunkSize;
+        if (g_engine->energy[at] > g_session_peak)
+        {
+            g_session_peak = g_engine->energy[at];
+        }
         g_engine->count++;
         g_session_chunks++;
     }
@@ -411,6 +440,42 @@ namespace
         g_engine->overlap = keep_last;
     }
 
+    // The text of the frames [first, end) of a clip's tokens, as
+    // conformer::Decode writes it (a token repeated from the frame before is
+    // not written again), with a custom word's token (words.h) written as a
+    // space and the word's text. Returns the text's length in bytes.
+    size_t DecodeClip(const uint32_t *tok, const uint32_t first, const uint32_t end, char *buffer, const size_t cap)
+    {
+        size_t len = 0;
+        buffer[0] = 0;
+        uint32_t prev = first > 0 ? tok[first - 1] : conformer::kBlankToken;
+        for (uint32_t i = first; i < end; i++)
+        {
+            const uint32_t t = tok[i];
+            if (t != conformer::kBlankToken && t != prev)
+            {
+                const bool word = t > conformer::kBlankToken;
+                const char *text = word ? words::Text(t) : conformer::Piece(t);
+                if (text != nullptr)
+                {
+                    const size_t n = strlen(text) + (word ? 1 : 0);
+                    if (len + n >= cap)
+                    {
+                        break;
+                    }
+                    if (word)
+                    {
+                        buffer[len++] = ' ';
+                    }
+                    memcpy(buffer + len, text, strlen(text) + 1);
+                    len += strlen(text);
+                }
+            }
+            prev = t;
+        }
+        return len;
+    }
+
     // Transcribe the first n chunks as one clip. at_cut: the clip ends at a
     // cut, so its last chunk also starts the next clip (the overlap). false
     // when the pass was ended (cancel or unload).
@@ -419,8 +484,12 @@ namespace
         const bool overlap_front = g_engine->overlap;
         if (overlap_front)
         {
-            // A clip after a cut is silence when nothing past its overlap
-            // is louder than 1.5x the pause the cut found (the overlap).
+            // A clip after a cut is silence when the cut found a pause (its
+            // chunk, the overlap, is no louder than a quarter of the loudest
+            // chunk of the listen or file) and nothing past the overlap is
+            // louder than 1.5x that pause. A cut in the middle of speech is
+            // no pause: the clip after it is transcribed. A clip the one
+            // before left a custom word to (carry_held) is not skipped.
             uint32_t loudest = 0;
             for (uint8_t i = 1; i < n; i++)
             {
@@ -429,13 +498,15 @@ namespace
                     loudest = g_engine->energy[i];
                 }
             }
-            if (loudest * 2 <= g_engine->energy[0] * 3)
+            if (g_engine->carry_held == kNoFrame && g_engine->energy[0] * 4 <= g_session_peak &&
+                loudest * 2 <= g_engine->energy[0] * 3)
             {
                 PublishF("S:skipped a quiet clip of %u ms",
                          static_cast<unsigned>(n * kChunkSize * 1000U / kSamplingRate));
                 ShiftChunks(n, at_cut);
                 g_engine->carry_kept = kNoToken;
                 g_engine->carry_next = kNoToken;
+                g_engine->carry_word_last = kNoFrame;
                 return true;
             }
         }
@@ -457,20 +528,63 @@ namespace
         {
             return false;   // ended mid-pass
         }
-        const tlib::Tensor<uint32_t> tokens = tlib::ops::argmax(logits);
-        assert(tokens.Numel() == frames_per_chunk * n);
-        const uint32_t *tok = tokens.DataImm();
-        // An overlap chunk's first half belongs to the clip it ends, its
-        // second half to the clip it starts. The two clips see the chunk with
-        // different context, so a word near its middle can fall on the same
-        // side in both (twice) or on neither (lost): the token ids decide.
+        tlib::Tensor<uint32_t> tokens = tlib::ops::argmax(logits);
+        const uint32_t frames = frames_per_chunk * n;
+        assert(tokens.Numel() == frames);
+        uint32_t *tok = tokens.Data();
         const uint32_t half = frames_per_chunk / 2;
+
+        // The cut chunk's first frame, when this clip ends at a cut.
+        const uint32_t o0 = frames_per_chunk * (n - 1);
+        // The frame of this clip's first chunk where a custom word begins
+        // that the clip before left to this clip (frames = none), and where
+        // the clip before ended its text in that chunk.
+        const uint32_t left_at =
+            (overlap_front && g_engine->carry_held != kNoFrame) ? g_engine->carry_held : frames;
+        const uint32_t split = left_at < half ? left_at : half;
+
+        // Custom words (words.h). The frames of this clip's first chunk that
+        // a word the clip before wrote reaches to become blank, and after
+        // them the pieces that continue a word (no leading space), up to the
+        // next word or the word left to this clip: the clip before wrote all
+        // of that word. At a cut, a word that begins in the cut chunk is
+        // held (words::Spot) for the next clip, which sees all of that chunk
+        // and what follows it.
+        uint32_t spot_from = 0;
+        if (overlap_front && g_engine->carry_word_last != kNoFrame)
+        {
+            uint32_t f = 0;
+            for (; f <= g_engine->carry_word_last && f < frames; f++)
+            {
+                tok[f] = conformer::kBlankToken;
+            }
+            while (f < left_at && (tok[f] == conformer::kBlankToken || conformer::Piece(tok[f])[0] != ' '))
+            {
+                tok[f] = conformer::kBlankToken;
+                f++;
+            }
+            spot_from = f;
+        }
+        g_engine->carry_word_last = kNoFrame;
+        g_engine->carry_held = kNoFrame;
+        words::Placed placed[kMaxPlaced];
+        uint32_t held = frames;
+        const uint32_t n_placed = words::Spot(logits.DataImm(), frames, logits.Shape(1), tok, spot_from,
+                                              at_cut ? o0 : frames, placed, kMaxPlaced, &held);
+
+        // An overlap chunk is divided at `split`: its middle, or the frame
+        // before it where a custom word begins that the clip it ends left to
+        // the clip it starts. The frames before `split` belong to the clip
+        // the chunk ends, the others to the clip it starts. The two clips
+        // see the chunk with different context, so a word near the split can
+        // fall on the same side in both (twice) or on neither (lost): the
+        // token ids decide.
         uint32_t first = 0;
         if (overlap_front)
         {
-            first = half;
-            uint32_t b1_last = kNoToken, b1_frame = 0;   // last emission in [0, half)
-            for (uint32_t f = 0; f < half; f++)
+            first = split;
+            uint32_t b1_last = kNoToken, b1_frame = 0;   // last emission in [0, split)
+            for (uint32_t f = 0; f < split; f++)
             {
                 if (Emits(tok, f))
                 {
@@ -478,8 +592,8 @@ namespace
                     b1_frame = f;
                 }
             }
-            uint32_t b2_frame = frames_per_chunk;        // first emission in [half, chunk)
-            for (uint32_t f = half; f < frames_per_chunk; f++)
+            uint32_t b2_frame = frames_per_chunk;        // first emission in [split, chunk)
+            for (uint32_t f = split; f < frames_per_chunk; f++)
             {
                 if (Emits(tok, f))
                 {
@@ -499,21 +613,38 @@ namespace
                     first++;
                 }
             }
+            // A custom word this clip took that begins before `first` and
+            // runs past it is written by this clip: the clip before saw only
+            // its start, and wrote what its own tokens spelled there.
+            for (uint32_t i = 0; i < n_placed; i++)
+            {
+                if (placed[i].first < first && placed[i].last >= first)
+                {
+                    first = placed[i].first;
+                }
+            }
         }
-        const uint32_t end = at_cut ? frames_per_chunk * (n - 1) + half : frames_per_chunk * n;
+        uint32_t end = frames_per_chunk * n;
         if (at_cut)
         {
-            const uint32_t o0 = frames_per_chunk * (n - 1);   // the cut chunk's first frame
+            // This clip's text ends at the cut chunk's middle, or before it
+            // where a held custom word begins.
+            const uint32_t cut_split = (held < o0 + half) ? held - o0 : half;
+            end = o0 + cut_split;
+            if (held < frames)
+            {
+                g_engine->carry_held = static_cast<uint16_t>(held - o0);
+            }
             g_engine->carry_kept = kNoToken;
             g_engine->carry_next = kNoToken;
-            for (uint32_t f = o0; f < o0 + half; f++)
+            for (uint32_t f = o0; f < end; f++)
             {
                 if (Emits(tok, f))
                 {
                     g_engine->carry_kept = tok[f];
                 }
             }
-            for (uint32_t f = o0 + half; f < o0 + frames_per_chunk; f++)
+            for (uint32_t f = end; f < o0 + frames_per_chunk; f++)
             {
                 if (Emits(tok, f))
                 {
@@ -521,10 +652,20 @@ namespace
                     break;
                 }
             }
+            // The last frame of the cut chunk that a custom word this clip
+            // wrote reaches to (such a word begins before the chunk).
+            for (uint32_t i = 0; i < n_placed; i++)
+            {
+                if (placed[i].last >= o0 &&
+                    (g_engine->carry_word_last == kNoFrame || placed[i].last - o0 > g_engine->carry_word_last))
+                {
+                    g_engine->carry_word_last = static_cast<uint16_t>(placed[i].last - o0);
+                }
+            }
         }
         g_text[0] = 'T';
         g_text[1] = ':';
-        conformer::Decode(tokens, first, end, g_text + 2, sizeof(g_text) - 2);
+        DecodeClip(tok, first, end, g_text + 2, sizeof(g_text) - 2);
         Publish(g_text);
         const uint32_t ms = g_api->ticks_ms() - t0;
         PublishF("S:clip of %u ms in %u ms; model reads %u KB in %u ms; heap peak %u KB",
@@ -691,6 +832,7 @@ namespace
         ClearAudio();
         g_taken_samples = 0;
         g_session_chunks = 0;
+        g_session_peak = 0;
         g_stop_pending = false;
         g_cancel = false;
         g_state = state;
@@ -875,12 +1017,51 @@ namespace
         }
     }
 
+    // The custom words (words.h) become those of a word file, read whole
+    // through the tile. A file that cannot be opened or read, or is larger
+    // than the tile, leaves the list empty.
+    void CmdWords(const char *path)
+    {
+        const int h = g_api->file_open(path);
+        if (h < 0)
+        {
+            words::Load("", 0, nullptr);
+            PublishF("S:words 0: cannot open %.100s", path);
+            return;
+        }
+        const uint32_t size = g_api->file_size(h);
+        uint8_t *tile = stt_tile();
+        const bool fits = size <= kTileBytes;
+        const bool ok = fits && (size == 0 || g_api->file_read(h, tile, size) == static_cast<int32_t>(size));
+        g_api->file_close(h);
+        if (!ok)
+        {
+            words::Load("", 0, nullptr);
+            PublishF("S:words 0: %.100s %s", path, fits ? "could not be read" : "is too large");
+            return;
+        }
+        uint32_t skipped = 0;
+        const uint32_t n = words::Load(reinterpret_cast<const char *>(tile), size, &skipped);
+        if (skipped)
+        {
+            PublishF("S:words %u (%u lines left out)", static_cast<unsigned>(n), static_cast<unsigned>(skipped));
+        }
+        else
+        {
+            PublishF("S:words %u", static_cast<unsigned>(n));
+        }
+    }
+
     void HandleCommand(char *cmd)
     {
         const bool ready = g_state == State::Idle;
         if (strncmp(cmd, "model ", 6) == 0)
         {
             CmdModel(cmd + 6);
+        }
+        else if (strncmp(cmd, "words ", 6) == 0)
+        {
+            CmdWords(cmd + 6);
         }
         else if (strcmp(cmd, "start") == 0)
         {

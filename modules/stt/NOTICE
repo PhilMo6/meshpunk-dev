@@ -2,6 +2,10 @@ stt.audioplug.elf - Meshpunk's speech-to-text audio plugin
 
 Meshpunk's own files: src/plugin.cpp, src/port.h, src/config.h (its
 memory and clip values; the audio and model-file values are upstream's),
+src/words.* (the custom words: Meshpunk's code for the method of "Fast
+Context-Biasing for CTC and Transducer ASR models with CTC-based Word
+Spotter", Andrusenko et al., Interspeech 2024, arXiv 2406.07096, with that
+paper's two weights; none of NVIDIA NeMo's code is in it),
 src/profile.*, src/dsp/exact_angle.*, src/tlib_ops/kernels_p4/,
 src/tlib_ops/src/tlib_linear_impl_c.cpp,
 src/tlib_ops/src/tlib_quantize_impl_c.cpp, test/, build.ps1.

@@ -32,7 +32,8 @@
 # the P4's loader opens the .rv32.elf beside it, elf_arch_path), and its
 # module-src mirror. Voice to Text is download-only: its model.bin comes from
 # the catalog, so the firmware data tree has no copy of the app.
-#   src/            the plugin (plugin.cpp), its config and the engine seam (port.h)
+#   src/            the plugin (plugin.cpp), its custom words (words.*), its config
+#                   and the engine seam (port.h)
 #   src/tlib*       upstream conformer-stt-s3's tensor library, ops and kernels
 #                   (tlib_kernels_c.* the portable kernels)
 #   src/conformer   upstream's model code

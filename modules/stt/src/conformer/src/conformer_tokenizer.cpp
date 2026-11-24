@@ -1,8 +1,8 @@
 // Modified for Meshpunk (2026-11-12) from conformer-stt-s3 libs/conformer/
 // src/conformer_tokenizer.cpp (Apache-2.0, Copyright 2026 lspr98): the
 // vocabulary is a table of C strings instead of std::string, Decode writes
-// into a caller's buffer and takes a frame range, and the blank token id is
-// in the header.
+// into a caller's buffer and takes a frame range, the blank token id is in
+// the header, and Piece() gives a vocabulary token's text.
 
 #include "conformer_tokenizer.h"
 
@@ -112,6 +112,12 @@ namespace conformer
         " wood", " field", " above", " ensure", " immediate", " figure", " foreign", " available",
         " insurance", " proposal", " doubt", " strength", " difference", " stood", " implement",
         " economy", " detail", " umhum", " restaurant", " collect", " global", " broke", "q"};
+
+    const char *Piece(const uint32_t token)
+    {
+        assert(token < kBlankToken);
+        return kVocabulary[token];
+    }
 
     size_t Decode(const tlib::TensorView<uint32_t> &tokens, uint32_t first, uint32_t end, char *buffer, size_t cap)
     {

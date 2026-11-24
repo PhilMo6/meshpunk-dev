@@ -1,7 +1,8 @@
 // Modified for Meshpunk (2026-11-12) from conformer-stt-s3 libs/conformer/
 // inc/conformer_tokenizer.h (Apache-2.0, Copyright 2026 lspr98): the text
-// goes into a caller's char buffer instead of a std::string, and only the
-// frames [first, end) are decoded (overlapping clips, plugin.cpp).
+// goes into a caller's char buffer instead of a std::string, only the
+// frames [first, end) are decoded (overlapping clips, plugin.cpp), and
+// Piece() gives a vocabulary token's text (words.cpp, plugin.cpp).
 
 #ifndef CONFORMER_TOKENIZER_H_
 #define CONFORMER_TOKENIZER_H_
@@ -15,6 +16,9 @@ namespace conformer {
 
 // Blank token for CTC decoding (the argmax index after the 1024-token vocabulary)
 inline constexpr uint32_t kBlankToken{1024};
+
+// The text of a vocabulary token (token < kBlankToken).
+const char * Piece(uint32_t token);
 
 /**
  * Decodes frames [first, end) of a token sequence into a text buffer. A
