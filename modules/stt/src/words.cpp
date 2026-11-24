@@ -15,31 +15,31 @@ namespace words
         constexpr uint32_t kListenMax{48};       // a spelling to listen for, its leading space and NUL included
         constexpr uint32_t kMaxPieces{12};       // pieces of one way to write a spelling
         constexpr uint32_t kExtraPieces{1};      // ways of up to this many pieces over the shortest are kept
-        constexpr uint32_t kMaxWays{2048};       // ways to write, all words together
         constexpr uint32_t kMaxWaysPerWord{128};
         constexpr uint32_t kMaxPieceLen{16};     // more than the longest vocabulary piece (14 bytes)
         constexpr uint32_t kMaxStates{2 * kMaxPieces + 1};
         constexpr uint32_t kMaxCandidates{48};
         constexpr uint32_t kVocabulary{conformer::kBlankToken};
         constexpr uint16_t kNoPiece{0xFFFF};
+        constexpr uint16_t kNoFrame{0xFFFF};
         constexpr uint8_t kNoWay{0xFF};
         constexpr float kNone{-1.0e30f};
 
-        // One way to write a word's spelling with vocabulary pieces.
-        struct Way
-        {
-            uint16_t piece[kMaxPieces];
-            uint8_t n;
-            uint8_t word;
-        };
-
         char g_text[kMaxWords][kTextMax];
         uint32_t g_words{0};
-        Way g_way[kMaxWays];
-        uint32_t g_ways{0};
 
-        uint8_t g_piece_len[kVocabulary];
-        bool g_piece_len_set{false};
+        // The ways to write the words' spellings with vocabulary pieces, one
+        // record each in the table Load is given: n | word << 8, then the n
+        // pieces. A way is named by its record's offset.
+        uint16_t *g_table{nullptr};
+        uint32_t g_table_cap{0};    // uint16s
+        uint32_t g_table_used{0};
+
+        // The number of pieces of the way at `way`.
+        inline uint32_t WayN(const uint32_t way)
+        {
+            return g_table[way] & 0xFFu;
+        }
 
         // Load's working state for the spelling being written.
         char g_listen[kListenMax];
@@ -47,6 +47,7 @@ namespace words
         uint16_t g_match[kListenMax][kMaxPieceLen];   // [position][length] = the piece that is there
         uint8_t g_need[kListenMax + 1];               // fewest pieces from a position to the end
         uint16_t g_cur[kMaxPieces];
+        uint32_t g_word_at{0};                        // the first way of the word being loaded
         uint32_t g_word_ways{0};                      // ways the word being loaded has so far
 
         // A way's alignment over a span that Spot may take. Its core is what
@@ -57,7 +58,7 @@ namespace words
         struct Candidate
         {
             float margin;
-            uint16_t way;
+            uint16_t way;          // the way's record in the table
             uint16_t first;        // the span's first frame
             uint16_t last;         // its last frame
             uint16_t core_first;   // set when Spot looks at it for taking
@@ -70,7 +71,6 @@ namespace words
         uint8_t g_end[kMaxFrames];     // a span may end at this frame
         uint8_t g_tokens_before[kMaxFrames + 1];   // tokens of the result that begin before this frame
         float g_base[kMaxFrames];      // the frame's top score
-        uint8_t g_back[kMaxFrames][kMaxStates];
         Candidate g_cand[kMaxCandidates];
         uint32_t g_cands{0};
 
@@ -90,22 +90,20 @@ namespace words
         {
             if (pos == g_listen_len)
             {
-                if (used != target || g_ways >= kMaxWays || g_word_ways >= kMaxWaysPerWord)
+                if (used != target || g_word_ways >= kMaxWaysPerWord || g_table_used + 1 + used > g_table_cap)
                 {
                     return;
                 }
-                for (uint32_t i = g_ways - g_word_ways; i < g_ways; i++)
+                for (uint32_t way = g_word_at; way < g_table_used; way += 1 + WayN(way))
                 {
-                    if (g_way[i].n == used && memcmp(g_way[i].piece, g_cur, used * sizeof(uint16_t)) == 0)
+                    if (WayN(way) == used && memcmp(g_table + way + 1, g_cur, used * sizeof(uint16_t)) == 0)
                     {
                         return;   // another spelling of this word is written the same way
                     }
                 }
-                Way &w = g_way[g_ways];
-                memcpy(w.piece, g_cur, used * sizeof(uint16_t));
-                w.n = static_cast<uint8_t>(used);
-                w.word = word;
-                g_ways++;
+                g_table[g_table_used] = static_cast<uint16_t>(used | (static_cast<uint32_t>(word) << 8));
+                memcpy(g_table + g_table_used + 1, g_cur, used * sizeof(uint16_t));
+                g_table_used += 1 + used;
                 g_word_ways++;
                 return;
             }
@@ -124,14 +122,6 @@ namespace words
         // The ways to write g_listen (g_listen_len bytes), added to `word`.
         void AddSpelling(const uint8_t word)
         {
-            if (!g_piece_len_set)
-            {
-                for (uint32_t t = 0; t < kVocabulary; t++)
-                {
-                    g_piece_len[t] = static_cast<uint8_t>(strlen(conformer::Piece(t)));
-                }
-                g_piece_len_set = true;
-            }
             for (uint32_t pos = 0; pos < g_listen_len; pos++)
             {
                 for (uint32_t len = 0; len < kMaxPieceLen; len++)
@@ -141,12 +131,12 @@ namespace words
             }
             for (uint32_t t = 1; t < kVocabulary; t++)   // token 0 is the model's "unknown" piece
             {
-                const uint32_t len = g_piece_len[t];
+                const char *piece = conformer::Piece(t);
+                const uint32_t len = static_cast<uint32_t>(strlen(piece));
                 if (len == 0 || len >= kMaxPieceLen || len > g_listen_len)
                 {
                     continue;
                 }
-                const char *piece = conformer::Piece(t);
                 for (uint32_t pos = 0; pos + len <= g_listen_len; pos++)
                 {
                     if (memcmp(g_listen + pos, piece, len) == 0)
@@ -216,6 +206,7 @@ namespace words
                 return false;
             }
             const uint8_t word = static_cast<uint8_t>(g_words);
+            g_word_at = g_table_used;
             g_word_ways = 0;
             if (eq == e)
             {
@@ -263,16 +254,16 @@ namespace words
 
         // The score a state adds at a frame: its piece's (odd states) or
         // the blank's (even states), relative to the frame's top score.
-        inline float Rel(const float *row, const float base, const Way &w, const uint32_t state)
+        inline float Rel(const float *row, const float base, const uint16_t *piece, const uint32_t state)
         {
-            return row[(state & 1u) ? w.piece[state >> 1] : kVocabulary] - base;
+            return row[(state & 1u) ? piece[state >> 1] : kVocabulary] - base;
         }
 
         // May state s be entered from state s - 2 (the blank between two
         // pieces left out)? Only between two different pieces.
-        inline bool Skips(const Way &w, const uint32_t s)
+        inline bool Skips(const uint16_t *piece, const uint32_t s)
         {
-            return (s & 1u) && s >= 3 && w.piece[s >> 1] != w.piece[(s >> 1) - 1];
+            return (s & 1u) && s >= 3 && piece[s >> 1] != piece[(s >> 1) - 1];
         }
 
         void Offer(const float margin, const uint32_t way, const uint32_t first, const uint32_t last)
@@ -305,9 +296,10 @@ namespace words
         // best alignment that ends there, offered when it is taken.
         void SpotWay(const float *z, const uint32_t frames, const uint32_t width, const uint32_t way)
         {
-            const Way &w = g_way[way];
-            const uint32_t states = 2u * w.n + 1u;
-            const float bonus = kPieceBonus * static_cast<float>(w.n);
+            const uint32_t n = WayN(way);
+            const uint16_t *piece = g_table + way + 1;
+            const uint32_t states = 2u * n + 1u;
+            const float bonus = kPieceBonus * static_cast<float>(n);
             float v[kMaxStates], nv[kMaxStates];
             uint16_t from[kMaxStates], nfrom[kMaxStates];
             for (uint32_t s = 0; s < states; s++)
@@ -328,7 +320,7 @@ namespace words
                         best = v[s - 1];
                         start = from[s - 1];
                     }
-                    if (Skips(w, s) && v[s - 2] > best)
+                    if (Skips(piece, s) && v[s - 2] > best)
                     {
                         best = v[s - 2];
                         start = from[s - 2];
@@ -340,7 +332,7 @@ namespace words
                     }
                     if (best > kNone * 0.5f)
                     {
-                        nv[s] = best + Rel(row, base, w, s);
+                        nv[s] = best + Rel(row, base, piece, s);
                         nfrom[s] = start;
                     }
                     else
@@ -368,68 +360,74 @@ namespace words
         }
 
         // The best alignment of a way over the frames [first, last]: the
-        // first and the last frame a piece lies on.
-        void PieceFrames(const float *z, const uint32_t width, const Way &w, const uint32_t first, const uint32_t last,
-                         uint16_t *piece_first, uint16_t *piece_last)
+        // first and the last frame a piece lies on. Each state carries the
+        // first and the last piece frame of the best path that ends in it.
+        void PieceFrames(const float *z, const uint32_t width, const uint32_t way, const uint32_t first,
+                         const uint32_t last, uint16_t *piece_first, uint16_t *piece_last)
         {
-            const uint32_t states = 2u * w.n + 1u;
+            const uint16_t *piece = g_table + way + 1;
+            const uint32_t states = 2u * WayN(way) + 1u;
             float v[kMaxStates], nv[kMaxStates];
+            uint16_t pf[kMaxStates], pl[kMaxStates], npf[kMaxStates], npl[kMaxStates];
             for (uint32_t f = first; f <= last; f++)
             {
                 const float *row = z + static_cast<size_t>(f) * width;
                 const float base = g_base[f];
-                uint8_t *back = g_back[f - first];
                 for (uint32_t s = 0; s < states; s++)
                 {
                     float best;
-                    uint8_t src;
+                    uint16_t a = kNoFrame;   // the path's first and last piece frame before f
+                    uint16_t b = kNoFrame;
                     if (f == first)
                     {
                         best = (s <= 1) ? 0.0f : kNone;
-                        src = static_cast<uint8_t>(s);
                     }
                     else
                     {
+                        uint32_t src = s;
                         best = v[s];
-                        src = static_cast<uint8_t>(s);
                         if (s >= 1 && v[s - 1] > best)
                         {
                             best = v[s - 1];
-                            src = static_cast<uint8_t>(s - 1);
+                            src = s - 1;
                         }
-                        if (Skips(w, s) && v[s - 2] > best)
+                        if (Skips(piece, s) && v[s - 2] > best)
                         {
                             best = v[s - 2];
-                            src = static_cast<uint8_t>(s - 2);
+                            src = s - 2;
                         }
+                        a = pf[src];
+                        b = pl[src];
                     }
-                    nv[s] = (best > kNone * 0.5f) ? best + Rel(row, base, w, s) : kNone;
-                    back[s] = src;
+                    if (s & 1u)
+                    {
+                        if (a == kNoFrame)
+                        {
+                            a = static_cast<uint16_t>(f);
+                        }
+                        b = static_cast<uint16_t>(f);
+                    }
+                    nv[s] = (best > kNone * 0.5f) ? best + Rel(row, base, piece, s) : kNone;
+                    npf[s] = a;
+                    npl[s] = b;
                 }
                 memcpy(v, nv, states * sizeof(float));
+                memcpy(pf, npf, states * sizeof(uint16_t));
+                memcpy(pl, npl, states * sizeof(uint16_t));
             }
-            uint32_t s = (v[states - 1] >= v[states - 2]) ? states - 1 : states - 2;
-            *piece_first = static_cast<uint16_t>(last);
-            *piece_last = static_cast<uint16_t>(first);
-            for (uint32_t f = last + 1; f-- > first;)
-            {
-                if (s & 1u)
-                {
-                    if (f > *piece_last)
-                    {
-                        *piece_last = static_cast<uint16_t>(f);
-                    }
-                    *piece_first = static_cast<uint16_t>(f);
-                }
-                s = g_back[f - first][s];
-            }
+            const uint32_t s = (v[states - 1] >= v[states - 2]) ? states - 1 : states - 2;
+            *piece_first = pf[s];
+            *piece_last = pl[s];
         }
     } // namespace
 
-    uint32_t Load(const char *text, const size_t len, uint32_t *skipped)
+    uint32_t Load(const char *text, const size_t len, uint32_t *skipped, uint16_t *table, const size_t table_bytes)
     {
         g_words = 0;
-        g_ways = 0;
+        g_table = table;
+        g_table_cap = static_cast<uint32_t>((table_bytes < kTableMaxBytes ? table_bytes : kTableMaxBytes) /
+                                            sizeof(uint16_t));
+        g_table_used = 0;
         uint32_t left_out = 0;
         const char *end = text + len;
         const char *s = text;
@@ -468,6 +466,11 @@ namespace words
         return g_words;
     }
 
+    size_t TableBytes(void)
+    {
+        return g_table_used * sizeof(uint16_t);
+    }
+
     const char *Text(const uint32_t token)
     {
         return (token >= kFirstToken && token - kFirstToken < g_words) ? g_text[token - kFirstToken] : nullptr;
@@ -477,7 +480,7 @@ namespace words
                   const uint32_t hold_from, Placed *placed, const uint32_t cap, uint32_t *held)
     {
         *held = frames;
-        if (g_ways == 0 || frames == 0 || frames > kMaxFrames || width <= kVocabulary)
+        if (g_table_used == 0 || frames == 0 || frames > kMaxFrames || width <= kVocabulary)
         {
             return 0;
         }
@@ -550,7 +553,7 @@ namespace words
         }
 
         g_cands = 0;
-        for (uint32_t way = 0; way < g_ways; way++)
+        for (uint32_t way = 0; way < g_table_used; way += 1 + WayN(way))
         {
             SpotWay(z, frames, width, way);
         }
@@ -577,7 +580,7 @@ namespace words
             bool free = taken < cap;
             if (free)
             {
-                PieceFrames(z, width, g_way[c.way], c.first, c.last, &c.core_first, &c.core_last);
+                PieceFrames(z, width, c.way, c.first, c.last, &c.core_first, &c.core_last);
                 for (uint32_t f = c.first; f <= c.last; f++)
                 {
                     if (tok[f] != kVocabulary)
@@ -636,7 +639,7 @@ namespace words
             const Candidate &c = g_cand[i];
             if (c.margin != kNone && !c.held)
             {
-                const uint8_t word = g_way[c.way].word;
+                const uint8_t word = static_cast<uint8_t>(g_table[c.way] >> 8);
                 tok[c.core_first] = kFirstToken + word;
                 placed[n++] = Placed{word, c.core_first, c.core_last};
             }

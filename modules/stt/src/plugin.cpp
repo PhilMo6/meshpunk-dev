@@ -4,9 +4,13 @@
 // firmware's audio plugin ABI (src/audio/audio_plugin_abi.h).
 //
 // App commands (_audio_plug_write):
-//   model <path>  open the model file and load its resident tensors
-//   words <path>  the custom words become those of this word file (words.h);
-//                 the reply is "S:words <n>"
+//   model <path>  open the model file and load its resident tensors; the
+//                 custom words are dropped (send words again)
+//   words <path>  the custom words become those of this word file (words.h),
+//                 their table in the part of the resident blocks the model
+//                 leaves free; the reply is "S:words <n>, table <used> of
+//                 <size> bytes", with " (<k> left out)" after <n> when lines
+//                 of the file were left out
 //   start         begin taking audio from the open mic session (key down)
 //   stop          stop taking audio; what is left is transcribed (key up)
 //   cancel        drop the audio not transcribed yet, end the pass running
@@ -50,10 +54,11 @@
 // every 100 ms (Poll).
 //
 // Memory: the tile and the resident tensors' blocks are the plugin's from
-// load to unload (audioplug_ops.needs). The tensor heap and the audio FIFO
-// are taken from the firmware when a listen or a file starts and returned
-// when it ends (TakeWork, ReleaseWork); the engine object lives as long,
-// because its front end keeps tensors in the heap.
+// load to unload (audioplug_ops.needs), and the custom words' table takes
+// what the tensors leave free of the resident blocks. The tensor heap and
+// the audio FIFO are taken from the firmware when a listen or a file starts
+// and returned when it ends (TakeWork, ReleaseWork); the engine object lives
+// as long, because its front end keeps tensors in the heap.
 
 #include <cstdarg>
 #include <cstdint>
@@ -779,6 +784,9 @@ namespace
 
     void CmdModel(const char *path)
     {
+        // The custom words' table is in the resident blocks this load fills
+        // again (CmdWords): the list is emptied first.
+        words::Load("", 0, nullptr, nullptr, 0);
         if (g_model >= 0)
         {
             g_api->file_close(g_model);
@@ -1018,14 +1026,22 @@ namespace
     }
 
     // The custom words (words.h) become those of a word file, read whole
-    // through the tile. A file that cannot be opened or read, or is larger
-    // than the tile, leaves the list empty.
+    // through the tile; their table is the largest part of the resident
+    // blocks the model left free (a model command fills them again). With no
+    // model loaded, or a file that cannot be opened or read or is larger
+    // than the tile, the list is empty.
     void CmdWords(const char *path)
     {
+        if (g_state != State::Idle)
+        {
+            words::Load("", 0, nullptr, nullptr, 0);
+            Publish("S:words 0: no model loaded");
+            return;
+        }
         const int h = g_api->file_open(path);
         if (h < 0)
         {
-            words::Load("", 0, nullptr);
+            words::Load("", 0, nullptr, nullptr, 0);
             PublishF("S:words 0: cannot open %.100s", path);
             return;
         }
@@ -1036,20 +1052,26 @@ namespace
         g_api->file_close(h);
         if (!ok)
         {
-            words::Load("", 0, nullptr);
+            words::Load("", 0, nullptr, nullptr, 0);
             PublishF("S:words 0: %.100s %s", path, fits ? "could not be read" : "is too large");
             return;
         }
+        size_t table_bytes = 0;
+        uint8_t *table = tlib::flash::ResidentFree(&table_bytes);
+        if (table_bytes > words::kTableMaxBytes)
+        {
+            table_bytes = words::kTableMaxBytes;
+        }
         uint32_t skipped = 0;
-        const uint32_t n = words::Load(reinterpret_cast<const char *>(tile), size, &skipped);
+        const uint32_t n = words::Load(reinterpret_cast<const char *>(tile), size, &skipped,
+                                       reinterpret_cast<uint16_t *>(table), table_bytes);
+        char left[32] = "";
         if (skipped)
         {
-            PublishF("S:words %u (%u lines left out)", static_cast<unsigned>(n), static_cast<unsigned>(skipped));
+            snprintf(left, sizeof(left), " (%u left out)", static_cast<unsigned>(skipped));
         }
-        else
-        {
-            PublishF("S:words %u", static_cast<unsigned>(n));
-        }
+        PublishF("S:words %u%s, table %u of %u bytes", static_cast<unsigned>(n), left,
+                 static_cast<unsigned>(words::TableBytes()), static_cast<unsigned>(table_bytes));
     }
 
     void HandleCommand(char *cmd)

@@ -37,14 +37,14 @@ inline constexpr const uint32_t kTileBytes{16 * 1'024};
 inline constexpr const uint32_t kBiasTileBytes{1 * 1'024};
 
 // Plugin memory (plugin.cpp): the blocks the model's resident tensors and
-// tensor table live in (its needs, held from load to unload), and the
-// tensor heap for activations and the audio FIFO between the microphone and
-// the front end (each its own block, held for a listen or a file:
-// TakeWork). STT_MODEL_RESIDENT
-// (the P4 build: 32 MB PSRAM) keeps the whole model there (13,735,424
-// bytes with the table), so no clip reads the SD card, in two blocks of
-// 7 MiB (944 KB to spare): a load needs no 14 MB of contiguous PSRAM.
-// Elsewhere one block holds the front end's tensors only.
+// tensor table live in (its needs, held from load to unload; the custom
+// words' table takes what the model leaves free there), and the tensor heap
+// for activations and the audio FIFO between the microphone and the front
+// end (each its own block, held for a listen or a file: TakeWork).
+// STT_MODEL_RESIDENT (the P4 build: 32 MB PSRAM) keeps the whole model
+// there (13,735,424 bytes with the table), so no clip reads the SD card, in
+// two blocks of 7 MiB (944 KB to spare): a load needs no 14 MB of
+// contiguous PSRAM. Elsewhere one block holds the front end's tensors only.
 //
 // The tensor heap's size. A tensor it cannot hold stops the firmware
 // (tlib::Tensor asserts on a failed allocation). The build with the S3

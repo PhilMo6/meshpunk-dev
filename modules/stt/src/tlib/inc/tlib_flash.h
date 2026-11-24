@@ -2,9 +2,10 @@
 // tlib_flash.h (Apache-2.0, Copyright 2026 lspr98): the model file is read
 // from SD through the plugin host (port.h stt_model_read) instead of being
 // memory-mapped from flash. Tensors can be copied once into resident memory
-// (MakeResident; MapTensor views them; up to two blocks, AddResidentRegion);
-// every other tensor is read when used (LoadTensor), or stays on SD for the
-// tiled kernels to read row by row (StreamTensor, ReadRows).
+// (MakeResident; MapTensor views them; up to two blocks, AddResidentRegion;
+// ResidentFree gives the largest part of them left free); every other
+// tensor is read when used (LoadTensor), or stays on SD for the tiled
+// kernels to read row by row (StreamTensor, ReadRows).
 
 #ifndef TLIB_FLASH_H_
 #define TLIB_FLASH_H_
@@ -55,6 +56,13 @@ namespace tlib::flash
      * Bytes of the resident blocks in use.
      */
     size_t ResidentUsed(void);
+
+    /**
+     * The largest free run left at the end of a resident block, 16-byte
+     * aligned (nullptr and 0 when there is none). MakeResident takes its
+     * tensors from these runs.
+     */
+    uint8_t *ResidentFree(size_t *bytes);
 
     /**
      * Number of tensors in the model file.

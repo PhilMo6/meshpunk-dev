@@ -4,7 +4,8 @@
 // then per tensor: type, dims, shape[4], stride[4], shift, numel,
 // quantized, data at the next 16-byte boundary); the bytes come from SD
 // through stt_model_read instead of a flash mapping; resident tensors go to
-// up to two blocks (AddResidentRegion).
+// up to two blocks (AddResidentRegion), and ResidentFree gives the largest
+// part of them left free.
 
 #include "../inc/tlib_flash.h"
 
@@ -257,6 +258,23 @@ namespace tlib::flash
             used += regions_[r].used;
         }
         return used;
+    }
+
+    uint8_t *ResidentFree(size_t *bytes)
+    {
+        uint8_t *run = nullptr;
+        *bytes = 0;
+        for (uint8_t r = 0; r < n_regions_; r++)
+        {
+            const Region &g = regions_[r];
+            const size_t at = (g.used + 15) & ~static_cast<size_t>(15);
+            if (at < g.size && g.size - at > *bytes)
+            {
+                run = g.base + at;
+                *bytes = g.size - at;
+            }
+        }
+        return run;
     }
 
     uint32_t TensorCount(void) { return n_tensors_; }

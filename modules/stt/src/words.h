@@ -35,6 +35,8 @@ namespace words
     inline constexpr uint32_t kMaxWords{64};
     // The most frames of a clip Spot takes (a clip is at most 11 chunks of 8).
     inline constexpr uint32_t kMaxFrames{96};
+    // The most of a table Load uses (a way is named by a 16-bit offset).
+    inline constexpr size_t kTableMaxBytes{2 * 0xFFFF};
 
     // In the scores' units (natural log): the bonus a spelling gets per
     // piece, and what each token of the model's result in its span costs it.
@@ -48,19 +50,27 @@ namespace words
      * '-' as a space). Empty lines and lines that begin with '#' are
      * skipped. A spelling is written with the vocabulary's pieces in every
      * way that takes at most one piece more than the shortest (the fewest
-     * pieces first, up to 128 ways a word and 2,048 in all); a word none of
-     * whose spellings can be written, or that finds no room, is left out.
+     * pieces first, up to 128 ways a word). The ways go into `table`, 2
+     * bytes each and 2 more a piece, and Spot reads them there until the
+     * next Load; a word none of whose spellings can be written, or that
+     * finds no room in the table, is left out.
      *
      * @param   text    The file's bytes (need not end with a NUL)
      * @param   len     Their count
      * @param   skipped Receives the number of lines left out (may be nullptr)
+     * @param   table   Memory for the ways, 2-byte aligned (nullptr when
+     *                  table_bytes is 0)
+     * @param   table_bytes Its size (at most kTableMaxBytes of it is used)
      *
      * @returns The number of words in the list
      */
-    uint32_t Load(const char *text, size_t len, uint32_t *skipped);
+    uint32_t Load(const char *text, size_t len, uint32_t *skipped, uint16_t *table, size_t table_bytes);
 
     // The number of words in the list.
     uint32_t Count(void);
+
+    // Bytes of the table the list's ways take.
+    size_t TableBytes(void);
 
     // The text to write for a token >= kFirstToken of the list, else nullptr.
     const char *Text(uint32_t token);
