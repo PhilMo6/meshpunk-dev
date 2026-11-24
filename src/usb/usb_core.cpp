@@ -471,6 +471,7 @@ static const char* class_name(uint8_t cls) {
         case USB_CLASS_MASS_STORAGE:  return "mass storage";
         case USB_CLASS_HUB:           return "hub";
         case USB_CLASS_CDC_DATA:      return "cdc data";
+        case 0x0E:                    return "video";
         case USB_CLASS_VENDOR_SPEC:   return "vendor";
         default:                      return "other";
     }
@@ -1362,6 +1363,9 @@ void usb_manager_init(void (*prefs_save_fn)()) {
     usb_registry_add_builtin(usbaud_desc());
     usb_registry_add_builtin(usbkbd_desc());
     usb_registry_add_builtin(usbmsc_desc());
+#if CONFIG_IDF_TARGET_ESP32P4
+    usb_registry_add_builtin(usbuvc_desc());
+#endif
 }
 
 bool usb_manager_start() {

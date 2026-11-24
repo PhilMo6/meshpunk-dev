@@ -147,6 +147,18 @@ static void img_free_all() {
     while (s_blocks) img_free(s_blocks);
 }
 
+bool img_bridge_rgb565(const void* dsc, const uint16_t** px, uint32_t* w, uint32_t* h) {
+    for (ImgBlock* b = s_blocks; b; b = b->next) {
+        if ((const void*)&b->dsc == dsc) {
+            *px = img_pixels(b);
+            *w  = b->dsc.header.w;
+            *h  = b->dsc.header.h;
+            return true;
+        }
+    }
+    return false;
+}
+
 static int push_block(lua_State* L, ImgBlock* b) {
     lua_pushlightuserdata(L, &b->dsc);
     lua_pushinteger(L, b->dsc.header.w);

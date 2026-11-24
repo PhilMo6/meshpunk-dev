@@ -36,10 +36,12 @@ dependencies:
   # The P4 capability backlog (docs/P4_PORT_PLAN_2026-10-12.md §6, D5: every
   # dependency in the build from Phase 0). Registry versions as checked
   # 2026-10-12; nothing in the firmware calls them yet.
-  # Camera: OV2710 on MIPI-CSI (stills, video, QR scanning).
-  espressif/esp_video: "2.5.0"
-  espressif/esp_cam_sensor: "2.6.0"
-  espressif/esp_ipa: "2.4.0"
+  # Camera: OV2710 on MIPI-CSI (stills, video, QR scanning). esp_video 2.6.0
+  # takes esp_cam_sensor 2.7.*, esp_ipa 2.5.*, esp_h264 1.4.* and
+  # usb_host_uvc 2.6.*.
+  espressif/esp_video: "2.6.0"
+  espressif/esp_cam_sensor: "2.7.0"
+  espressif/esp_ipa: "2.5.0"
   # H.264 encoding (the P4's hardware encoder).
   espressif/esp_h264: "1.4.1"
   # On-device AI on the P4 vector extensions.

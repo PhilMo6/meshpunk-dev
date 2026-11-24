@@ -170,7 +170,46 @@ CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y
 # class on the same port with the component's P4 FIFO default; the strings
 # are what the PC shows for the drive.
 CONFIG_USB_HOST_HUBS_SUPPORTED=y
+# The largest control transfer the host library makes, which is also the
+# largest configuration descriptor it can read at enumeration. A UVC
+# camera's configuration descriptor runs to a few kilobytes; IDF's default
+# is 256 bytes. 4096 is the value of Espressif's usb_host_uvc example.
+CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=4096
 CONFIG_TINYUSB_MSC_ENABLED=y
 CONFIG_TINYUSB_DESC_MANUFACTURER_STRING="MeshPunk"
 CONFIG_TINYUSB_DESC_PRODUCT_STRING="T-Display P4 SD"
 CONFIG_TINYUSB_DESC_MSC_STRING="T-Display P4 SD"
+
+# ── Camera: OV2710 on the MIPI-CSI receiver, through esp_video ─────────────
+
+# The sensor driver (esp_cam_sensor) with both of its modes, RAW10 1280x720
+# and 1920x1080 at 25 frames a second; 1280x720 is the mode a session starts
+# in (src/camera/cam_tdisplay_p4.cpp).
+CONFIG_CAMERA_OV2710=y
+CONFIG_CAMERA_OV2710_MIPI_RAW10_1280X720_25FPS=y
+CONFIG_CAMERA_OV2710_MIPI_RAW10_1920X1080_25FPS=y
+CONFIG_CAMERA_OV2710_MIPI_DEFAULT_FMT_RAW10_1280X720_25FPS=y
+# esp_video's ISP pipeline controller: while a session streams, its task
+# ("isp_task", 4 KB stack) reads the ISP's statistics every frame and sets
+# gamma, colour correction, denoising and the sensor's exposure target from
+# the sensor's tuning file (esp_cam_sensor sensors/ov2710/cfg, through
+# esp_ipa). Without it the frames are the ISP's linear output: dark, no
+# colour correction. It reads the sensor driver's statistics, which that
+# driver refreshes from a FreeRTOS timer (nine I2C reads every 120 ms in the
+# timer task) while the stream is on.
+CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER=y
+CONFIG_CAMERA_OV2710_STATS_UPDATE_EN=y
+# The receiver's frames go through the DW-GDMA driver, whose interrupt is
+# cache-safe in this build (CONFIG_LCD_DSI_ISR_IRAM_SAFE above selects that
+# for the display). That driver then takes only clients whose callbacks are
+# in IRAM and whose context is in internal RAM. The receiver driver is such
+# a client only with this option; without it its context comes from the
+# default heap, which is PSRAM here, and the stream start fails with
+# "dw-gdma: user context not in internal RAM".
+CONFIG_CAM_CTLR_MIPI_CSI_ISR_CACHE_SAFE=y
+# The board has no parallel (DVP) camera port.
+CONFIG_ESP_VIDEO_ENABLE_DVP_VIDEO_DEVICE=n
+# esp_video registers one VFS entry per video device (/dev/video0 = capture,
+# /dev/video20 = ISP statistics) while a camera session is open; IDF's
+# default is 8 entries in all.
+CONFIG_VFS_MAX_COUNT=16

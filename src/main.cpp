@@ -47,6 +47,8 @@
 #include "lua_net.h"
 #include "ethernet.h"   // wired port (T-Display P4) + net_is_up
 #include "audio/mic_lua.h"   // microphone bindings + session close (mic_dev.h underneath)
+#include "camera/cam_dev.h"  // camera: boot probe + kind (per-board hardware layer)
+#include "camera/cam_lua.h"  // camera bindings + session close and standby
 #include "audio/audio_plugin.h"      // audio plugin loader + bindings
 #include "audio/audio_plugin_abi.h"  // AUDIO_PLUGIN_ABI_VERSION for _device_caps().audioplug
 #include "tdeck_link.h"
@@ -1750,6 +1752,70 @@ void firmware_note_activity(void) {
 void firmware_wake_restore(void) {
   if (screen_timed_out) { display_dev_brightness(display_brightness); screen_timed_out = false; }
   if (kbd_timed_out)    { input_dev_kbd_backlight(kbd_brightness); kbd_timed_out = false; }
+}
+
+// ── Screen holds (_screen_hold) ─────────────────────────────────────────────
+// An app that shows something to watch without input (a viewfinder, a map
+// that follows the position, a video) holds the screen on: while any owner
+// holds it, the screen timeout and auto standby wait. One slot per owner
+// name; the table is in PSRAM from the first hold on.
+#define SCREEN_HOLD_SLOTS 8
+#define SCREEN_HOLD_NAME  32
+static char (*s_screen_holders)[SCREEN_HOLD_NAME] = NULL;
+
+static bool screen_hold_any(void) {
+  if (!s_screen_holders) return false;
+  for (int i = 0; i < SCREEN_HOLD_SLOTS; i++)
+    if (s_screen_holders[i][0]) return true;
+  return false;
+}
+
+// Drops every hold (Lua teardown: no app is left to release its own). The
+// idle time starts again from now.
+static void screen_hold_clear(const char* reason) {
+  if (!screen_hold_any()) return;
+  for (int i = 0; i < SCREEN_HOLD_SLOTS; i++) s_screen_holders[i][0] = 0;
+  last_activity_ms = millis();
+  SLog.printf("[SCREEN] every hold released: %s\n", reason);
+}
+
+// _screen_hold(owner, on) -> true | nil, err
+// on = true: `owner` holds the screen on (again: no change); a dark screen
+// lights up. false: its hold ends; when no hold is left, the idle time
+// starts again from then. Lua teardown ends every hold.
+static int l_screen_hold(lua_State* L) {
+  const char* name = luaL_checkstring(L, 1);
+  const bool on = lua_toboolean(L, 2);
+  if (!s_screen_holders) {
+    if (!on) { lua_pushboolean(L, 1); return 1; }
+    s_screen_holders = (char (*)[SCREEN_HOLD_NAME])heap_caps_calloc(SCREEN_HOLD_SLOTS, SCREEN_HOLD_NAME,
+                                                                    MALLOC_CAP_SPIRAM);
+    if (!s_screen_holders) { lua_pushnil(L); lua_pushstring(L, "no memory"); return 2; }
+  }
+  int slot = -1;
+  int free_slot = -1;
+  for (int i = 0; i < SCREEN_HOLD_SLOTS; i++) {
+    if (s_screen_holders[i][0] && strncmp(s_screen_holders[i], name, SCREEN_HOLD_NAME - 1) == 0) slot = i;
+    else if (!s_screen_holders[i][0] && free_slot < 0) free_slot = i;
+  }
+  const bool before = screen_hold_any();
+  if (on && slot < 0) {
+    if (free_slot < 0) {
+      lua_pushnil(L);
+      lua_pushfstring(L, "%d apps hold the screen already", SCREEN_HOLD_SLOTS);
+      return 2;
+    }
+    strncpy(s_screen_holders[free_slot], name, SCREEN_HOLD_NAME - 1);
+    s_screen_holders[free_slot][SCREEN_HOLD_NAME - 1] = 0;
+  } else if (!on && slot >= 0) {
+    s_screen_holders[slot][0] = 0;
+  }
+  const bool after = screen_hold_any();
+  if (on) wake_activity();
+  else if (before && !after) last_activity_ms = millis();
+  if (before != after) SLog.printf("[SCREEN] %s (%s)\n", after ? "held on" : "no hold left", name);
+  lua_pushboolean(L, 1);
+  return 1;
 }
 
 // Navigation controller state — a STACK of navigable scopes, not a single
@@ -5367,6 +5433,9 @@ void setupLuaVGL() {
       case MIC_DEV_ES7243E: lua_pushstring(L, "es7243e"); lua_setfield(L, -2, "mic"); break;
       default: break;
     }
+    if (cam_hw_kind() == CAM_DEV_OV2710) {          // absent = no camera
+      lua_pushstring(L, "ov2710");                  lua_setfield(L, -2, "camera");
+    }
     // The audio plugin loader's ABI version (audio_plugin_abi.h).
     lua_pushinteger(L, AUDIO_PLUGIN_ABI_VERSION);   lua_setfield(L, -2, "audioplug");
     lua_pushboolean(L, radio_hal_antenna_switch()); lua_setfield(L, -2, "antenna_switch");
@@ -6141,6 +6210,7 @@ void setupLuaVGL() {
   // ── Sound ──────────────────────────────────────────────────────────────────
   sound_register_lua(L);
   mic_register_lua(L);
+  cam_register_lua(L);
   audio_plugin_register_lua(L);
 
   // ── Input (keyboard/trackball/touch policy + capture + emoji keymap) ──────
@@ -6415,6 +6485,7 @@ void setupLuaVGL() {
     lua_pushinteger(L, screen_timeout_secs);
     return 1;
   });
+  lua_register(L, "_screen_hold", l_screen_hold);
   lua_register(L, "_kbd_timeout_set", [](lua_State* L) -> int {
     int v = luaL_checkinteger(L, 1);
     if (v < 0) v = 0; if (v > 65535) v = 65535;
@@ -7346,8 +7417,12 @@ void luaTearDown() {
   audio_plugin_unload_all("lua teardown");
   mic_lua_close_all("lua teardown");
   mic_lua_release_holds("lua teardown");
+  screen_hold_clear("lua teardown");
   lua_net_close_all("lua teardown");
   lua_close(dead);                            // GCs luavgl widgets -> lv_obj_del
+  // A camera session ends after lua_close: its viewfinder pictures are image
+  // sources of widgets that lua_close has just deleted.
+  cam_lua_close_all("lua teardown");
   // Free the non-Lua global state that survives lua_close and otherwise caps
   // the largest contiguous block. emoji_font_reload(true) releases all of it:
   //  - the emoji glyph cache (per-glyph pixel + descriptor blocks);
@@ -7798,6 +7873,7 @@ void setup() {
   // Initialize I2S audio output on T-Deck speaker
   audio = audio_dev_init();
   sound_init(audio, firmware_prefs_save);
+  cam_hw_probe();   // camera regulator + sensor chip ID ([CAM] lines); needs the I2C bus audio_dev_init opened
   usb_manager_init(firmware_prefs_save);   // USB audio route/speaker prefs persist here
   notify_init();   // pre-render the melody + pre-alloc the notification log
                    // (both C-owned PSRAM, placed BEFORE the Lua arena, survive lua_close)
@@ -8213,6 +8289,7 @@ static void standby_run() {
   // worker is frozen with every other task while the device sleeps.
   mic_lua_close_session("standby");
   mic_capture_standby(true);    // a held microphone's hardware is down for the sleep
+  cam_lua_standby(true);        // a camera session's hardware too; the session and its pictures stay
   lua_net_close_all("standby");
   bool wifi_was_on = (WiFi.getMode() != WIFI_OFF);
   if (wifi_was_on) WiFi.mode(WIFI_OFF);
@@ -8422,6 +8499,7 @@ static void standby_run() {
   gps_notify_wake();            // fresh GPS sync cycle
   sound_resume();               // I2S back before the deferred alert replays
   mic_capture_standby(false);   // and a held microphone's hardware
+  cam_lua_standby(false);       // and a camera session's
   notify_standby_defer(false);
   if (notify_standby_take_alert()) notify_message_alert();
   SLog.printf("[POWER] standby end (%s) after %lus; wakes: gpio %lu, timer %lu, other %lu; sleeps skipped %lu\n",
@@ -8506,7 +8584,7 @@ void loop() {
   wifi_auto_tick();
 
   // ── Inactivity timeouts ─────────────────────────────────────────────────
-  if (screen_timeout_secs > 0 && !screen_timed_out) {
+  if (screen_timeout_secs > 0 && !screen_timed_out && !screen_hold_any()) {
     if (millis() - last_activity_ms > (uint32_t)screen_timeout_secs * 1000UL) {
       display_dev_brightness(0);
       screen_timed_out = true;
@@ -8527,7 +8605,7 @@ void loop() {
   // wake_activity() at standby exit resets the idle clock, so the next idle
   // period re-arms naturally.
   if (auto_standby && auto_standby_mins > 0 && !s_standby_request &&
-      !usbdrive_active() && !mesh_task_paused && !mic_capture_running() &&
+      !usbdrive_active() && !mesh_task_paused && !mic_capture_running() && !screen_hold_any() &&
       millis() - last_activity_ms > (uint32_t)auto_standby_mins * 60000UL) {
     SLog.println("[POWER] auto standby (idle timeout)");
     s_standby_request = true;

@@ -618,6 +618,32 @@
 //                  turn Bluetooth off, and launches. A launcher on older
 //                  firmware gets the 64/48/32 KB ladder for an N under 16.
 //                  No ELF host_export.
+//                  ALSO this level: `_device_caps().camera` names the camera
+//                  sensor the boot probe found ("ov2710" on a T-Display P4
+//                  with its camera module) and is absent without one. The
+//                  camera bindings (camera/cam_lua.h) work on the device's
+//                  own camera ("sensor") and on a USB camera ("usb": UVC,
+//                  MJPEG, while USB host mode runs): `_cam_info()` lists
+//                  the cameras that can be opened now, `_cam_open(owner
+//                  [, opts])` (opts.camera, opts.mode), `_cam_close`,
+//                  `_cam_owner`, `_cam_grab([timeout_ms])` latches the
+//                  newest frame; `_cam_stats([bands])`, `_cam_save(path
+//                  [, opts])` (JPEG or BMP), `_cam_view(max_w, max_h
+//                  [, opts])` + `_cam_view_update(dsc)` (a reduced, turned
+//                  picture as an image source), `_cam_set` / `_cam_get`
+//                  (the device's own camera: hflip, vflip, ae_level,
+//                  test_pattern), `_cam_qr_scan([opts])` + `_cam_qr_poll()`
+//                  (QR codes in the latched frame, or with opts.image in
+//                  an image of `_img_open` / `_img_scale` without a
+//                  session, decoded in the background; `_cam_close` also
+//                  ends the scanner). On a device whose firmware takes no
+//                  camera `_cam_info()` is nil and `_cam_open` answers nil,
+//                  "no camera".
+//                  ALSO this level: `_screen_hold(owner, on)` holds the
+//                  screen on for an app that shows something to watch
+//                  without input: while any owner holds it, the screen
+//                  timeout and auto standby wait; one hold per owner name;
+//                  Lua teardown ends every hold.
 #define MESHPUNK_FW_API 16
 
 // BLE companion protocol identity (reported in the DEVICE_INFO frame — see

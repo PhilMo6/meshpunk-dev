@@ -8,8 +8,8 @@
 //
 // AMOLED version: RM69A10, 568x1232. Bring-up sequence (rung 2 of the
 // ladder, p4/main/rung2_display.c — the wadamesh variants/tdisplay_p4
-// order, hardware-tested on this board): DSI PHY LDO channel 3 at 1830 mV
-// (2500 mV leaves the panel dark), panel reset through the expander with
+// order, hardware-tested on this board; the PHY voltage is LilyGo's): DSI PHY
+// LDO channel 3 at 2500 mV, panel reset through the expander with
 // 200 ms phases, DSI bus + DBI command channel, the DPI panel with a
 // blanked frame buffer streaming BEFORE the init commands, LilyGo's vendor
 // init table (it parks brightness at 0), then brightness through DCS 0x51.
@@ -72,7 +72,7 @@ SPIClass& board_sd_spi(void) { return SPI; }
 #define DSI_LANE_MBPS      1000
 #define DPI_CLOCK_MHZ      60
 #define PHY_LDO_CHANNEL    3
-#define RM69A10_PHY_LDO_MV 1830
+#define RM69A10_PHY_LDO_MV 2500
 #define HI8561_PHY_LDO_MV  2500
 
 // DPI sync widths and porches per panel (LilyGo lilygo_device_driver
@@ -434,7 +434,7 @@ static void link_down(void) {
 }
 
 static bool rm69a10_up(void) {
-  // DSI PHY power: channel 3 at 1830 mV, then 100 ms.
+  // DSI PHY power: channel 3 at 2500 mV (LilyGo t_display_p4 v1 InitPower; the P4's VDD_MIPI_DPHY range is 2.25-2.75 V), then 100 ms.
   esp_ldo_channel_config_t ldo = {};
   ldo.chan_id = PHY_LDO_CHANNEL;
   ldo.voltage_mv = RM69A10_PHY_LDO_MV;
@@ -549,8 +549,8 @@ void display_dev_init(void) {
     case TDP4_PANEL_AMOLED:
       s_timing = &k_rm69a10_timing;
       if (rm69a10_up()) {
-        SLog.printf("[DISPLAY] RM69A10 up: DSI %d lanes %d Mbps, DPI %d MHz, %dx%d frame buffer @%p, UI %dx%d x2\n",
-                    DSI_LANES, DSI_LANE_MBPS, DPI_CLOCK_MHZ, tdp4_panel_w(), tdp4_panel_h(),
+        SLog.printf("[DISPLAY] RM69A10 up: DSI %d lanes %d Mbps, PHY LDO %d mV, DPI %d MHz, %dx%d frame buffer @%p, UI %dx%d x2\n",
+                    DSI_LANES, DSI_LANE_MBPS, RM69A10_PHY_LDO_MV, DPI_CLOCK_MHZ, tdp4_panel_w(), tdp4_panel_h(),
                     (void*)s_fb, tdp4_ui_w(), tdp4_ui_h());
       }
       break;

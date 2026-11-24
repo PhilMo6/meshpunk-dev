@@ -116,6 +116,7 @@ local function device_facts()
         i2s       = caps.audio == "i2s",
         battery   = caps.battery == true,
         mic       = caps.mic ~= nil,
+        camera    = caps.camera ~= nil,
         gps       = caps.gps == true,
         usb_host  = caps.usb_host == true,
     }
@@ -145,6 +146,7 @@ local function token_reason(tok)
         trackball = "needs a trackball", sound = "needs audio out",
         i2s = "needs a speaker", battery = "needs a battery",
         mic = "needs a microphone", gps = "needs GPS", usb_host = "needs USB host",
+        camera = "needs a camera",
     }
     return R[tok] or "needs a newer App Library"
 end

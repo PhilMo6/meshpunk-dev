@@ -39,6 +39,9 @@ bool usb_registry_probed(const char* name);          // Lua bridge status
 const UsbDriverDesc* usbaud_desc(void);              // usb_drv_audio.cpp
 const UsbDriverDesc* usbkbd_desc(void);              // usb_drv_hid.cpp
 const UsbDriverDesc* usbmsc_desc(void);              // usb_drv_msc.cpp
+#if CONFIG_IDF_TARGET_ESP32P4
+const UsbDriverDesc* usbuvc_desc(void);              // usb_drv_uvc.cpp
+#endif
 
 // ── Audio internals the core lifecycle/bridge needs (usb_drv_audio.cpp) ─────
 bool usbaud_session_reset(void);   // alloc/reset the PSRAM sink ring + clear

@@ -322,7 +322,8 @@ end
 --   board:<name>             exact board                 _device_caps().name
 --   keyboard | touch | trackball                         _input_caps()
 --   sound (i2s or buzzer) | i2s                          _device_caps().audio
---   battery | mic | gps | usb_host                       _device_caps() booleans
+--   battery | gps | usb_host                             _device_caps() booleans
+--   mic | camera             the chip is there           _device_caps().mic / .camera (a name)
 --   psram>=N                 at least N MB PSRAM         _device_caps().psram_mb
 
 -- The build target of this device's ELF modules.
@@ -350,6 +351,7 @@ local function device_facts()
         i2s       = caps.audio == "i2s",
         battery   = caps.battery == true,
         mic       = caps.mic ~= nil,
+        camera    = caps.camera ~= nil,
         gps       = caps.gps == true,
         usb_host  = caps.usb_host == true,
     }
@@ -380,6 +382,7 @@ local function token_reason(tok)
         trackball = "needs a trackball", sound = "needs audio out",
         i2s = "needs a speaker", battery = "needs a battery",
         mic = "needs a microphone", gps = "needs GPS", usb_host = "needs USB host",
+        camera = "needs a camera",
     }
     return R[tok] or "needs a newer App Library"
 end

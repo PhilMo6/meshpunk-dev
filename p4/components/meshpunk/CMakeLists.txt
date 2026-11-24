@@ -57,8 +57,28 @@ idf_component_register(
         # them privately, so they do not propagate to us.
         fatfs wear_levelling sdmmc esp_driver_sdmmc
         # the USB host library (src/usb/usb_core.cpp) and esp_tinyusb with
-        # the TinyUSB core (src/usb/usb_msc_dev.cpp, drive mode)
-        usb espressif__esp_tinyusb espressif__tinyusb)
+        # the TinyUSB core (src/usb/usb_msc_dev.cpp, drive mode); the UVC class driver (src/usb/usb_drv_uvc.cpp)
+        usb espressif__esp_tinyusb espressif__tinyusb espressif__usb_host_uvc
+        # the camera (src/camera/): esp_video's capture device over the
+        # MIPI-CSI receiver and the ISP; it brings the sensor driver
+        # component (esp_cam_sensor) and IDF's camera drivers with it. The
+        # JPEG encoder and the pixel-processing accelerator make the picture
+        # files and the viewfinder pictures, the JPEG decoder the pictures of
+        # a USB camera; esp_ipa holds the sensor's tuning table (see below);
+        # quirc (components/quirc -> lib/quirc) decodes QR codes.
+        espressif__esp_video esp_driver_jpeg esp_driver_ppa espressif__esp_ipa quirc)
+
+# The camera's tuning table. esp_ipa generates it from the sensor's JSON file
+# (esp_video_ipa_config.c, with esp_ipa_pipeline_get_config) into its own
+# archive, and its prebuilt libraries (libesp_ipa*.a, esp_ipa 2.4.0 and
+# 2.5.0) carry a second object of the same name that holds Espressif's test
+# tables. The one caller is esp_video; in this build's link order esp_video's
+# archive stands after esp_ipa's and before the prebuilt library, so the
+# linker resolved the call from the prebuilt one and esp_video found no table
+# for "OV2710" ("failed to get configuration to initialize ISP controller",
+# no ISP pipeline controller). With the symbol undefined from the start the
+# linker takes the first definition in its path, the generated one.
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-u esp_ipa_pipeline_get_config")
 
 # The release build's first-boot data pack (platformio.ini env
 # meshpunk_p4_release: -DMESHPUNK_EMBED_PACK=1). PlatformIO generates
