@@ -19,10 +19,12 @@ list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/../p4/components")
 # CONFIG_ARDUINO_SELECTIVE_BLE; ../p4/libraries/arduino_ble/MESHPUNK.md).
 list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/../p4/libraries/arduino_ble")
 
-# The settings of every S3 board, then the board's own. ESP-IDF reads them
-# when it creates sdkconfig.<env>, so that file has to be deleted for a
-# change here to take effect.
-set(SDKCONFIG_DEFAULTS "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults"
+# Settings: the S3 chip and board settings (sdkconfig.chip, which the updater
+# project in updater/ reads too), the firmware's (sdkconfig.defaults), then
+# the board's own. ESP-IDF reads them when it creates sdkconfig.<env>, so
+# that file has to be deleted for a change here to take effect.
+set(SDKCONFIG_DEFAULTS "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.chip"
+                       "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults"
                        "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.${MESHPUNK_BOARD}")
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)

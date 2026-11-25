@@ -1,0 +1,139 @@
+# Meshpunk S3 updaters — the updater program's settings. CMakeLists.txt
+# reads them after ../sdkconfig.chip, the S3 chip and board settings, which
+# the firmware (../sdkconfig.defaults) reads too.
+#
+# Besides the partition table path and the printf family, every value here
+# is the one the firmware sets (../sdkconfig.defaults gives the reasons), for
+# the components this build shares with the firmware's. The updater keeps
+# its own copy, so a change to the firmware's settings does not reach it.
+
+# The custom partition table (../sdkconfig.chip), named relative to this
+# project's directory; platformio.ini's board_build.partitions names the same
+# file.
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../../meshpunk_custom_16Mb.csv"
+
+# The printf/scanf family of the chip's ROM in place of newlib's full one: no
+# 64-bit integer and no floating-point conversions. The updater's format
+# strings use neither.
+CONFIG_LIBC_NEWLIB_NANO_FORMAT=y
+
+# PSRAM allocation rules.
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=0
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+
+# Memory protection off.
+CONFIG_ESP_SYSTEM_MEMPROT_FEATURE=n
+
+# Arduino 3.3.12 as a component: its main.cpp is app_main() and runs the
+# updater's setup()/loop() on core 0 with a 16 KB loop stack, the event task
+# on core 1. Selective compilation with the firmware's list: lib/SD (the
+# component ../components/sd, the T-Deck's card) in place of Arduino's SD;
+# the updater's other libraries (SPI, FS, LittleFS, Update, Wire) are on by
+# default.
+CONFIG_AUTOSTART_ARDUINO=y
+CONFIG_ARDUINO_RUN_CORE0=y
+CONFIG_ARDUINO_EVENT_RUN_CORE1=y
+CONFIG_ARDUINO_LOOP_STACK_SIZE=16384
+CONFIG_ARDUINO_SELECTIVE_COMPILATION=y
+CONFIG_ARDUINO_SELECTIVE_SD=n
+CONFIG_ARDUINO_SELECTIVE_BLE=n
+CONFIG_ARDUINO_SELECTIVE_ESP_SR=n
+CONFIG_ARDUINO_SELECTIVE_ESP_Video=n
+CONFIG_ARDUINO_SELECTIVE_Zigbee=n
+CONFIG_ARDUINO_SELECTIVE_Matter=n
+CONFIG_ARDUINO_SELECTIVE_RainMaker=n
+CONFIG_ARDUINO_SELECTIVE_Insights=n
+CONFIG_ARDUINO_SELECTIVE_OpenThread=n
+CONFIG_ARDUINO_SELECTIVE_WiFiProv=n
+CONFIG_ARDUINO_SELECTIVE_BluetoothSerial=n
+CONFIG_ARDUINO_SELECTIVE_SimpleBLE=n
+CONFIG_ARDUINO_SELECTIVE_Ethernet=n
+CONFIG_ARDUINO_SELECTIVE_PPP=n
+CONFIG_ARDUINO_SELECTIVE_NetBIOS=n
+CONFIG_ARDUINO_SELECTIVE_ArduinoOTA=n
+CONFIG_ARDUINO_SELECTIVE_AsyncUDP=n
+CONFIG_ARDUINO_SELECTIVE_DNSServer=n
+CONFIG_ARDUINO_SELECTIVE_ESPmDNS=n
+CONFIG_ARDUINO_SELECTIVE_WebServer=n
+CONFIG_ARDUHAL_LOG_DEFAULT_LEVEL_ERROR=y
+CONFIG_ARDUHAL_ESP_LOG=y
+
+# mbedTLS PSK key exchange (mbedtls: the Arduino component requires it).
+CONFIG_MBEDTLS_PSK_MODES=y
+CONFIG_MBEDTLS_KEY_EXCHANGE_PSK=y
+
+# -Os.
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+
+# The legacy I2S driver's deprecation warning (driver: main requires it).
+CONFIG_I2S_SUPPRESS_DEPRECATE_WARN=y
+
+# Logging, watchdogs, stack and heap checks.
+CONFIG_LOG_DEFAULT_LEVEL_ERROR=y
+CONFIG_COMPILER_STACK_CHECK_MODE_NORM=y
+CONFIG_FREERTOS_WATCHPOINT_END_OF_STACK=y
+CONFIG_ESP_TASK_WDT_PANIC=y
+CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=n
+CONFIG_HEAP_POISONING_LIGHT=y
+
+# Task stacks.
+CONFIG_ESP_TIMER_TASK_STACK_SIZE=4096
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=4096
+CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=3120
+CONFIG_FREERTOS_ISR_STACKSIZE=2096
+CONFIG_ESP_SYSTEM_EVENT_QUEUE_SIZE=32
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=2048
+
+# WiFi buffers and lwIP (esp_wifi, lwip: the Arduino component requires
+# them). The updater does not start WiFi.
+CONFIG_ESP_WIFI_IRAM_OPT=n
+CONFIG_ESP_WIFI_RX_IRAM_OPT=n
+CONFIG_ESP_PHY_IRAM_OPT=n
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=32
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER=y
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=8
+CONFIG_ESP_WIFI_CACHE_TX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_MGMT_SBUF_NUM=32
+CONFIG_ESP_WIFI_TX_BA_WIN=6
+CONFIG_ESP_WIFI_RX_BA_WIN=16
+CONFIG_ESP_WIFI_CSI_ENABLED=y
+CONFIG_ESP_WIFI_TASK_PINNED_TO_CORE_0=y
+CONFIG_LWIP_MAX_SOCKETS=16
+CONFIG_LWIP_MAX_ACTIVE_TCP=16
+CONFIG_LWIP_TCP_MSS=1436
+CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=32
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=6
+CONFIG_LWIP_UDP_RECVMBOX_SIZE=6
+CONFIG_LWIP_TCPIP_TASK_STACK_SIZE=2560
+CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y
+CONFIG_LWIP_TCP_RTO_TIME=3000
+CONFIG_LWIP_TCP_SYNMAXRTX=6
+CONFIG_LWIP_DHCP_RESTORE_LAST_IP=y
+
+# Bluetooth (bt: the Arduino component requires it). The updater does not
+# start Bluetooth.
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+CONFIG_BT_NIMBLE_SECURITY_ENABLE=y
+CONFIG_BT_NIMBLE_SM_LEGACY=y
+CONFIG_BT_NIMBLE_SM_SC=y
+CONFIG_BT_NIMBLE_NVS_PERSIST=y
+CONFIG_BT_NIMBLE_MAX_BONDS=3
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+CONFIG_BT_NIMBLE_50_FEATURE_SUPPORT=n
+CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y
+
+# The USB host library (usb: the Arduino component requires it before
+# IDF 6.0). The updater does not use USB.
+CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=256
+
+# The RMT driver (linked through Arduino's digitalWrite(), never used): its
+# interrupt handlers and encoders in flash.
+CONFIG_RMT_TX_ISR_HANDLER_IN_IRAM=n
+CONFIG_RMT_RX_ISR_HANDLER_IN_IRAM=n
+CONFIG_RMT_ENCODER_FUNC_IN_IRAM=n

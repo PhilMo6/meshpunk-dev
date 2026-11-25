@@ -1,5 +1,7 @@
-# Meshpunk S3 boards — settings every S3 board shares (sdkconfig.<board>
-# adds the board's own; CMakeLists.txt names both).
+# Meshpunk S3 boards — the firmware's settings for every S3 board.
+# CMakeLists.txt reads sdkconfig.chip (the chip and board settings, which
+# the updater project in updater/ reads too), then this file, then
+# sdkconfig.<board> (the board's own).
 #
 # Values marked "S3 SDK" are the ones the Arduino 2.0.17 builds of these
 # boards run with: framework-arduinoespressif32 3.20017.241212,
@@ -7,27 +9,12 @@
 # repeated here where IDF 5.5.6's default differs, so the move to IDF 5
 # changes no behaviour the firmware relies on.
 
-CONFIG_IDF_TARGET="esp32s3"
-
-# ── Flash, partitions, clocks ───────────────────────────────────────────────
-# 16 MB QIO flash at 80 MHz (the board definitions; S3 SDK QIO, 80 MHz).
-CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
-CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
-CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
-CONFIG_PARTITION_TABLE_CUSTOM=y
+# The custom partition table (sdkconfig.chip), named relative to this
+# project's directory; platformio.ini's board_build.partitions names the
+# same file.
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../meshpunk_custom_16Mb.csv"
-CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
-# Arduino requires a 1000 Hz tick (its component's CMakeLists.txt stops the
-# build otherwise).
-CONFIG_FREERTOS_HZ=1000
 
-# ── PSRAM: 8 MB octal at 80 MHz ─────────────────────────────────────────────
-CONFIG_SPIRAM=y
-CONFIG_SPIRAM_MODE_OCT=y
-CONFIG_SPIRAM_SPEED_80M=y
-# A board whose PSRAM does not start stops at boot instead of running
-# without it (the S3 SDK continued: SPIRAM_IGNORE_NOTFOUND).
-CONFIG_SPIRAM_IGNORE_NOTFOUND=n
+# ── PSRAM allocation ────────────────────────────────────────────────────────
 # malloc(): requests up to 4095 bytes from internal RAM, larger ones from
 # PSRAM first (S3 SDK 4096; main.cpp sets the same at run time); no internal
 # RAM held back for internal-only requests (S3 SDK 0); WiFi and lwIP buffers
@@ -115,20 +102,6 @@ CONFIG_COMPILER_OPTIMIZATION_SIZE=y
 # at start-up when both are present (driver/deprecated/i2s_legacy.c).
 CONFIG_I2S_SUPPRESS_DEPRECATE_WARN=y
 
-# ── Boot, OTA ───────────────────────────────────────────────────────────────
-# App rollback (S3 SDK): an image the updater installs boots as "pending
-# verify" until it marks itself valid — Arduino's initArduino() does so on
-# every boot when this option is on. The boards in the field run a
-# bootloader built with it.
-CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
-# A wake from deep sleep (power-off, the trackball/USER wake) boots without
-# re-validating the image (S3 SDK).
-CONFIG_BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP=y
-# Two universal MAC addresses per chip (S3 SDK): WiFi station = the base MAC,
-# Bluetooth = base + 1. IDF 5.5.6's default (four) would give Bluetooth
-# base + 2, a new address for phones that know the board.
-CONFIG_ESP32S3_UNIVERSAL_MAC_ADDRESSES_TWO=y
-
 # ── Logging, watchdogs, stack and heap checks ───────────────────────────────
 # ESP-IDF log level ERROR (S3 SDK).
 CONFIG_LOG_DEFAULT_LEVEL_ERROR=y
@@ -152,21 +125,6 @@ CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=3120
 CONFIG_FREERTOS_ISR_STACKSIZE=2096
 CONFIG_ESP_SYSTEM_EVENT_QUEUE_SIZE=32
 CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=2048
-
-# ── Storage ─────────────────────────────────────────────────────────────────
-# FAT long file names on the SD card (the P4 project's block, values from
-# the S3 SDK): the long-name buffer on the caller's stack, 255-character
-# names, UTF-8 on the API side, OEM codepage 850, FatFs buffers in PSRAM.
-CONFIG_FATFS_LFN_STACK=y
-CONFIG_FATFS_MAX_LFN=255
-CONFIG_FATFS_API_ENCODING_UTF_8=y
-CONFIG_FATFS_CODEPAGE_850=y
-CONFIG_FATFS_ALLOC_PREFER_EXTRAM=y
-# Flash erase and write pacing (S3 SDK): an erase yields every 10 ms for 2
-# ticks, writes go in 4 KB chunks.
-CONFIG_SPI_FLASH_ERASE_YIELD_DURATION_MS=10
-CONFIG_SPI_FLASH_ERASE_YIELD_TICKS=2
-CONFIG_SPI_FLASH_WRITE_CHUNK_SIZE=4096
 
 # ── WiFi buffers and lwIP (S3 SDK) ──────────────────────────────────────────
 # WiFi and PHY code stays in flash (the S3 SDK has no IRAM placement for
@@ -196,10 +154,6 @@ CONFIG_LWIP_TCP_RTO_TIME=3000
 CONFIG_LWIP_TCP_SYNMAXRTX=6
 # A reconnect asks DHCP for the last address, kept in NVS (S3 SDK).
 CONFIG_LWIP_DHCP_RESTORE_LAST_IP=y
-
-# ── Light sleep (standby) workarounds (S3 SDK) ──────────────────────────────
-CONFIG_ESP_SLEEP_PSRAM_LEAKAGE_WORKAROUND=y
-CONFIG_ESP_SLEEP_FLASH_LEAKAGE_WORKAROUND=y
 
 # ── Bluetooth: NimBLE host, the chip's own controller ───────────────────────
 # The Arduino BLE library's NimBLE backend (Arduino 3.3.12

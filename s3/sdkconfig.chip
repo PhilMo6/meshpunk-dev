@@ -1,0 +1,73 @@
+# Meshpunk S3 boards — the ESP32-S3 chip and board settings both of a
+# board's programs read: the firmware (CMakeLists.txt: this file, then
+# sdkconfig.defaults, then sdkconfig.<board>) and the updater
+# (updater/CMakeLists.txt: this file, then updater/sdkconfig.defaults).
+#
+# Values marked "S3 SDK" are the ones the Arduino 2.0.17 builds of these
+# boards run with: framework-arduinoespressif32 3.20017.241212,
+# tools/sdk/esp32s3/qio_opi/include/sdkconfig.h (IDF 4.4.7). They are
+# repeated here where IDF 5.5.6's default differs.
+#
+# PlatformIO's builder reconfigures a project when that project's own
+# sdkconfig.defaults changes, not when this file does: after an edit here,
+# delete the generated sdkconfig.meshpunk_* of both projects (here and in
+# updater/), so that each build regenerates its settings from the files.
+
+CONFIG_IDF_TARGET="esp32s3"
+
+# ── Flash, partitions, clocks ───────────────────────────────────────────────
+# 16 MB QIO flash at 80 MHz (the board definitions; S3 SDK QIO, 80 MHz).
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+# The custom partition table, meshpunk_custom_16Mb.csv in the repository
+# root. Each project's own sdkconfig.defaults names the file, relative to
+# that project's directory.
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+# Arduino requires a 1000 Hz tick (its component's CMakeLists.txt stops the
+# build otherwise).
+CONFIG_FREERTOS_HZ=1000
+
+# ── PSRAM: 8 MB octal at 80 MHz ─────────────────────────────────────────────
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+# A board whose PSRAM does not start stops at boot instead of running
+# without it (the S3 SDK continued: SPIRAM_IGNORE_NOTFOUND).
+CONFIG_SPIRAM_IGNORE_NOTFOUND=n
+
+# ── Boot, OTA ───────────────────────────────────────────────────────────────
+# App rollback (S3 SDK): an image the updater installs boots as "pending
+# verify" until it marks itself valid — Arduino's initArduino() does so on
+# every boot when this option is on. The boards in the field run a
+# bootloader built with it.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+# A wake from deep sleep (power-off, the trackball/USER wake) boots without
+# re-validating the image (S3 SDK).
+CONFIG_BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP=y
+# Two universal MAC addresses per chip (S3 SDK): WiFi station = the base MAC,
+# Bluetooth = base + 1. IDF 5.5.6's default (four) would give Bluetooth
+# base + 2, a new address for phones that know the board.
+CONFIG_ESP32S3_UNIVERSAL_MAC_ADDRESSES_TWO=y
+
+# ── Storage ─────────────────────────────────────────────────────────────────
+# FAT long file names on the SD card (the P4 project's block, values from
+# the S3 SDK): the long-name buffer on the caller's stack, 255-character
+# names, UTF-8 on the API side, OEM codepage 850, FatFs buffers in PSRAM.
+# The updater's recovery file is a long name too
+# (S:/meshpunk/ota/meshpunk-<board>-<version>-firmware.bin).
+CONFIG_FATFS_LFN_STACK=y
+CONFIG_FATFS_MAX_LFN=255
+CONFIG_FATFS_API_ENCODING_UTF_8=y
+CONFIG_FATFS_CODEPAGE_850=y
+CONFIG_FATFS_ALLOC_PREFER_EXTRAM=y
+# Flash erase and write pacing (S3 SDK): an erase yields every 10 ms for 2
+# ticks, writes go in 4 KB chunks.
+CONFIG_SPI_FLASH_ERASE_YIELD_DURATION_MS=10
+CONFIG_SPI_FLASH_ERASE_YIELD_TICKS=2
+CONFIG_SPI_FLASH_WRITE_CHUNK_SIZE=4096
+
+# ── Light sleep (standby) workarounds (S3 SDK) ──────────────────────────────
+CONFIG_ESP_SLEEP_PSRAM_LEAKAGE_WORKAROUND=y
+CONFIG_ESP_SLEEP_FLASH_LEAKAGE_WORKAROUND=y

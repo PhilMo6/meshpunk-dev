@@ -1,0 +1,21 @@
+dependencies:
+  idf: ">=5.5"
+  # The Arduino core as an IDF component, the version the firmware's manifest
+  # (../../main/idf_component.yml) names. Its own manifest pulls its
+  # dependency set for the ESP32-S3.
+  espressif/arduino-esp32: "3.3.12"
+  # Three of the Arduino component's own dependencies, held at the versions
+  # the firmware's lock (../../dependencies.lock) has. Arduino's manifest asks
+  # for version ranges, and the component manager keeps locked versions only
+  # for a manifest's own dependencies, so without these entries a solve takes
+  # the newest release in each range. `require: no`: version pins only, main
+  # does not require them.
+  joltwallet/littlefs:
+    version: "1.23.3"
+    require: no
+  espressif/mdns:
+    version: "1.15.1"
+    require: no
+  espressif/esp-sr:
+    version: "2.6.2"
+    require: no

@@ -1,6 +1,7 @@
 // main_updater.cpp — MeshPunk updater firmware. Lives in the `updater`
 // factory partition of meshpunk_custom_16Mb.csv (envs meshpunk_updater,
-// meshpunk_heltec_updater and meshpunk_wio_l2_updater) and of
+// meshpunk_heltec_updater and meshpunk_wio_l2_updater: Arduino 2 in the root
+// platformio.ini, ESP-IDF 5 in s3/updater/platformio.ini) and of
 // p4/partitions_meshpunk_p4.csv (env meshpunk_p4_updater in
 // p4/updater/platformio.ini), and writes a staged app image into the `main`
 // (ota_0) partition, then boots it.
@@ -29,7 +30,10 @@
 // layer on the Wio L2 (boards/wio_l2_board.cpp). The panel runs the main
 // build's configuration: TFT_eSPI on the T-Deck and Heltec, the LovyanGFX
 // device of boards/wio_l2_lgfx.h on the Wio L2. Nothing else comes up: no
-// WiFi, no BLE, no input.
+// WiFi, no BLE, no input. The S3 boards' ESP-IDF 5 builds are the envs of
+// s3/updater/, a project of its own (s3/updater/main/CMakeLists.txt), with
+// the same sources per board; there the T-Deck's panel is the LovyanGFX
+// device of boards/tdeck_lgfx.h.
 //
 // The T-Display P4's env builds this file in an ESP-IDF project of its own,
 // p4/updater/ (p4/updater/main/CMakeLists.txt), with the board layer
@@ -50,6 +54,7 @@
 #include "esp_partition.h"
 #include "esp_system.h"
 #include "mbedtls/sha256.h"
+#include <esp_idf_version.h>
 #include "boards/board_pins.h"
 #include "storage/sd_dev.h"
 #include "ota_tag.h"
@@ -60,6 +65,8 @@
 #include "boards/tdisplay_p4_board.h"
 #include "display/display_dev.h"
 #include <Fonts/Font16.h>   // widtbl_f16, chrtbl_f16 (the header includes Font16.c)
+#elif defined(BOARD_TDECK) && ESP_IDF_VERSION_MAJOR >= 5
+#include "boards/tdeck_lgfx.h"
 #else
 #include <TFT_eSPI.h>
 #endif
@@ -87,11 +94,16 @@ static bool     s_sd_mounted = false;
 
 // The main build's panel driver, and its rotation number for the 320 x 240
 // landscape the main firmware uses (rotation 0 on the Wio L2: the
-// offset_rotation in boards/wio_l2_lgfx.h). The T-Display P4 has no driver
-// object: its panel backend is display/display_dev.h.
+// offset_rotation in boards/wio_l2_lgfx.h). The T-Deck's ESP-IDF 5 builds
+// use the LovyanGFX device of boards/tdeck_lgfx.h, as that board's IDF 5
+// firmware does (display/display_tdeck.cpp, rotation 1). The T-Display P4
+// has no driver object: its panel backend is display/display_dev.h.
 #if defined(BOARD_WIO_L2)
 static WioL2Lgfx     tft;
 static const uint8_t kLandscape = 0;
+#elif defined(BOARD_TDECK) && ESP_IDF_VERSION_MAJOR >= 5
+static TDeckLgfx     tft;
+static const uint8_t kLandscape = 1;
 #elif !defined(BOARD_TDISPLAY_P4)
 static TFT_eSPI      tft;
 static const uint8_t kLandscape = 1;
