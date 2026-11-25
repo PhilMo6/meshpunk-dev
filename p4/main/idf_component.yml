@@ -53,4 +53,32 @@ dependencies:
   # board's USB data path is confirmed (plan §9).
   espressif/usb_host_msc: "1.3.0"
   espressif/usb_host_hid: "1.2.1"
-  espressif/esp_tinyusb: "2.4.0"
+  # TinyUSB device stack for drive mode (src/usb/usb_msc_dev.cpp): upstream
+  # 2.4.0 vendored with the MESHPUNK application medium
+  # (../libraries/esp_tinyusb/MESHPUNK.md), the copy the S3 project builds.
+  # This board serves its card through the component's SD/MMC medium.
+  espressif/esp_tinyusb:
+    override_path: "../libraries/esp_tinyusb"
+  # Five dependencies of the components above (Arduino's littlefs, mdns and
+  # esp-sr; esp_tinyusb's tinyusb; esp_cam_sensor's esp_sccb_intf), held at
+  # the versions this project's lock (../dependencies.lock) has; the updater
+  # project (../updater/main/idf_component.yml) holds the first three at the
+  # same versions. Their manifests ask for version ranges, and the component
+  # manager keeps locked versions only for a manifest's own dependencies, so
+  # without these entries a solve takes the newest release in each range.
+  # `require: no`: version pins only, main does not require them.
+  joltwallet/littlefs:
+    version: "1.22.3"
+    require: no
+  espressif/mdns:
+    version: "1.14.0"
+    require: no
+  espressif/esp-sr:
+    version: "2.6.0"
+    require: no
+  espressif/tinyusb:
+    version: "0.21.0~2"
+    require: no
+  espressif/esp_sccb_intf:
+    version: "0.0.9"
+    require: no
