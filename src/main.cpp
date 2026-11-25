@@ -3285,6 +3285,7 @@ static bool pack_inflate_to_file(const uint8_t *src, size_t stored, File &out, u
       if (out.write(dict + dict_pos, out_bytes) != out_bytes) { ok = false; break; }
       written += out_bytes;
       dict_pos = (dict_pos + out_bytes) & (TINFL_LZ_DICT_SIZE - 1);
+      vTaskDelay(1);   // the idle task's tick, per <= 32 KB: see pack_write_file
     }
     if (st == TINFL_STATUS_DONE) break;
     if (st < TINFL_STATUS_DONE) { ok = false; break; }
@@ -3301,6 +3302,13 @@ static void pack_mkdirs(const String &path) {
   }
 }
 
+// The unpack runs on the loop task (core 0) for a minute or more. ESP-IDF
+// 5.5's flash writes do not block (spi_flash cache_utils.c:
+// esp_ipc_call_nonblocking, then a busy wait) and a panel flushed without DMA
+// does not block either, so without a vTaskDelay(1) per 32 KB written (here
+// and in pack_inflate_to_file) and per file (extract_data_pack) core 0's idle
+// task would not run and the task watchdog (5 s) would fire. emojis.bin
+// alone is 1.4 MB.
 static bool pack_write_file(const String &path, const uint8_t *stored, uint32_t stored_size,
                             uint32_t raw_size, uint16_t flags) {
   pack_mkdirs(path);
@@ -3326,6 +3334,7 @@ static bool pack_write_file(const String &path, const uint8_t *stored, uint32_t 
       if (n > 4096) n = 4096;
       if (out.write(stored + w, n) != n) { ok = false; break; }
       w += n;
+      if ((w & 0x7FFF) == 0) vTaskDelay(1);   // every 32 KB
     }
   }
   out.close();
@@ -3452,6 +3461,7 @@ static bool extract_data_pack() {
     if (!pack_write_file(path, p + off, stored_size, raw_size, flags)) { ok = false; break; }
     done++;
     pack_splash_progress(done, count);
+    vTaskDelay(1);   // the idle task's tick per file: see pack_write_file
   }
   if (ok) {
     // Relocated-path cleanup runs before the marker: an interruption here
