@@ -315,11 +315,16 @@ def merge_bin(source, target, env):
     if os.path.isfile(mklittlefs + ".exe"):
         mklittlefs += ".exe"
     # data/ filtered for this board (data_filter.ships): the files the board
-    # does not ship, such as the other architecture's ELF modules, are left out.
+    # does not ship, such as the other architecture's ELF modules, are left out;
+    # an ESP-IDF 5 Xtensa build takes its Xtensa modules from its project's
+    # data_overlay/ (data_filter.module_overlay).
     arch = data_filter.arch_of(env.BoardConfig().get("build.mcu", ""))
     launcher_data = os.path.join(build_dir, "data_launcher")
+    overlay = data_filter.module_overlay(env.subst("$PROJECT_DIR"),
+                                         env.get("PIOFRAMEWORK", []), arch)
     kept, skipped = data_filter.stage(os.path.join(REPO_DIR, "data"),
-                                      launcher_data, arch, env.get("BOARD", ""))
+                                      launcher_data, arch, env.get("BOARD", ""),
+                                      overlay)
     print("merge_bin: Launcher payload = %d files for %s; left out: %s"
           % (kept, arch, ", ".join(skipped) if skipped else "-"))
     launcher_fs = os.path.join(build_dir, "littlefs_launcher.bin")

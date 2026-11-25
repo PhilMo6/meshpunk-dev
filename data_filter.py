@@ -4,9 +4,10 @@
 # every board: ELF module artifacts are per CPU architecture — the Xtensa
 # boards' "<x>.elf" files and the RISC-V (T-Display P4) "<x>.rv32.elf"
 # files sit side by side (docs/DEVICE_EXPANSION_PLAN_2026-09-08.md 3.1).
-# ships(rel_path, arch, board) is the single rule set and
-# shipped_bytes(rel_path, full_path, arch) the content a kept file ships
-# with; three consumers apply them:
+# ships(rel_path, arch, board) is the single rule set,
+# source_path(rel_path, full_path, overlay) the file a kept file ships from
+# (the generations paragraph below) and shipped_bytes(rel_path, full_path,
+# arch) the content it ships with; three consumers apply them:
 #
 #  * make_data_pack.py (the release envs' embedded first-boot pack) skips
 #    the files the board does not ship and packs shipped_bytes();
@@ -25,6 +26,17 @@
 # Arch comes from the board's MCU (board_build / board JSON "build.mcu"):
 # esp32s3 -> "xtensa", esp32p4 -> "rv32". Board-specific skips go into
 # BOARD_SKIP (board name = platformio.ini `board`), empty today.
+#
+# Two firmware generations run on the Xtensa boards: the root envs' Arduino 2
+# firmware (ESP-IDF 4.4) and the s3/ project's ESP-IDF 5 firmware (framework
+# espidf). Each loads only Xtensa modules of its own generation, the byte
+# e_ident[EI_ABIVERSION] (lib/elf_loader/elf_loader.c: 0 = Arduino 2, 5 =
+# ESP-IDF 5). data/ keeps the Arduino 2 builds; an ESP-IDF 5 Xtensa build
+# ships every Xtensa module file of data/ from its project's data_overlay/
+# at the same path instead (each module's build.ps1 -Arch s3idf5 stages its
+# builds there). An overlay file that is missing or of another generation,
+# and an overlay file with no data/ counterpart, stop the build
+# (module_overlay, source_path, check_overlay).
 
 import fnmatch
 import os
@@ -59,10 +71,75 @@ FS_TARGETS = {"buildfs", "uploadfs", "uploadfsota"}
 
 MARKER_NAME = ".version"
 
+# The ESP-IDF 5 Xtensa builds' module directory inside their project, and the
+# generation byte their modules carry (modules/module_abi.ps1 writes it).
+OVERLAY_DIR_NAME = "data_overlay"
+EI_ABIVERSION = 8
+XTENSA_ABI_IDF5 = 5
+
 
 def arch_of(mcu):
     """CPU architecture name for a board JSON "build.mcu" value."""
     return MCU_ARCH.get(str(mcu).lower(), "xtensa")
+
+
+def module_overlay(project_dir, frameworks, arch):
+    """The directory an ESP-IDF 5 Xtensa build ships its Xtensa module files
+    from (project_dir/data_overlay), or None: every other build ships them
+    from data/. `frameworks` is the env's PIOFRAMEWORK."""
+    if arch != "xtensa" or "espidf" not in frameworks:
+        return None
+    overlay = os.path.join(project_dir, OVERLAY_DIR_NAME)
+    if not os.path.isdir(overlay):
+        raise RuntimeError("data_filter: an ESP-IDF 5 Xtensa build ships its "
+                           "modules from %s, which does not exist" % overlay)
+    return overlay
+
+
+def is_xtensa_module(rel_path):
+    """True when data/<rel_path> is an Xtensa-only ELF module (ARCH_RULES)."""
+    rel = "/" + rel_path.replace(os.sep, "/").lstrip("/")
+    name = rel.rsplit("/", 1)[-1]
+    for pattern, archs in ARCH_RULES:
+        if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(name, pattern):
+            return archs == {"xtensa"}
+    return False
+
+
+def source_path(rel_path, full_path, overlay):
+    """The file data/<rel_path> (at full_path) ships from: with an overlay, an
+    Xtensa module comes from the overlay's file at the same path, which must
+    be an ESP-IDF 5 build; everything else ships from full_path."""
+    if overlay is None or not is_xtensa_module(rel_path):
+        return full_path
+    rel = rel_path.replace(os.sep, "/").lstrip("/")
+    src = os.path.join(overlay, rel.replace("/", os.sep))
+    if not os.path.isfile(src):
+        raise RuntimeError("data_filter: no ESP-IDF 5 build of data/%s in %s "
+                           "(the module's build.ps1 -Arch s3idf5 stages it "
+                           "there)" % (rel, overlay))
+    with open(src, "rb") as f:
+        head = f.read(EI_ABIVERSION + 1)
+    if (len(head) <= EI_ABIVERSION or head[:4] != b"\x7fELF"
+            or head[EI_ABIVERSION] != XTENSA_ABI_IDF5):
+        raise RuntimeError("data_filter: %s is not an ESP-IDF 5 module build "
+                           "(e_ident[EI_ABIVERSION] must be %d)"
+                           % (src, XTENSA_ABI_IDF5))
+    return src
+
+
+def check_overlay(data_dir, overlay):
+    """Stops the build on an overlay file with no data/ counterpart: an
+    overlay file only replaces the data/ file of the same path."""
+    if overlay is None:
+        return
+    for root, dirs, names in os.walk(overlay):
+        for name in names:
+            full = os.path.join(root, name)
+            rel = os.path.relpath(full, overlay)
+            if not os.path.isfile(os.path.join(data_dir, rel)):
+                raise RuntimeError("data_filter: %s has no counterpart in %s"
+                                   % (full, data_dir))
 
 
 def ships(rel_path, arch, board=None):
@@ -106,19 +183,22 @@ def shipped_bytes(rel_path, full_path, arch):
     return "\n".join(lines).encode("utf-8")
 
 
-def walk_kept(data_dir, arch, board=None):
-    """Yield (rel_path, full_path) for every file the board ships, sorted."""
+def walk_kept(data_dir, arch, board=None, overlay=None):
+    """Yield (rel_path, source path) for every file the board ships, sorted."""
+    check_overlay(data_dir, overlay)
     for root, dirs, names in os.walk(data_dir):
         dirs.sort()
         for name in sorted(names):
             full = os.path.join(root, name)
             rel = os.path.relpath(full, data_dir).replace(os.sep, "/")
             if ships(rel, arch, board):
-                yield rel, full
+                yield rel, source_path(rel, full, overlay)
 
 
-def stage(data_dir, out_dir, arch, board=None):
-    """Rebuild out_dir as the filtered copy of data_dir; returns (kept, skipped)."""
+def stage(data_dir, out_dir, arch, board=None, overlay=None):
+    """Rebuild out_dir as the filtered copy of data_dir, Xtensa modules from
+    `overlay` when given (module_overlay); returns (kept, skipped)."""
+    check_overlay(data_dir, overlay)
     if os.path.isdir(out_dir):
         shutil.rmtree(out_dir)
     kept = 0
@@ -137,7 +217,7 @@ def stage(data_dir, out_dir, arch, board=None):
                 with open(dst, "wb") as f:
                     f.write(shipped_bytes(rel, full, arch))
             else:
-                shutil.copy2(full, dst)
+                shutil.copy2(source_path(rel, full, overlay), dst)
             kept += 1
     return kept, skipped
 
@@ -160,11 +240,14 @@ if _is_scons:
         _board = env.get("BOARD", "")
         _src = env.subst("$PROJECT_DATA_DIR")
         _dst = os.path.join(env.subst("$BUILD_DIR"), "data_filtered")
+        _overlay = module_overlay(env.subst("$PROJECT_DIR"),
+                                  env.get("PIOFRAMEWORK", []), _arch)
         if os.path.isdir(_src):
-            _kept, _skipped = stage(_src, _dst, _arch, _board)
+            _kept, _skipped = stage(_src, _dst, _arch, _board, _overlay)
             env.Replace(PROJECT_DATA_DIR=_dst)
-            print("data_filter: %s/%s ships %d files from %s; skipped %d: %s"
-                  % (_board, _arch, _kept, _src, len(_skipped),
-                     ", ".join(_skipped) if _skipped else "-"))
+            print("data_filter: %s/%s ships %d files from %s%s; skipped %d: %s"
+                  % (_board, _arch, _kept, _src,
+                     " (Xtensa modules from %s)" % _overlay if _overlay else "",
+                     len(_skipped), ", ".join(_skipped) if _skipped else "-"))
         else:
             print("data_filter: no data directory at %s" % _src)
