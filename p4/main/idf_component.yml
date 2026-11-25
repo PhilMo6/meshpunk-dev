@@ -35,7 +35,10 @@ dependencies:
   espressif/esp_wifi_remote: "1.6.5"
   # The P4 capability backlog (docs/P4_PORT_PLAN_2026-10-12.md §6, D5: every
   # dependency in the build from Phase 0). Registry versions as checked
-  # 2026-10-12; nothing in the firmware calls them yet.
+  # 2026-10-12. The firmware (components/meshpunk/CMakeLists.txt) uses the
+  # camera components (src/camera/), usb_host_uvc (src/usb/usb_drv_uvc.cpp)
+  # and esp_tinyusb (drive mode, src/usb/usb_msc_dev.cpp); nothing in it calls
+  # esp_h264, esp-dl, usb_host_msc or usb_host_hid yet.
   # Camera: OV2710 on MIPI-CSI (stills, video, QR scanning). esp_video 2.6.0
   # takes esp_cam_sensor 2.7.*, esp_ipa 2.5.*, esp_h264 1.4.* and
   # usb_host_uvc 2.6.*.

@@ -1473,9 +1473,9 @@ CONFIG_ESPTOOLPY_MONITOR_BAUD=115200
 # CONFIG_PARTITION_TABLE_TWO_OTA is not set
 # CONFIG_PARTITION_TABLE_TWO_OTA_LARGE is not set
 CONFIG_PARTITION_TABLE_CUSTOM=y
-CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_meshpunk_p4.csv"
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../partitions_meshpunk_p4.csv"
 # default:
-CONFIG_PARTITION_TABLE_FILENAME="partitions_meshpunk_p4.csv"
+CONFIG_PARTITION_TABLE_FILENAME="../partitions_meshpunk_p4.csv"
 # default:
 CONFIG_PARTITION_TABLE_OFFSET=0x8000
 # default:
@@ -2564,16 +2564,6 @@ CONFIG_ANA_CMPR_OBJ_CACHE_SAFE=y
 # end of ESP-Driver:BitScrambler Configurations
 
 #
-# ESP-Driver:Camera Controller Configurations
-#
-CONFIG_CAM_CTLR_MIPI_CSI_ISR_CACHE_SAFE=y
-# default:
-# CONFIG_CAM_CTLR_ISP_DVP_ISR_CACHE_SAFE is not set
-# default:
-# CONFIG_CAM_CTLR_DVP_CAM_ISR_CACHE_SAFE is not set
-# end of ESP-Driver:Camera Controller Configurations
-
-#
 # ESP-Driver:GPIO Configurations
 #
 # default:
@@ -2616,15 +2606,6 @@ CONFIG_I2C_MASTER_ISR_HANDLER_IN_IRAM=y
 # default:
 # CONFIG_I2S_ENABLE_DEBUG_LOG is not set
 # end of ESP-Driver:I2S Configurations
-
-#
-# ESP-Driver:ISP Configurations
-#
-# default:
-# CONFIG_ISP_ISR_IRAM_SAFE is not set
-# default:
-# CONFIG_ISP_CTRL_FUNC_IN_IRAM is not set
-# end of ESP-Driver:ISP Configurations
 
 #
 # ESP-Driver:JPEG-Codec Configurations
@@ -3040,12 +3021,6 @@ CONFIG_GDMA_OBJ_DRAM_SAFE=y
 #
 # DW_GDMA Configurations
 #
-# default:
-CONFIG_DW_GDMA_CTRL_FUNC_IN_IRAM=y
-# default:
-CONFIG_DW_GDMA_SETTER_FUNC_IN_IRAM=y
-# default:
-CONFIG_DW_GDMA_GETTER_FUNC_IN_IRAM=y
 # default:
 CONFIG_DW_GDMA_ISR_IRAM_SAFE=y
 # default:
@@ -5092,23 +5067,6 @@ CONFIG_CJSON_CIRCULAR_LIMIT=10000
 # end of cJSON
 
 #
-# CMake Utilities
-#
-# default:
-# CONFIG_CU_RELINKER_ENABLE is not set
-# default:
-# CONFIG_CU_DIAGNOSTICS_COLOR_NEVER is not set
-# default:
-CONFIG_CU_DIAGNOSTICS_COLOR_ALWAYS=y
-# default:
-# CONFIG_CU_DIAGNOSTICS_COLOR_AUTO is not set
-# default:
-# CONFIG_CU_GCC_LTO_ENABLE is not set
-# default:
-# CONFIG_CU_GCC_STRING_1BYTE_ALIGN is not set
-# end of CMake Utilities
-
-#
 # eppp_link
 #
 # default:
@@ -5126,46 +5084,6 @@ CONFIG_EPPP_LINK_CONN_MAX_RETRY=6
 # default:
 # CONFIG_EPPP_LINK_CHANNELS_SUPPORT is not set
 # end of eppp_link
-
-#
-# ESP-DL Configuration
-#
-
-#
-# Vision/Image: Pixel Convert Support
-#
-# default:
-CONFIG_PIX_CVT_RGB565_TO_RGB565_SUPPORT=y
-# default:
-CONFIG_PIX_CVT_RGB565_TO_RGB888_SUPPORT=y
-# default:
-CONFIG_PIX_CVT_RGB565_TO_GRAY_SUPPORT=y
-# default:
-CONFIG_PIX_CVT_RGB565_TO_HSV_SUPPORT=y
-# default:
-CONFIG_PIX_CVT_RGB888_TO_RGB888_SUPPORT=y
-# default:
-CONFIG_PIX_CVT_RGB888_TO_RGB565_SUPPORT=y
-# default:
-CONFIG_PIX_CVT_RGB888_TO_GRAY_SUPPORT=y
-# default:
-CONFIG_PIX_CVT_RGB888_TO_HSV_SUPPORT=y
-# default:
-CONFIG_PIX_CVT_GRAY_TO_GRAY_SUPPORT=y
-# default:
-CONFIG_PIX_CVT_HSV_TO_HSV_MASK_SUPPORT=y
-# default:
-CONFIG_PIX_CVT_YUV_TO_RGB888_SUPPORT=y
-# default:
-CONFIG_PIX_CVT_YUV_TO_RGB565_SUPPORT=y
-# default:
-CONFIG_PIX_CVT_YUV_TO_GRAY_SUPPORT=y
-# default:
-CONFIG_PIX_CVT_YUV_TO_HSV_SUPPORT=y
-# default:
-CONFIG_PIX_CVT_YUV_TO_YUV_SUPPORT=y
-# end of Vision/Image: Pixel Convert Support
-# end of ESP-DL Configuration
 
 #
 # DSP Library
@@ -5278,224 +5196,6 @@ CONFIG_FMB_MDNS_INTEGRATION_ENABLE=y
 # end of Modbus configuration
 
 #
-# Espressif Camera Sensors Configurations
-#
-
-#
-# Camera Sensor Configuration
-#
-
-#
-# Select and Set Camera Sensor
-#
-# default:
-# CONFIG_CAMERA_BF20A6 is not set
-# default:
-# CONFIG_CAMERA_BF3031 is not set
-# default:
-# CONFIG_CAMERA_BF3045 is not set
-# default:
-# CONFIG_CAMERA_BF3901 is not set
-# default:
-# CONFIG_CAMERA_BF3925 is not set
-# default:
-# CONFIG_CAMERA_BF3A03 is not set
-# default:
-# CONFIG_CAMERA_GC0308 is not set
-# default:
-# CONFIG_CAMERA_GC032A is not set
-# default:
-# CONFIG_CAMERA_GC2053 is not set
-# default:
-# CONFIG_CAMERA_GC2145 is not set
-# default:
-# CONFIG_CAMERA_GC2607 is not set
-# default:
-# CONFIG_CAMERA_GC4053 is not set
-# default:
-# CONFIG_CAMERA_JXH63P is not set
-# default:
-# CONFIG_CAMERA_LT6911 is not set
-# default:
-# CONFIG_CAMERA_MIRA220 is not set
-# default:
-# CONFIG_CAMERA_MIT245 is not set
-# default:
-# CONFIG_CAMERA_MT9D111 is not set
-# default:
-# CONFIG_CAMERA_OS02N10 is not set
-# default:
-# CONFIG_CAMERA_OS04C10 is not set
-# default:
-# CONFIG_CAMERA_OV2640 is not set
-CONFIG_CAMERA_OV2710=y
-
-#
-# Auto detect OV2710
-#
-# default:
-CONFIG_CAMERA_OV2710_AUTO_DETECT_MIPI_INTERFACE_SENSOR=y
-# end of Auto detect OV2710
-
-#
-# Choose supported formats for MIPI CSI interface
-#
-CONFIG_CAMERA_OV2710_MIPI_RAW10_1280X720_25FPS=y
-CONFIG_CAMERA_OV2710_MIPI_RAW10_1920X1080_25FPS=y
-# end of Choose supported formats for MIPI CSI interface
-
-CONFIG_CAMERA_OV2710_MIPI_DEFAULT_FMT_RAW10_1280X720_25FPS=y
-# CONFIG_CAMERA_OV2710_MIPI_DEFAULT_FMT_RAW10_1920X1080_25FPS is not set
-# default:
-CONFIG_CAMERA_OV2710_MIPI_IF_FORMAT_INDEX_DEFAULT=1
-CONFIG_CAMERA_OV2710_STATS_UPDATE_EN=y
-# default:
-CONFIG_CAMERA_OV2710_STATS_UPDATE_INTERVAL=120
-# default:
-CONFIG_CAMERA_OV2710_DEFAULT_IPA_JSON_CONFIGURATION_FILE=y
-# default:
-# CONFIG_CAMERA_OV2710_CUSTOMIZED_IPA_JSON_CONFIGURATION_FILE is not set
-# default:
-# CONFIG_CAMERA_OV3640 is not set
-# default:
-# CONFIG_CAMERA_OV3660 is not set
-# default:
-# CONFIG_CAMERA_OV5640 is not set
-# default:
-# CONFIG_CAMERA_OV5645 is not set
-# default:
-# CONFIG_CAMERA_OV5647 is not set
-# default:
-# CONFIG_CAMERA_OV9281 is not set
-# default:
-# CONFIG_CAMERA_SC030IOT is not set
-# default:
-# CONFIG_CAMERA_SC035HGS is not set
-# default:
-# CONFIG_CAMERA_SC101IOT is not set
-# default:
-# CONFIG_CAMERA_SC121AT is not set
-# default:
-# CONFIG_CAMERA_SC132GS is not set
-# default:
-# CONFIG_CAMERA_SC1346 is not set
-# default:
-# CONFIG_CAMERA_SC202CS is not set
-# default:
-# CONFIG_CAMERA_SC2331 is not set
-# default:
-# CONFIG_CAMERA_SC2336 is not set
-# default:
-# CONFIG_CAMERA_SC2337P is not set
-# default:
-# CONFIG_CAMERA_SP0A39 is not set
-# default:
-# CONFIG_CAMERA_STI2250 is not set
-# default:
-# CONFIG_CAMERA_TC358743 is not set
-# default:
-# CONFIG_CAMERA_ARDUCAM_IMX500 is not set
-# default:
-# CONFIG_CAMERA_PIVARIETY is not set
-# end of Select and Set Camera Sensor
-# end of Camera Sensor Configuration
-
-#
-# Camera XCLK Generator Configuration
-#
-# default:
-# CONFIG_CAMERA_XCLK_USE_LEDC is not set
-# default:
-CONFIG_CAMERA_XCLK_USE_ESP_CLOCK_ROUTER=y
-# end of Camera XCLK Generator Configuration
-
-#
-# Camera Motor Control Configuration
-#
-# default:
-# CONFIG_CAM_MOTOR_DW9714 is not set
-# end of Camera Motor Control Configuration
-
-# default:
-CONFIG_CAM_CTRL_SPI_ENABLE=y
-# default:
-CONFIG_CAM_CTLR_SPI_ISR_CACHE_SAFE=y
-# default:
-# CONFIG_CAM_CTLR_SPI_DISABLE_BACKUP_BUFFER is not set
-# default:
-# CONFIG_CAM_CTLR_SPI_DISABLE_AUTO_DECODE is not set
-# default:
-CONFIG_CAM_CTLR_SPI_DECODE_TASK_STACK_SIZE=4096
-# default:
-CONFIG_CAM_CTLR_SPI_DECODE_TASK_PRIORITY=10
-# default:
-# CONFIG_CAM_CTLR_SPI_ENABLE_PARLIO is not set
-# default:
-CONFIG_CAMERA_SENSOR_MOTOR_DETECT_METHOD_DYNAMIC_LINK=y
-# default:
-# CONFIG_CAMERA_SENSOR_MOTOR_DETECT_METHOD_STATIC_STORE is not set
-
-#
-# Camera IRCUT Control Configuration
-#
-# default:
-# CONFIG_CAM_IRCUT_AP1511B is not set
-# end of Camera IRCUT Control Configuration
-
-#
-# Camera Ambient Light Sensor Control Configuration
-#
-# default:
-# CONFIG_CAM_ALS_PT1411 is not set
-# end of Camera Ambient Light Sensor Control Configuration
-
-#
-# Camera LED Control Configuration
-#
-# default:
-# CONFIG_CAM_LED_IR2835 is not set
-# default:
-# CONFIG_CAM_LED_TCJ60 is not set
-# end of Camera LED Control Configuration
-# end of Espressif Camera Sensors Configurations
-
-#
-# ESP H264 Configuration
-#
-# default:
-CONFIG_ESP_H264_DECODER_IRAM=y
-# default:
-# CONFIG_ESP_H264_DUAL_TASK is not set
-# end of ESP H264 Configuration
-
-#
-# Espressif Image Process Algorithm Configuration
-#
-# default:
-CONFIG_ESP_IPA_CONFIG_PARAM_VERSION=1
-# CONFIG_ESP_IPA_IAN_ALGORITHM is not set
-# CONFIG_ESP_IPA_ADN_ALGORITHM is not set
-# CONFIG_ESP_IPA_AWB_ALGORITHM is not set
-# CONFIG_ESP_IPA_ACC_ALGORITHM is not set
-# CONFIG_ESP_IPA_AGC_ALGORITHM is not set
-# CONFIG_ESP_IPA_AEN_ALGORITHM is not set
-# CONFIG_ESP_IPA_AF_ALGORITHM is not set
-# CONFIG_ESP_IPA_ATC_ALGORITHM is not set
-# default:
-CONFIG_ESP_IPA_DPC_ALGORITHM=y
-# default:
-CONFIG_ESP_IPA_IR_ALGORITHM=y
-# default:
-CONFIG_ESP_IPA_WL_ALGORITHM=y
-# default:
-CONFIG_ESP_IPA_EXT_CONFIG=y
-# default:
-CONFIG_ESP_IPA_DETECT_METHOD_DYNAMIC_LINK=y
-# default:
-# CONFIG_ESP_IPA_DETECT_METHOD_STATIC_STORE is not set
-# end of Espressif Image Process Algorithm Configuration
-
-#
 # esp-modem
 #
 # default:
@@ -5523,197 +5223,6 @@ CONFIG_ESP_MODEM_C_API_STR_MAX=128
 # default:
 CONFIG_ESP_MODEM_USE_PPP_MODE=y
 # end of esp-modem
-
-#
-# Espressif SCCB Configurations
-#
-# default:
-CONFIG_ESP_SCCB_TRANS_TIMEOUT_DEFAULT=500
-# end of Espressif SCCB Configurations
-
-#
-# TinyUSB Stack
-#
-# default:
-CONFIG_TINYUSB_DEBUG_LEVEL=1
-
-#
-# TinyUSB DCD
-#
-# default:
-# CONFIG_TINYUSB_MODE_SLAVE is not set
-# default:
-CONFIG_TINYUSB_MODE_DMA=y
-# end of TinyUSB DCD
-
-#
-# TinyUSB callbacks
-#
-# default:
-# CONFIG_TINYUSB_SUSPEND_CALLBACK is not set
-# default:
-# CONFIG_TINYUSB_RESUME_CALLBACK is not set
-# end of TinyUSB callbacks
-
-#
-# Power management
-#
-# default:
-CONFIG_TINYUSB_SOC_PM_USB_WAKEUP_SUPPORTED=y
-# default:
-CONFIG_TINYUSB_SOC_USB_UTMI_PHY_SUPPORTED=y
-# end of Power management
-
-#
-# Descriptor configuration
-#
-
-#
-# You can provide your custom descriptors via tinyusb_driver_install()
-#
-# default:
-CONFIG_TINYUSB_DESC_USE_ESPRESSIF_VID=y
-# default:
-CONFIG_TINYUSB_DESC_USE_DEFAULT_PID=y
-# default:
-CONFIG_TINYUSB_DESC_BCD_DEVICE=0x0100
-CONFIG_TINYUSB_DESC_MANUFACTURER_STRING="MeshPunk"
-CONFIG_TINYUSB_DESC_PRODUCT_STRING="T-Display P4 SD"
-# default:
-CONFIG_TINYUSB_DESC_SERIAL_STRING="123456"
-CONFIG_TINYUSB_DESC_MSC_STRING="T-Display P4 SD"
-# end of Descriptor configuration
-
-#
-# Mass Storage Class (MSC)
-#
-CONFIG_TINYUSB_MSC_ENABLED=y
-# default:
-CONFIG_TINYUSB_MSC_BUFSIZE=8192
-# default:
-CONFIG_TINYUSB_MSC_MOUNT_PATH="/data"
-# end of Mass Storage Class (MSC)
-
-#
-# Media Transfer Protocol (MTP)
-#
-# default:
-# CONFIG_TINYUSB_MTP_ENABLED is not set
-# end of Media Transfer Protocol (MTP)
-
-#
-# Communication Device Class (CDC)
-#
-# default:
-# CONFIG_TINYUSB_CDC_ENABLED is not set
-# end of Communication Device Class (CDC)
-
-#
-# Musical Instrument Digital Interface (MIDI)
-#
-# default:
-CONFIG_TINYUSB_MIDI_COUNT=0
-# end of Musical Instrument Digital Interface (MIDI)
-
-#
-# Human Interface Device Class (HID)
-#
-# default:
-CONFIG_TINYUSB_HID_COUNT=0
-# end of Human Interface Device Class (HID)
-
-#
-# Device Firmware Upgrade (DFU)
-#
-# default:
-# CONFIG_TINYUSB_DFU_MODE_DFU is not set
-# default:
-# CONFIG_TINYUSB_DFU_MODE_DFU_RUNTIME is not set
-# default:
-CONFIG_TINYUSB_DFU_MODE_NONE=y
-# end of Device Firmware Upgrade (DFU)
-
-#
-# Bluetooth Host Class (BTH)
-#
-# default:
-# CONFIG_TINYUSB_BTH_ENABLED is not set
-# end of Bluetooth Host Class (BTH)
-
-#
-# Network driver (ECM/NCM/RNDIS)
-#
-# default:
-# CONFIG_TINYUSB_NET_MODE_ECM_RNDIS is not set
-# default:
-# CONFIG_TINYUSB_NET_MODE_NCM is not set
-# default:
-CONFIG_TINYUSB_NET_MODE_NONE=y
-# end of Network driver (ECM/NCM/RNDIS)
-
-#
-# Vendor Specific Interface
-#
-# default:
-CONFIG_TINYUSB_VENDOR_COUNT=0
-# end of Vendor Specific Interface
-# end of TinyUSB Stack
-
-#
-# Espressif Video Configuration
-#
-# default:
-CONFIG_ESP_VIDEO_ENABLE_ISP=y
-# default:
-CONFIG_ESP_VIDEO_ENABLE_DATA_PREPROCESSING=y
-# default:
-CONFIG_ESP_VIDEO_CHECK_PARAMETERS=y
-# default:
-CONFIG_ESP_VIDEO_STREAM_STOP_DRAIN_FRAMES=1
-# default:
-CONFIG_ESP_VIDEO_ENABLE_MIPI_CSI_VIDEO_DEVICE=y
-# default:
-CONFIG_ESP_VIDEO_DISABLE_MIPI_CSI_DRIVER_BACKUP_BUFFER=y
-# CONFIG_ESP_VIDEO_ENABLE_DVP_VIDEO_DEVICE is not set
-# default:
-# CONFIG_ESP_VIDEO_ENABLE_SPI_VIDEO_DEVICE is not set
-# default:
-# CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE is not set
-# default:
-# CONFIG_ESP_VIDEO_ENABLE_HW_H264_VIDEO_DEVICE is not set
-# default:
-# CONFIG_ESP_VIDEO_ENABLE_HW_JPEG_ENC_VIDEO_DEVICE is not set
-# default:
-# CONFIG_ESP_VIDEO_ENABLE_HW_JPEG_DEC_VIDEO_DEVICE is not set
-# default:
-CONFIG_ESP_VIDEO_ENABLE_ISP_VIDEO_DEVICE=y
-# default:
-CONFIG_ESP_VIDEO_ISP_DEVICE_HIST_SAMPLING_RGB=y
-# default:
-# CONFIG_ESP_VIDEO_ISP_DEVICE_HIST_SAMPLING_YUV_Y is not set
-CONFIG_ESP_VIDEO_ENABLE_ISP_PIPELINE_CONTROLLER=y
-# default:
-# CONFIG_ISP_PIPELINE_CONTROLLER_TASK_STACK_USE_PSRAM is not set
-# default:
-CONFIG_ESP_VIDEO_DISABLE_ISP_ERROR_INTERRUPT=y
-# default:
-# CONFIG_ESP_VIDEO_USE_CUSTOMIZED_ESP_H264_VERSION is not set
-
-#
-# Video Data Preprocessing
-#
-# default:
-CONFIG_ESP_VIDEO_ENABLE_SWAP_SHORT=y
-# default:
-CONFIG_ESP_VIDEO_ENABLE_SWAP_SHORT_RISCV=y
-# default:
-# CONFIG_ESP_VIDEO_ENABLE_SWAP_SHORT_PIE is not set
-# default:
-# CONFIG_ESP_VIDEO_ENABLE_SWAP_SHORT_BITSCRAMBLER is not set
-# default:
-# CONFIG_ESP_VIDEO_ENABLE_SWAP_SHORT_PERF_LOG is not set
-# end of Video Data Preprocessing
-# end of Espressif Video Configuration
 
 #
 # Wi-Fi Remote
@@ -5999,19 +5508,6 @@ CONFIG_NETWORK_PROV_BLE_SEC_CONN=y
 # end of Network Provisioning Manager
 
 #
-# USB HOST UVC
-#
-# default:
-# CONFIG_UVC_PRINTF_CONFIGURATION_DESCRIPTOR is not set
-# default:
-CONFIG_UVC_INTERVAL_ARRAY_SIZE=3
-# default:
-CONFIG_UVC_CHECK_PAYLOAD_HEADER_EOH=y
-# default:
-CONFIG_UVC_CHECK_PAYLOAD_HEADER_ERR=y
-# end of USB HOST UVC
-
-#
 # Wi-Fi Remote over EPPP
 #
 # end of Wi-Fi Remote over EPPP
@@ -6147,9 +5643,6 @@ CONFIG_NIMBLE_SVC_GAP_APPEARANCE=0
 # CONFIG_NIMBLE_MESH is not set
 # CONFIG_NIMBLE_DEBUG is not set
 # CONFIG_ANA_CMPR_ISR_IRAM_SAFE is not set
-CONFIG_CAM_CTLR_MIPI_CSI_ISR_IRAM_SAFE=y
-# CONFIG_CAM_CTLR_ISP_DVP_ISR_IRAM_SAFE is not set
-# CONFIG_CAM_CTLR_DVP_CAM_ISR_IRAM_SAFE is not set
 # CONFIG_GPTIMER_ISR_IRAM_SAFE is not set
 # CONFIG_MCPWM_ISR_IRAM_SAFE is not set
 # CONFIG_EVENT_LOOP_PROFILING is not set
@@ -6301,7 +5794,6 @@ CONFIG_HOST_TO_ESP_WIFI_DATA_THROTTLE=y
 CONFIG_PRIV_WIFI_TX_SDIO_HIGH_THRESHOLD=80
 CONFIG_TO_WIFI_DATA_THROTTLE_HIGH_THRESHOLD=80
 CONFIG_TO_WIFI_DATA_THROTTLE_LOW_THRESHOLD=60
-# CONFIG_ESP_VIDEO_ENABLE_HW_JPEG_VIDEO_DEVICE is not set
 CONFIG_ESP32_WIFI_STATIC_RX_BUFFER_NUM=10
 CONFIG_ESP32_WIFI_DYNAMIC_RX_BUFFER_NUM=32
 CONFIG_ESP32_WIFI_TX_BUFFER_TYPE=1

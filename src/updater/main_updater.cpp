@@ -2,8 +2,8 @@
 // factory partition of meshpunk_custom_16Mb.csv (envs meshpunk_updater,
 // meshpunk_heltec_updater and meshpunk_wio_l2_updater) and of
 // p4/partitions_meshpunk_p4.csv (env meshpunk_p4_updater in
-// p4/platformio.ini), and writes a staged app image into the `main` (ota_0)
-// partition, then boots it.
+// p4/updater/platformio.ini), and writes a staged app image into the `main`
+// (ota_0) partition, then boots it.
 //
 // Handoff from the main firmware (src/ota_update.cpp): it stages the image on
 // the SD card or LittleFS, writes L:/.ota_job and calls
@@ -31,9 +31,10 @@
 // device of boards/wio_l2_lgfx.h on the Wio L2. Nothing else comes up: no
 // WiFi, no BLE, no input.
 //
-// The T-Display P4's env builds this file inside the p4/ ESP-IDF project
-// (p4/updater/CMakeLists.txt) with the board layer (boards/tdisplay_p4_board.cpp),
-// the panel backend (display/display_tdisplay_p4.cpp), the SDMMC backend
+// The T-Display P4's env builds this file in an ESP-IDF project of its own,
+// p4/updater/ (p4/updater/main/CMakeLists.txt), with the board layer
+// (boards/tdisplay_p4_board.cpp), the panel backend
+// (display/display_tdisplay_p4.cpp), the SDMMC backend
 // (storage/sd_tdisplay_p4.cpp) and SLog. Its panel text is drawn here, as
 // RGB565 rectangles through display_dev_blit(), from TFT_eSPI's font 2 glyph
 // table (lib/TFT_eSPI/Fonts/Font16.c).

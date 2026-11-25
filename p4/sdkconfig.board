@@ -1,0 +1,101 @@
+# Meshpunk P4 — the LilyGo T-Display P4's hardware settings, read by both of
+# the board's programs: the firmware (CMakeLists.txt, then sdkconfig.defaults)
+# and the updater (updater/CMakeLists.txt, then updater/sdkconfig.defaults).
+# Seeded from Xinyuan-LilyGO/T-Display-P4 sdkconfig.defaults (the board
+# vendor's values for this exact module); their app-specific entries (speech
+# recognition, LVGL Kconfig, Ethernet PHY) are deliberately absent.
+#
+# PlatformIO's builder reconfigures a project when that project's own
+# sdkconfig.defaults changes, not when this file does: after an edit here,
+# delete sdkconfig.meshpunk_p4, sdkconfig.meshpunk_p4_release and
+# updater/sdkconfig.meshpunk_p4_updater, so that each build regenerates its
+# settings from the files.
+
+CONFIG_IDF_TARGET="esp32p4"
+
+# THIS UNIT IS PRE-v3.0 SILICON (ROM banner "esp32p4-eco2"). IDF's default
+# code generation targets chip revision v3.0; per Espressif's chip-revision
+# documentation, a build for a pre-3.0 chip WITHOUT this option "will build
+# an incompatible binary" — observed here as an illegal-instruction panic at
+# the bootloader entry. Keep this line as long as any target unit is
+# pre-3.0; it remains compatible with v3.x chips.
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
+
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+# The custom partition table, partitions_meshpunk_p4.csv. Each project's own
+# sdkconfig.defaults names the file, relative to that project's directory.
+CONFIG_PARTITION_TABLE_CUSTOM=y
+
+# 32MB PSRAM, hex (16-line) bus at 200MHz — the vendor configuration.
+# 200MHz PSRAM sits behind the experimental-features gate in this IDF.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_HEX=y
+CONFIG_SPIRAM_SPEED_200M=y
+CONFIG_IDF_EXPERIMENTAL_FEATURES=y
+
+# Execute-in-place from PSRAM. On pre-rev3.0 silicon (this unit: ROM banner
+# "esp32p4-eco2") IDF-5.5-era images WITHOUT this flag die at the bootloader
+# entry with an illegal-instruction panic — esphome/esphome#15336 confirms
+# this line as the fix for that exact crash, and wadamesh's working
+# T-Display P4 build sets it too. It also stops whole-screen flicker during
+# flash writes once the display is up (cache is not disabled for code).
+CONFIG_SPIRAM_XIP_FROM_PSRAM=y
+
+# DSI ISR stays serviceable during flash-cache-disabled windows (the
+# wadamesh T-Display P4 build ships this; keeps the DPI stream from
+# underflowing during flash writes). Both programs draw on the panel.
+CONFIG_LCD_DSI_ISR_IRAM_SAFE=y
+
+CONFIG_CACHE_L2_CACHE_256KB=y
+CONFIG_CACHE_L2_CACHE_LINE_128B=y
+
+CONFIG_FREERTOS_HZ=1000
+
+# Console: DEFAULT (UART0 primary + USB-Serial-JTAG as the non-blocking
+# secondary) — the configuration both working builds for this board
+# (LilyGo factory, wadamesh) ship. The port the PC sees is UART0: the
+# board's USB-C data port is a CH343 USB-UART bridge (VID 1A86 / PID 55D3),
+# and no USB-Serial-JTAG device has ever enumerated from it. Forcing
+# USB-Serial-JTAG as the PRIMARY console was tried and the boot went silent
+# before the bootloader's first log line on this v1.0 chip; do not
+# reintroduce it without a hw round.
+
+# esp-hosted: the boot-time constructor that would call esp_hosted_init()
+# before app_main is left out (MESHPUNK option, libraries/esp_hosted/
+# Kconfig). Arduino's cores/esp32/esp32-hal-hosted.c runs
+# esp_hosted_sdio_set_config -> esp_hosted_init -> esp_hosted_connect_to_slave
+# at the first WiFi or BLE use, the sequence rung 8 proved; the board layer
+# registers the C6 reset callback (the C6 EN line is expander IO14) before
+# that (plan Phase 2). Both programs link esp-hosted through the Arduino
+# component; the updater uses neither WiFi nor BLE, so it never starts the
+# C6 link.
+CONFIG_ESP_HOSTED_AUTO_INIT=n
+# esp-hosted's console commands are not used.
+CONFIG_ESP_HOSTED_CLI_ENABLED=n
+# The SDIO transport's packet pool — 31 blocks of 1536 bytes, one contiguous
+# 64-byte-aligned DMA allocation made at the first use of the C6 (the WiFi
+# start; with WiFi off, the BLE start late in setup) — lives in PSRAM: the
+# P4's SDMMC can DMA to and from PSRAM (SOC_SDMMC_PSRAM_DMA_CAPABLE), and a
+# 46 KB contiguous internal block is not there any more once the Lua/LVGL
+# bring-up has run. 2026-11-11: with WiFi off, BLE on and Ethernet on, the
+# pool allocation at the BLE start failed and esp-hosted's assert rebooted
+# the board on every boot.
+CONFIG_ESP_HOSTED_MEMPOOL_PREFER_SPIRAM=y
+
+# FAT long file names on the SD card. IDF's default is 8.3 names only
+# (FATFS_LFN_NONE): the card mounted and `mkdir /meshpunk` worked, but
+# fopen("/sd/meshpunk/wifi_creds") failed — every firmware path longer than
+# 8.3 (firmware_prefs, wifi_creds, lora_protos, apps/<name>/main.lua, ...)
+# needs long names, as does the updater's recovery file
+# (S:/meshpunk/ota/meshpunk-tdisplay_p4-<version>-firmware.bin). The values
+# are the Arduino 2.0.17 S3 SDK's (its tools/sdk/esp32s3/sdkconfig): the
+# long-name buffer on the caller's stack (512 bytes per FatFs call),
+# 255-character names, UTF-8 on the API side, OEM codepage 850 so short
+# names on a card match those the S3 boards write, and FatFs buffers (a 4 KB
+# per-file cache with 4096-byte sectors) in PSRAM rather than the internal
+# heap.
+CONFIG_FATFS_LFN_STACK=y
+CONFIG_FATFS_MAX_LFN=255
+CONFIG_FATFS_API_ENCODING_UTF_8=y
+CONFIG_FATFS_CODEPAGE_850=y
+CONFIG_FATFS_ALLOC_PREFER_EXTRAM=y

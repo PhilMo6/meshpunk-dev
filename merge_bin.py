@@ -84,6 +84,20 @@ UPDATER_ENV = {
     "meshpunk_p4_release":     "meshpunk_p4_updater",
 }
 
+def updater_image(project_dir, build_dir, updater_env):
+    """The updater env's firmware.bin and the command that builds it. A
+    project with an updater/ project of its own (p4/updater) builds the
+    updater there; otherwise the updater env is a sibling env of this one."""
+    updater_project = os.path.join(project_dir, "updater")
+    if os.path.isfile(os.path.join(updater_project, "platformio.ini")):
+        path = os.path.join(updater_project, ".pio", "build", updater_env, "firmware.bin")
+        command = "pio run -d %s -e %s" % (os.path.relpath(updater_project, REPO_DIR),
+                                           updater_env)
+    else:
+        path = os.path.join(os.path.dirname(build_dir), updater_env, "firmware.bin")
+        command = "pio run -e %s" % updater_env
+    return path, command
+
 def esptool_merge(env, mcu, output, parts):
     """esptool's merge of (offset, file) pairs into one image starting at 0."""
     if mcu == "esp32p4":
@@ -209,12 +223,13 @@ def merge_bin(source, target, env):
               " artifacts (flash with 'pio run -e %s -t upload')" % (pioenv, pioenv))
         return
 
+    updater_bin, updater_command = updater_image(project_dir, build_dir, updater_env)
     bins = {
         "bootloader": os.path.join(build_dir, "bootloader.bin"),
         "partitions": os.path.join(build_dir, "partitions.bin"),
         "otadata":    otadata_image(env, mcu, build_dir),
         "firmware":   os.path.join(build_dir, "firmware.bin"),
-        "updater":    os.path.join(os.path.dirname(build_dir), updater_env, "firmware.bin"),
+        "updater":    updater_bin,
         "littlefs":   os.path.join(build_dir, "littlefs.bin"),
     }
 
@@ -232,8 +247,8 @@ def merge_bin(source, target, env):
     for name, path in bins.items():
         if not os.path.isfile(path):
             if name == "updater":
-                print("merge_bin: missing updater firmware %s - run 'pio run -e %s' first"
-                      % (path, updater_env))
+                print("merge_bin: missing updater firmware %s - run '%s' first"
+                      % (path, updater_command))
             else:
                 print("merge_bin: missing %s - run 'pio run --target buildfs' first?" % name)
             return

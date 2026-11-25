@@ -12,9 +12,9 @@
 # nor pioarduino compiles them (the builder compiles the sources the CMake
 # code model lists).
 #
-# The updater image (platformio.ini env meshpunk_p4_updater) builds this
-# component too: there the firmware's components are not in the build
-# (../CMakeLists.txt) and the program is ../updater.
+# The updater program of the `updater` partition is a project of its own
+# (../updater/) with a main component of its own; this component is in the
+# firmware's build only.
 idf_component_register(SRCS "meshpunk_p4.cpp")
 
 # Keep the strong shouldPrintChipDebugReport() in meshpunk_p4.cpp over the

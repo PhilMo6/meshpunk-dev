@@ -1,0 +1,31 @@
+dependencies:
+  idf: ">=5.5"
+  # The Arduino core as an IDF component, the version the firmware's manifest
+  # (../../main/idf_component.yml) names. On the P4 its own manifest pulls
+  # its dependency set (esp_hosted, esp_wifi_remote, esp-sr, mdns,
+  # esp_modem, ...).
+  espressif/arduino-esp32: "3.3.12"
+  # esp-hosted host side: upstream 2.12.13 vendored with the MESHPUNK
+  # reset-callback patch (../../libraries/esp_hosted/MESHPUNK.md), whose
+  # esp_hosted_sdio_set_reset_callback() the board layer calls
+  # (src/boards/tdisplay_p4_board.cpp). The override also serves Arduino's
+  # and esp_wifi_remote's esp_hosted dependency.
+  espressif/esp_hosted:
+    override_path: "../../libraries/esp_hosted"
+  # The firmware's version; 1.6.5 satisfies Arduino's ^1.2.2.
+  espressif/esp_wifi_remote: "1.6.5"
+  # Three of the Arduino component's own dependencies, held at the versions
+  # the firmware's lock (../../dependencies.lock) has. Arduino's manifest asks
+  # for version ranges, and the component manager keeps locked versions only
+  # for a manifest's own dependencies, so without these entries a solve takes
+  # the newest release in each range. `require: no`: version pins only, main
+  # does not require them.
+  joltwallet/littlefs:
+    version: "1.22.3"
+    require: no
+  espressif/mdns:
+    version: "1.14.0"
+    require: no
+  espressif/esp-sr:
+    version: "2.6.0"
+    require: no

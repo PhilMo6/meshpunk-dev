@@ -17,7 +17,8 @@ IDF tree; the platform pin is pioarduino 55.03.312 = ESP-IDF v5.5.5).
 
 1. VS Code → File → **Add Folder to Workspace** → `meshpunk-dev/p4`. The
    PlatformIO toolbar's project/env picker then lists `meshpunk_p4` next to
-   the S3 envs.
+   the S3 envs. The updater is a project of its own: add
+   `meshpunk-dev/p4/updater` the same way for `meshpunk_p4_updater`.
 2. Build / Upload / Monitor buttons work as on the other envs. The first
    build downloads the IDF 5.5.5 framework + P4 toolchain (large, one-time).
 3. Two USB-C ports: **"P4.U" (right side) is the data port** — flashing,
@@ -38,7 +39,11 @@ IDF tree; the platform pin is pioarduino 55.03.312 = ESP-IDF v5.5.5).
 6. Config-flip discipline: after changing sdkconfig.defaults, delete the
    generated `sdkconfig.meshpunk_p4` AND `.pio\build\meshpunk_p4`, then
    rebuild — stale artifacts around config flips have produced misleading
-   failures.
+   failures. `sdkconfig.board` (the board's hardware settings, read by the
+   firmware and the updater) is not watched by PlatformIO's builder at all:
+   after changing it, delete `sdkconfig.meshpunk_p4`,
+   `sdkconfig.meshpunk_p4_release` and
+   `updater\sdkconfig.meshpunk_p4_updater`.
 
 ## Build with bare idf.py (alternative)
 
@@ -77,12 +82,16 @@ config and the module disagree — stop and diagnose before any further rung.
 
 ## Envs, flash layout, release files
 
-`platformio.ini` has three envs:
+Two projects: the firmware here (`platformio.ini`, settings
+`sdkconfig.board` + `sdkconfig.defaults`) and the updater in `updater/`
+(`updater/platformio.ini`, settings `sdkconfig.board` +
+`updater/sdkconfig.defaults`, its own managed components and
+`dependencies.lock`). Three envs:
 
 | env | builds | partition |
 |---|---|---|
 | `meshpunk_p4` | the firmware without the data pack (dev build) | `main`, 0x10000 |
-| `meshpunk_p4_updater` | the updater program (`../src/updater/main_updater.cpp`, IDF component `updater/`, settings `sdkconfig.defaults` + `sdkconfig.updater`) | `updater`, 0x590000 |
+| `meshpunk_p4_updater` (in `updater/`) | the updater program (`../src/updater/main_updater.cpp`) | `updater`, 0x590000 |
 | `meshpunk_p4_release` | the firmware with the first-boot data pack embedded, and the release files | `main`, 0x10000 |
 
 Flash layout (`partitions_meshpunk_p4.csv`; the partitions sit where the S3
@@ -108,10 +117,13 @@ the firmware.
 Release files, written to `../releases/` by `../merge_bin.py`:
 
 ```
-pio run -e meshpunk_p4_updater
+pio run -d updater -e meshpunk_p4_updater
 pio run -e meshpunk_p4 -t buildfs
 pio run -e meshpunk_p4_release
 ```
+
+`merge_bin.py` takes the updater image from
+`updater/.pio/build/meshpunk_p4_updater/firmware.bin`.
 
 | file | write at |
 |---|---|
@@ -126,8 +138,8 @@ runs it alone.
 
 Uploads:
 
-- `pio run -e meshpunk_p4_updater -t upload --upload-port COMx` writes the
-  updater at 0x590000 (the env's own esptool command).
+- `pio run -d updater -e meshpunk_p4_updater -t upload --upload-port COMx`
+  writes the updater at 0x590000 (the env's own esptool command).
 - `pio run -e meshpunk_p4 -t upload` writes bootloader, table and firmware,
   and with them a blank otadata (`ota_data_initial.bin`, this platform's
   espidf builder). The next start therefore goes through the updater

@@ -1,27 +1,16 @@
 cmake_minimum_required(VERSION 3.16)
 
-# The updater image (platformio.ini env meshpunk_p4_updater passes
-# -DMESHPUNK_UPDATER=1): the build is the updater component (updater/, the
-# program of the `updater` partition), main and the components those two
-# require. The firmware's components (components/) are not part of it.
-if(MESHPUNK_UPDATER)
-    list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/updater")
-    set(COMPONENTS main updater)
-    # The image's own settings (sdkconfig.updater) on top of the firmware's.
-    set(SDKCONFIG_DEFAULTS "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults"
-                           "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.updater")
-    # PlatformIO's builder takes the build flags of generic files from the
-    # __pio_env component it adds to the IDF tree, and stops when the build
-    # has no such component. A tree used with bare idf.py has none.
-    if(EXISTS "$ENV{IDF_PATH}/components/__pio_env")
-        list(APPEND COMPONENTS __pio_env)
-    endif()
-endif()
+# The firmware. The updater program of the `updater` partition is a project
+# of its own, updater/.
+
+# Settings: the board's hardware settings (sdkconfig.board, which the updater
+# project reads too), then the firmware's (sdkconfig.defaults).
+set(SDKCONFIG_DEFAULTS "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.board"
+                       "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults")
 
 # Arduino 3.3.12's BLE library with the MESHPUNK destructor fixes, built in
 # place of the Arduino component's copy (sdkconfig.defaults,
-# CONFIG_ARDUINO_SELECTIVE_BLE; libraries/arduino_ble/MESHPUNK.md). The
-# updater's components do not require it.
+# CONFIG_ARDUINO_SELECTIVE_BLE; libraries/arduino_ble/MESHPUNK.md).
 list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/libraries/arduino_ble")
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)

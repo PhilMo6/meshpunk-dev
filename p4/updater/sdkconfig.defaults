@@ -1,0 +1,73 @@
+# Meshpunk P4 updater — the updater program's settings. CMakeLists.txt reads
+# them after ../sdkconfig.board, the board's hardware settings, which the
+# firmware (../sdkconfig.defaults) reads too.
+#
+# Besides the partition table path and the printf family, every value here
+# is the one the firmware sets (../sdkconfig.defaults gives the reasons), for
+# the components this build shares with the firmware's. The updater keeps
+# its own copy, so a change to the firmware's settings does not reach it.
+
+# The custom partition table (../sdkconfig.board), named relative to this
+# project's directory; platformio.ini's board_build.partitions names the same
+# file.
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../partitions_meshpunk_p4.csv"
+
+# The printf/scanf family of the chip's ROM in place of newlib's full one: no
+# 64-bit integer and no floating-point conversions. The updater's format
+# strings use neither.
+CONFIG_LIBC_NEWLIB_NANO_FORMAT=y
+
+# Arduino 3.3.12 as a component: its main.cpp is app_main() and runs the
+# updater's setup()/loop() on core 0 with a 16 KB loop stack. Selective
+# compilation, with BLE and ESP_SR off, builds the Arduino libraries whose
+# option is on; the updater's (SPI, FS, LittleFS, Update) are on by default.
+CONFIG_AUTOSTART_ARDUINO=y
+CONFIG_ARDUINO_RUN_CORE0=y
+CONFIG_ARDUINO_LOOP_STACK_SIZE=16384
+CONFIG_ARDUINO_SELECTIVE_COMPILATION=y
+CONFIG_ARDUINO_SELECTIVE_BLE=n
+CONFIG_ARDUINO_SELECTIVE_ESP_SR=n
+
+# mbedTLS PSK key exchange (mbedtls: the Arduino component requires it).
+CONFIG_MBEDTLS_PSK_MODES=y
+CONFIG_MBEDTLS_KEY_EXCHANGE_PSK=y
+
+# -Os.
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+
+# The legacy I2S driver's deprecation warning (driver: main requires it).
+CONFIG_I2S_SUPPRESS_DEPRECATE_WARN=y
+
+# Task watchdog: a starved idle task panics.
+CONFIG_ESP_TASK_WDT_PANIC=y
+
+# The PSRAM range as one R+W+X protection region.
+CONFIG_SPIRAM_PRE_CONFIGURE_MEMORY_PROTECTION=n
+
+# Bluetooth (bt: the Arduino component and esp_hosted require it). The
+# updater does not start Bluetooth.
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_CONTROLLER_DISABLED=y
+CONFIG_BT_NIMBLE_TRANSPORT_UART=n
+CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE=y
+CONFIG_ESP_HOSTED_NIMBLE_HCI_VHCI=y
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+CONFIG_BT_NIMBLE_SECURITY_ENABLE=y
+CONFIG_BT_NIMBLE_SM_LEGACY=y
+CONFIG_BT_NIMBLE_SM_SC=y
+CONFIG_BT_NIMBLE_NVS_PERSIST=y
+CONFIG_BT_NIMBLE_MAX_BONDS=3
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+CONFIG_BT_NIMBLE_50_FEATURE_SUPPORT=n
+CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y
+
+# The USB host library (usb: the Arduino component requires it before
+# IDF 6.0). The updater does not use USB.
+CONFIG_USB_HOST_HUBS_SUPPORTED=y
+CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=4096
+
+# VFS entries.
+CONFIG_VFS_MAX_COUNT=16
