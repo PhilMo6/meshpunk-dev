@@ -26,8 +26,8 @@ file(GLOB_RECURSE MESHPUNK_SOURCES
 
 # Not in the P4 build:
 #  - src/updater/: the standalone updater program; it defines its own
-#    setup()/loop(). This project builds it as the component ../../updater
-#    (env meshpunk_p4_updater).
+#    setup()/loop(). It builds in a project of its own, ../../updater (env
+#    meshpunk_p4_updater).
 # The USB-OTG subsystem (src/usb/, usb_fs.cpp, usb_manager.cpp) and the peer
 # link (tdeck_link.cpp) build for this board: the P4's USB 2.0 OTG
 # high-speed pair reaches the USB-C port USB1 and the USB-A host socket (the

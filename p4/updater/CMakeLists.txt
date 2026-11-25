@@ -26,8 +26,9 @@ project(meshpunk_p4_updater)
 
 # Build-wide definitions, which reach every component (Arduino and IDF
 # included); appending after project() is the documented place. The board
-# select for the board backends (src/boards/board_pins.h), and Arduino's
-# String keeping its buffers in PSRAM (WString.h). The firmware's radio, LoRa
-# and BLE definitions (../CMakeLists.txt) are not used by the updater's
-# sources or the headers they include.
+# select for the board backends (src/boards/board_pins.h), and
+# BOARD_HAS_PSRAM, with which Arduino's String allows a capacity of 3,145,728
+# bytes instead of 65,535 (WString.h, CAPACITY_MAX), as in the firmware. The
+# firmware's radio, LoRa and BLE definitions (../CMakeLists.txt) are not used
+# by the updater's sources or the headers they include.
 idf_build_set_property(COMPILE_DEFINITIONS "BOARD_TDISPLAY_P4;BOARD_HAS_PSRAM=1" APPEND)
