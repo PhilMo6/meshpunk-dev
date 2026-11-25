@@ -1,12 +1,13 @@
 # Build the speech-to-text audio plugin.
 #   -Variant s3 (default)  stt.audioplug.elf, the ESP32-S3 boards' Arduino 2
 #                          firmware: the engine with upstream's S3 assembly
-#                          kernels
+#                          kernels; not published (the catalog's
+#                          files_xtensa hold the ESP-IDF 5 build, behind
+#                          min_fw 17)
 #   -Variant s3idf5        idf5/stt.audioplug.elf, the same for the S3 boards'
 #                          ESP-IDF 5 firmware (s3/): the IDF 5 Xtensa
 #                          toolchain (GCC 14.2.0), ABI version 5 in
-#                          e_ident[EI_ABIVERSION] (../module_abi.ps1); not
-#                          published while both firmware generations are built
+#                          e_ident[EI_ABIVERSION] (../module_abi.ps1)
 #   -Variant rv32          stt.audioplug.rv32.elf, the T-Display P4: the
 #                          portable kernels (STT_KERNELS_C) with their int8
 #                          sums on the P4's 128-bit multiply-accumulate
@@ -32,11 +33,12 @@
 #                          loop rearranged and on the zero-overhead loop)
 #                          against C sums, and tlib_kernels_c.cpp's float
 #                          kernel against its earlier form
-# s3 and rv32 are published to the Dev catalog repo (meshpunk-apps-dev beside
-# this repo): the Voice to Text app's folder, apps/Voice_to_Text (the
-# catalog's files_xtensa and files_rv32: the app loads stt.audioplug.elf, and
-# the P4's loader opens the .rv32.elf beside it, elf_arch_path), and its
-# module-src mirror. Voice to Text is download-only: its model.bin comes from
+# s3idf5 and rv32 are published to the Dev catalog repo (meshpunk-apps-dev
+# beside this repo): the Voice to Text app's folder, apps/Voice_to_Text (the
+# catalog's files_xtensa, the ESP-IDF 5 build as stt.audioplug.elf, and
+# files_rv32: the app loads stt.audioplug.elf, and the P4's loader opens the
+# .rv32.elf beside it, elf_arch_path), and its module-src mirror at this
+# tree's paths. Voice to Text is download-only: its model.bin comes from
 # the catalog, so the firmware data tree has no copy of the app.
 #   src/            the plugin (plugin.cpp), its custom words (words.*), its config
 #                   and the engine seam (port.h)
@@ -226,14 +228,15 @@ if (-not $ops) {
 }
 Write-Host "audioplug_ops export: OK"
 
-if ($Variant -eq "s3" -or $Variant -eq "rv32") {
-    foreach ($dir in @("..\..\..\meshpunk-apps-dev\apps\Voice_to_Text",
-                       "..\..\..\meshpunk-apps-dev\module-src\stt")) {
-        if (Test-Path $dir) {
-            Copy-Item $OUT (Join-Path $dir $OUT) -Force
-            Write-Host "Copied to $dir\$OUT"
+if ($Variant -eq "s3idf5" -or $Variant -eq "rv32") {
+    # The app folder takes the catalog name; the mirror keeps this tree's path.
+    foreach ($dest in @((Join-Path "..\..\..\meshpunk-apps-dev\apps\Voice_to_Text" (Split-Path $OUT -Leaf)),
+                        (Join-Path "..\..\..\meshpunk-apps-dev\module-src\stt" $OUT))) {
+        if (Test-Path (Split-Path $dest)) {
+            Copy-Item $OUT $dest -Force
+            Write-Host "Copied to $dest"
         } else {
-            Write-Host "Skipped $dir (directory missing)"
+            Write-Host "Skipped $dest (directory missing)"
         }
     }
 }

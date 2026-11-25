@@ -2,21 +2,22 @@
 # Uses the Xtensa toolchain from PlatformIO
 #
 # -Arch s3 (default) = the Xtensa artifact doom.app.elf for the S3 boards'
-# Arduino 2 firmware, unchanged.
+# Arduino 2 firmware, unchanged; not published (the catalog's files hold
+# the ESP-IDF 5 build, behind min_fw 17).
 # -Arch s3idf5 = idf5/doom.app.elf for the S3 boards' ESP-IDF 5 firmware
 # (s3/): the IDF 5 Xtensa toolchain (GCC 14.2.0), objects in obj-s3idf5/,
-# ABI version 5 in e_ident[EI_ABIVERSION] (../module_abi.ps1), the UND
-# audit below hard-fails as for rv32, and it is not published (the catalog
-# holds the Arduino 2 build while both firmware generations are built).
+# ABI version 5 in e_ident[EI_ABIVERSION] (../module_abi.ps1), and the UND
+# audit below hard-fails as for rv32.
 # -Arch rv32 = doom.app.rv32.elf for the T-Display P4 (the gameboy module's
 # pattern): the riscv32-esp toolchain, the P4 firmware's ISA and float ABI
 # (rv32imafc, ilp32f), -mno-relax, objects in obj-rv32/, and no -lgcc: the
 # rv32 libgcc.a is not position-independent, so every builtin comes from
 # host_exports[] (src/elf_host.cpp) and the UND audit below hard-fails on
 # anything else.
-# s3 and rv32 are published to the Dev catalog repo, meshpunk-apps-dev beside
-# this repo: apps/Doom (the catalog's files and files_rv32) and its
-# module-src mirror. The stable catalog gets them through its promote script.
+# s3idf5 and rv32 are published to the Dev catalog repo, meshpunk-apps-dev
+# beside this repo: apps/Doom (the catalog's files, the ESP-IDF 5 build as
+# doom.app.elf, and files_rv32) and its module-src mirror (the same paths as
+# here). The stable catalog gets them through its promote script.
 param(
     [ValidateSet("s3", "s3idf5", "rv32")]
     [string]$Arch = "s3"
@@ -190,13 +191,15 @@ if ($LASTEXITCODE -eq 0) {
         exit 1
     }
 
-    if ($Arch -eq "s3idf5") {
-        Write-Host "Not published ($OUT stays here): the catalog holds the Arduino 2 build."
+    if ($Arch -eq "s3") {
+        Write-Host "Not published ($OUT stays here): the catalog's files hold the ESP-IDF 5 build."
         exit 0
     }
     # Publish: Doom is a store app; the elf lives in meshpunk-apps-dev/apps/Doom
-    # and its module-src mirror (the firmware data tree has no Doom dir).
-    foreach ($dest in @("..\..\..\meshpunk-apps-dev\apps\Doom\$OUT",
+    # under its catalog name and in its module-src mirror at this tree's path
+    # (the firmware data tree has no Doom dir).
+    $PUB = Split-Path $OUT -Leaf
+    foreach ($dest in @("..\..\..\meshpunk-apps-dev\apps\Doom\$PUB",
                         "..\..\..\meshpunk-apps-dev\module-src\doom\$OUT")) {
         if (Test-Path (Split-Path $dest)) {
             Copy-Item $OUT $dest -Force

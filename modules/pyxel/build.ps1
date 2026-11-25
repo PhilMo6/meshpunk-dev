@@ -7,12 +7,13 @@
 # wanted in the firmware for testing.
 #
 # -Arch s3 (default) = the Xtensa artifact pyxel.app.elf for the S3 boards'
-# Arduino 2 firmware, unchanged.
+# Arduino 2 firmware, unchanged. Not published: the catalog's files hold the
+# ESP-IDF 5 build, behind min_fw 17.
 # -Arch s3idf5 = idf5/pyxel.app.elf for the S3 boards' ESP-IDF 5 firmware
 # (s3/): the IDF 5 Xtensa toolchain (GCC 14.2.0), objects in obj-s3idf5/,
 # the Xtensa .iram.text flags and audit as for s3, ABI version 5 in
-# e_ident[EI_ABIVERSION] (../module_abi.ps1). Not published: the catalog
-# holds the Arduino 2 build while both firmware generations are built.
+# e_ident[EI_ABIVERSION] (../module_abi.ps1). Published to the app folder
+# as pyxel.app.elf, to the module-src mirror at this tree's path.
 # -Arch rv32 = pyxel.app.rv32.elf for the T-Display P4 (the gameboy module's
 # pattern): the riscv32-esp toolchain, the P4 firmware's ISA and float ABI
 # (rv32imafc, ilp32f), -mno-relax, objects in obj-rv32/, and no -lgcc: the
@@ -224,13 +225,13 @@ if ($missing.Count -gt 0) {
     exit 1
 }
 
-if ($Arch -eq "s3idf5") {
-    Write-Host "Not published ($OUT stays here): the catalog holds the Arduino 2 build."
+if ($Arch -eq "s3") {
+    Write-Host "Not published ($OUT stays here): the catalog's files hold the ESP-IDF 5 build."
     exit 0
 }
 if (-not (Test-Path $DEST)) { New-Item -ItemType Directory $DEST | Out-Null }
 if (-not (Test-Path "$DEST\pylib")) { New-Item -ItemType Directory "$DEST\pylib" | Out-Null }
-Copy-Item $OUT "$DEST\$OUT" -Force
+Copy-Item $OUT "$DEST\$(Split-Path $OUT -Leaf)" -Force
 Copy-Item "pylib\*" "$DEST\pylib\" -Recurse -Force
 Write-Host "Published to $DEST"
 if (Test-Path $SRC_MIRROR) {

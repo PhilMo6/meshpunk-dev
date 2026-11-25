@@ -644,7 +644,38 @@
 //                  without input: while any owner holds it, the screen
 //                  timeout and auto standby wait; one hold per owner name;
 //                  Lua teardown ends every hold.
-#define MESHPUNK_FW_API 16
+// 17 (unreleased; the v0.6.0-dev1 tag shipped level 16 to the Dev catalog):
+//                  the S3 boards' firmware moves to ESP-IDF 5.5.6 + Arduino
+//                  3.3.12 (the s3/ project). Their Xtensa ELF modules are
+//                  built with the IDF 5 toolchain, GCC 14.2.0: a 64-bit
+//                  time_t and uint32_t = unsigned long, where GCC 8.4.0 of
+//                  the Arduino 2 builds has 32 bits and unsigned int, which
+//                  changes what host calls pass and how C++ names are
+//                  mangled. Each build writes its generation into
+//                  e_ident[EI_ABIVERSION] (0 = Arduino 2 / ESP-IDF 4.4, 5 =
+//                  ESP-IDF 5) and a firmware loads only its own
+//                  (lib/elf_loader/elf_loader.c), so a catalog entry whose
+//                  Xtensa files are IDF 5 builds needs min_fw 17: an S3
+//                  device at level 16 runs the Arduino 2 firmware and
+//                  refuses them. RISC-V (T-Display P4) modules are
+//                  unchanged. On ESP-IDF 5 hosts proto_exports also carries
+//                  xQueueCreateWithCaps (IDF 5's pvPortMalloc takes internal
+//                  RAM only), which a LoRa protocol module uses to keep a
+//                  queue in PSRAM. The S3 boards' Bluetooth companion runs
+//                  on NimBLE there (Bluedroid on the Arduino 2 firmware).
+//                  ALSO this level: SD card wear protection.
+//                  `_storage_get_info()` gained `wear_protect` (the saved
+//                  choice), `wear_active` (running now), `wear_bytes` (the
+//                  PSRAM it holds while running, measured at boot),
+//                  `wear_msgs` and `wear_secs` (waiting messages and seconds
+//                  that start a write). `_storage_set_wear_protect(on
+//                  [, minutes])` saves the choice and the flush time (1..60
+//                  minutes); off writes the waiting records and frees the
+//                  memory at once, on starts at the next boot.
+//                  `_system_reboot()` returns false while a USB drive or
+//                  link session owns the device, as `_system_poweroff()`
+//                  does. No ELF host_export.
+#define MESHPUNK_FW_API 17
 
 // BLE companion protocol identity (reported in the DEVICE_INFO frame — see
 // the meshcore package's ble_companion.cpp, which compiles against this
