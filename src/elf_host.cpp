@@ -1263,6 +1263,12 @@ static const elf_symbol_t proto_exports[] = {
     { "xQueueGenericSend",  (void*)xQueueGenericSend },
     { "xQueueReceive",      (void*)xQueueReceive },
     { "xQueueGenericCreate",(void*)xQueueGenericCreate },
+#if ESP_IDF_VERSION_MAJOR >= 5
+    // IDF 5's pvPortMalloc() takes internal RAM only (freertos/heap_idf.c),
+    // so a queue whose storage belongs in PSRAM is made with caps. IDF 4.4's
+    // pvPortMalloc() was malloc(), which put requests over 4 KB in PSRAM.
+    { "xQueueCreateWithCaps", (void*)xQueueCreateWithCaps },
+#endif
     { "emoji_compose",      (void*)emoji_compose },
     { "emoji_decompose",    (void*)emoji_decompose },
     // mstore + capture + text utils, exported by MANGLED name (both sides

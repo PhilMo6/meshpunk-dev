@@ -236,8 +236,15 @@ static bool mc_init(const MeshHostApi* host, const char* proto_dir) {
     if (!host || host->abi < 3) return false;   // needs the v3 radio ops
     MCH = host;
 
-    // RX→UI events (drained by lua_tick, step 5d).
+    // RX→UI events (drained by lua_tick, step 5d), passed task to task only.
+    // The queue's storage, 32 x sizeof(RxEvent), is in PSRAM: on IDF 4.4
+    // xQueueCreate() took it from malloc(), which puts requests over 4 KB in
+    // PSRAM; IDF 5's FreeRTOS takes internal RAM only, so it asks by caps.
+#if MESHPUNK_HOST_IDF_MAJOR >= 5
+    rx_event_queue = xQueueCreateWithCaps(32, sizeof(RxEvent), HOST_CAPS_PSRAM_8BIT);
+#else
     rx_event_queue = xQueueCreate(32, sizeof(RxEvent));
+#endif
 
     // MeshCore's data lives at the MESH-STORAGE ROOT (zero migration: the
     // package finds everything the built-in wrote). The loader hands the

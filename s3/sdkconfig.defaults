@@ -236,3 +236,12 @@ CONFIG_TINYUSB_MSC_BUFSIZE=4096
 CONFIG_TINYUSB_DESC_MANUFACTURER_STRING="MeshPunk"
 # TinyUSB's own log off (S3 SDK).
 CONFIG_TINYUSB_DEBUG_LEVEL=0
+
+# ── RMT driver: linked, never used ──────────────────────────────────────────
+# Arduino's digitalWrite() calls rgbLedWrite() for the RGB_BUILTIN pin of the
+# generic esp32s3 variant, which links the IDF RMT driver; nothing in the
+# firmware drives that pin or creates an RMT channel. Its interrupt handlers
+# and encoders stay in flash instead of IRAM.
+CONFIG_RMT_TX_ISR_HANDLER_IN_IRAM=n
+CONFIG_RMT_RX_ISR_HANDLER_IN_IRAM=n
+CONFIG_RMT_ENCODER_FUNC_IN_IRAM=n

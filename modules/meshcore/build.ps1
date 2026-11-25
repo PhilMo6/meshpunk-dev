@@ -71,6 +71,11 @@ if ($Arch -eq "rv32") {
     $HOT_LD = "meshcore_hot.ld"
     $HOT_FLAGS = @("-mtext-section-literals", "-Wl,-T,$HOT_LD")
 }
+# The ESP-IDF major version of the firmware this build loads into (s3: the
+# Arduino 2 / IDF 4.4 firmware; s3idf5 and rv32: IDF 5). The sources choose
+# between host APIs by it (shim/meshpunk_sync.h).
+$HOST_IDF_MAJOR = if ($Arch -eq "s3") { 4 } else { 5 }
+$ARCH_CFLAGS += @("-DMESHPUNK_HOST_IDF_MAJOR=$HOST_IDF_MAJOR")
 
 $NAME1 = "meshcore.loraproto$ARCH_EXT"
 $NAME2 = "meshcore_companion.bleproto$ARCH_EXT"
