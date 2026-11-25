@@ -17,21 +17,26 @@
 //      open across sessions; close-only release before the PC takes over.
 //
 // Two transports, one per USB stack:
-//   - S3 boards: the Arduino USB/USBMSC classes on the full-speed OTG port;
-//     sectors move through sd_dev_read_raw/sd_dev_write_raw. While a session
-//     runs the OTG peripheral owns the USB pads, so Serial-JTAG (SLog, link
-//     cable, flashing) is dead — identical to host mode; HWCDC writes drop
-//     non-blocking when the pins are gone, so SLog is safe to call
-//     throughout. This TinyUSB has no device-stack uninstall (tud_disconnect
-//     only, no tud_deinit): USB.begin() runs once per boot and later
-//     sessions reconnect the resident stack, so after drive mode has run the
-//     OTG controller can't be handed to the host library —
-//     usb_manager_start() refuses until reboot (usbdrive_used_this_boot).
-//   - T-Display P4: esp_tinyusb on the OTG high-speed port (USB-C USB1);
-//     its MSC class moves the sectors itself through the SDMMC card handle
-//     (sd_dev_native_handle). The console is the CH343 UART, so SLog stays
-//     up, and the stack uninstalls at session end, so host mode may follow
-//     without a reboot.
+//   - The S3 boards' Arduino 2 builds (ESP-IDF 4.4): the Arduino USB/USBMSC
+//     classes on the full-speed OTG port; sectors move through
+//     sd_dev_read_raw/sd_dev_write_raw. This TinyUSB has no device-stack
+//     uninstall (tud_disconnect only, no tud_deinit): USB.begin() runs once
+//     per boot and later sessions reconnect the resident stack, so after
+//     drive mode has run the OTG controller can't be handed to the host
+//     library — usb_manager_start() refuses until reboot
+//     (usbdrive_used_this_boot).
+//   - The ESP-IDF 5 builds: esp_tinyusb (p4/libraries/esp_tinyusb), which
+//     uninstalls at session end, so host mode may follow without a reboot.
+//     On the T-Display P4 (the OTG high-speed port, USB-C USB1) its MSC class
+//     moves the sectors itself through the SDMMC card handle
+//     (sd_dev_native_handle). On the S3 boards (the full-speed OTG port) it
+//     serves the MESHPUNK application medium, whose reads and writes are
+//     sd_dev_read_raw/sd_dev_write_raw as on the Arduino 2 builds.
+// On the S3 boards the OTG peripheral owns the USB pads while a session
+// runs, so Serial-JTAG (SLog, link cable, flashing) is dead — identical to
+// host mode; HWCDC writes drop non-blocking when the pins are gone, so SLog
+// is safe to call throughout. The P4's console is the CH343 UART, so SLog
+// stays up there.
 //
 // Watchdog: the Tools/"USB Drive" app pings while it is alive; usbdrive_tick
 // (called from loop()) force-stops a session ~3s after pings stop, so no
@@ -47,9 +52,10 @@
 #include "../storage/sd_dev.h"
 
 #include "sdkconfig.h"
+#include <esp_idf_version.h>
 #if CONFIG_TINYUSB_MSC_ENABLED
 
-#if CONFIG_IDF_TARGET_ESP32S3
+#if ESP_IDF_VERSION_MAJOR < 5
 #include "USB.h"
 #include "USBMSC.h"
 #include "esp32-hal-tinyusb.h"     // tud_connect/tud_disconnect/tud_mounted
@@ -62,7 +68,11 @@
 #include "tinyusb_default_config.h"
 #include "tinyusb_msc.h"
 #include "tusb.h"                  // tud_mounted
+#if CONFIG_IDF_TARGET_ESP32P4
 #include "sdmmc_cmd.h"             // sdmmc_card_t
+#else
+#include "../boards/board_pins.h"  // MESHPUNK_BOARD_LABEL (the drive's name)
+#endif
 #endif
 
 extern bool sd_mounted;            // main.cpp
@@ -79,8 +89,8 @@ static const char*       s_fail       = "";
 
 #define USBDRIVE_PING_TIMEOUT_MS 3000
 
-#if CONFIG_IDF_TARGET_ESP32S3
-// ── Transport: Arduino USB/USBMSC (S3 boards) ──────────────────────────────
+#if ESP_IDF_VERSION_MAJOR < 5
+// ── Transport: Arduino USB/USBMSC (the S3 boards' Arduino 2 builds) ────────
 
 static USBMSC s_msc;
 static bool   s_used_boot = false;   // OTG device stack resident
@@ -162,23 +172,90 @@ static bool transport_latched(void)   { return s_used_boot; }
 static const char* const k_start_note = " (USB serial off until stop)";
 
 #else
-// ── Transport: esp_tinyusb MSC (T-Display P4) ──────────────────────────────
-// The component moves the sectors itself through the SDMMC card handle, so
-// the read/write counters above stay at zero on this board. auto_mount_off
-// keeps the component from mounting its own FAT view of the card when the
-// PC disconnects: the firmware remounts the card at session end.
+// ── Transport: esp_tinyusb MSC (the ESP-IDF 5 builds) ──────────────────────
+// auto_mount_off keeps the component from mounting its own FAT view of the
+// card when the PC disconnects: the firmware remounts the card at session
+// end.
 
 static tinyusb_msc_storage_handle_t s_storage = NULL;
 
-static bool transport_start(uint32_t sectors, uint16_t secsize) {
+#if CONFIG_IDF_TARGET_ESP32P4
+// The component moves the sectors itself through the SDMMC card handle, so
+// the read/write counters above stay at zero on this board.
+static esp_err_t transport_new_storage(uint32_t sectors, uint16_t secsize) {
     (void)sectors; (void)secsize;               // the component reads the card's geometry
-    sdmmc_card_t* card = (sdmmc_card_t*)sd_dev_native_handle();
-    if (!card) { s_fail = "no card handle"; return false; }
+    tinyusb_msc_storage_config_t scfg = {};
+    scfg.medium.card = (sdmmc_card_t*)sd_dev_native_handle();
+    scfg.mount_point = TINYUSB_MSC_STORAGE_MOUNT_USB;
+    return tinyusb_msc_new_storage_sdmmc(&scfg, &s_storage);
+}
+static const char* const k_new_storage_call = "tinyusb_msc_new_storage_sdmmc";
+#else
+// S3 boards: the application medium (p4/libraries/esp_tinyusb/MESHPUNK.md).
+// The TinyUSB task calls these with sector-aligned bursts
+// (CONFIG_TINYUSB_MSC_BUFSIZE = 4096 → up to 8 sectors); anything unaligned
+// is refused rather than guessed at. SD access shares the SPI bus — same
+// take/release pair as every SD user.
+static esp_err_t app_read(uint32_t lba, uint32_t offset, size_t size, void* dest) {
+    if (!s_active || offset != 0 || (size % 512) != 0) return ESP_ERR_INVALID_ARG;
+    uint8_t* p = (uint8_t*)dest;
+    uint32_t sectors = size / 512;
+    sd_spi_take();
+    for (uint32_t i = 0; i < sectors; i++) {
+        if (!sd_dev_read_raw(p + i * 512, lba + i)) { sd_spi_release(); return ESP_FAIL; }
+    }
+    sd_spi_release();
+    s_reads += sectors;
+    s_bytes += size;
+    return ESP_OK;
+}
 
-    tinyusb_config_t cfg = TINYUSB_DEFAULT_CONFIG();   // the high-speed port, default descriptors
+static esp_err_t app_write(uint32_t lba, uint32_t offset, size_t size, const void* src) {
+    if (!s_active || offset != 0 || (size % 512) != 0) return ESP_ERR_INVALID_ARG;
+    const uint8_t* p = (const uint8_t*)src;
+    uint32_t sectors = size / 512;
+    sd_spi_take();
+    for (uint32_t i = 0; i < sectors; i++) {
+        if (!sd_dev_write_raw(p + i * 512, lba + i)) { sd_spi_release(); return ESP_FAIL; }
+    }
+    sd_spi_release();
+    s_writes += sectors;
+    s_bytes += size;
+    return ESP_OK;
+}
+
+static void app_eject(void) { s_ejected = true; }   // PC-side "safely remove"
+
+static esp_err_t transport_new_storage(uint32_t sectors, uint16_t secsize) {
+    tinyusb_msc_app_medium_t app = {};
+    app.sector_count = sectors;
+    app.sector_size  = secsize;
+    app.read         = app_read;
+    app.write        = app_write;
+    app.on_eject     = app_eject;
+    app.vendor_id    = "MeshPnk";
+    app.product_id   = MESHPUNK_BOARD_LABEL " SD";
+    app.product_rev  = "1.0";
+    tinyusb_msc_storage_config_t scfg = {};
+    scfg.mount_point = TINYUSB_MSC_STORAGE_MOUNT_USB;
+    return tinyusb_msc_new_storage_app(&scfg, &app, &s_storage);
+}
+static const char* const k_new_storage_call = "tinyusb_msc_new_storage_app";
+#endif
+
+static bool transport_start(uint32_t sectors, uint16_t secsize) {
+#if CONFIG_IDF_TARGET_ESP32P4
+    if (!sd_dev_native_handle()) { s_fail = "no card handle"; return false; }
+#endif
+    // On the S3 the install moves the shared PHY from Serial-JTAG to the OTG
+    // controller; every failure below hands it back.
+    tinyusb_config_t cfg = TINYUSB_DEFAULT_CONFIG();   // the chip's default port, default descriptors
     esp_err_t err = tinyusb_driver_install(&cfg);
     if (err != ESP_OK) {
         SLog.printf("[usbdrive] FAIL: tinyusb_driver_install: %s\n", esp_err_to_name(err));
+#if CONFIG_IDF_TARGET_ESP32S3
+        restore_serial_jtag_phy();
+#endif
         s_fail = "device stack install failed";
         return false;
     }
@@ -188,18 +265,21 @@ static bool transport_start(uint32_t sectors, uint16_t secsize) {
     if (err != ESP_OK) {
         SLog.printf("[usbdrive] FAIL: tinyusb_msc_install_driver: %s\n", esp_err_to_name(err));
         tinyusb_driver_uninstall();
+#if CONFIG_IDF_TARGET_ESP32S3
+        restore_serial_jtag_phy();
+#endif
         s_fail = "MSC class install failed";
         return false;
     }
-    tinyusb_msc_storage_config_t scfg = {};
-    scfg.medium.card = card;
-    scfg.mount_point = TINYUSB_MSC_STORAGE_MOUNT_USB;
-    err = tinyusb_msc_new_storage_sdmmc(&scfg, &s_storage);
+    err = transport_new_storage(sectors, secsize);
     if (err != ESP_OK) {
-        SLog.printf("[usbdrive] FAIL: tinyusb_msc_new_storage_sdmmc: %s\n", esp_err_to_name(err));
+        SLog.printf("[usbdrive] FAIL: %s: %s\n", k_new_storage_call, esp_err_to_name(err));
         s_storage = NULL;
         tinyusb_msc_uninstall_driver();
         tinyusb_driver_uninstall();
+#if CONFIG_IDF_TARGET_ESP32S3
+        restore_serial_jtag_phy();
+#endif
         s_fail = "card storage create failed";
         return false;
     }
@@ -213,11 +293,18 @@ static void transport_stop(void) {
     }
     tinyusb_msc_uninstall_driver();
     tinyusb_driver_uninstall();
+#if CONFIG_IDF_TARGET_ESP32S3
+    restore_serial_jtag_phy();                  // pads back to Serial-JTAG
+#endif
 }
 
 static bool transport_connected(void) { return tud_mounted(); }
 static bool transport_latched(void)   { return false; }
+#if CONFIG_IDF_TARGET_ESP32S3
+static const char* const k_start_note = " (USB serial off until stop)";
+#else
 static const char* const k_start_note = "";
+#endif
 
 #endif
 

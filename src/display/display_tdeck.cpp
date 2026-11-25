@@ -1,35 +1,38 @@
 // display_tdeck.cpp — T-Deck display backend (contract: display_dev.h).
 //
-// ST7789 320x240 over the shared SPI bus (TFT_eSPI, vendored config
-// User_Setups/Setup210_LilyGo_T_Deck.h), scanline tear-sync on flush, and
-// the pulse-counted 16-level backlight chip on BOARD_BL_PIN. All code moved
-// verbatim from main.cpp/elf_host.cpp when the display seam was carved out.
+// ST7789 320x240 over the shared SPI bus, driven through LovyanGFX (panel
+// definition in src/boards/tdeck_lgfx.h), scanline tear-sync on flush, and
+// the pulse-counted 16-level backlight chip on BOARD_BL_PIN.
 //
 // Bus arbitration lives HERE: the T-Deck shares one SPI bus between the TFT,
 // the SX1262 radio, and the SD card, so every panel access is bracketed by
-// SPI_LOCK/SPI_UNLOCK (meshpunk_sync.h). The lock scope per call is exactly
-// what the pre-split call sites held.
+// SPI_LOCK/SPI_UNLOCK (meshpunk_sync.h).
+//
+// Pixels: LV_COLOR_16_SWAP=1, so LVGL buffers (and the splash bitmap, stored
+// in the flush path's word order) are byte-swapped RGB565 — pushed as
+// lgfx::swap565_t, which LovyanGFX sends unconverted.
 
 #if defined(BOARD_TDECK)
 
 #include <Arduino.h>
 #include <SPI.h>
-#include <TFT_eSPI.h>
 
 #include "display_dev.h"
 #include "splash_logo.h"       // generated boot logo bitmap
 #include "../boards/board_pins.h"
+#include "../boards/core1_job.h"
+#include "../boards/tdeck_lgfx.h"
 #include "../utilities.h"      // BOARD_BL_PIN
-#include "../meshpunk_sync.h"  // SPI_LOCK/SPI_UNLOCK
+#include "../meshpunk_sync.h"  // SPI_LOCK/SPI_UNLOCK, SLog
 
-static TFT_eSPI tft;
+static TDeckLgfx lcd;
 
 // The T-Deck's SD slot lives on the same shared FSPI bus as the panel and
 // radio — the global SPI object main.cpp begins at boot.
 SPIClass& board_sd_spi(void) { return SPI; }
 
 // Orientation state (contract: display_dev.h). The panel's native landscape
-// is TFT_eSPI rotation 1, so the user's quarter-turn count maps to rotation
+// is rotation 1, so the user's quarter-turn count maps to rotation
 // (1 + o) & 3. Module video sessions force the native landscape the 320x240
 // module contract requires.
 static uint8_t s_orient = 0;
@@ -39,8 +42,8 @@ static uint8_t eff_orient(void) { return s_module_video ? 0 : s_orient; }
 
 static void apply_rotation(void) {
   SPI_LOCK();
-  tft.setRotation((1 + eff_orient()) & 3);
-  tft.fillScreen(TFT_BLACK);
+  lcd.setRotation((1 + eff_orient()) & 3);
+  lcd.fillScreen(0);
   SPI_UNLOCK();
 }
 
@@ -70,10 +73,20 @@ void display_dev_orient_point(int16_t* x, int16_t* y) {
   }
 }
 
+static void lcd_init_job(void* ok) { *(bool*)ok = lcd.init(); }
+
+// lcd.init() registers the SPI2 bus with the ESP-IDF SPI driver, which
+// allocates the bus interrupt on the calling core, so it runs on core 1
+// (board_run_on_core1, boards/core1_job.h).
 void display_dev_init(void) {
-  tft.begin();
-  tft.setRotation(1);
-  tft.fillScreen(TFT_BLACK);
+  bool ok = false;
+  SPI_LOCK();
+  board_run_on_core1(lcd_init_job, &ok);
+  lcd.setRotation(1);
+  lcd.fillScreen(0);
+  SPI_UNLOCK();
+  if (ok) SLog.println("[DISPLAY] ST7789 up (SPI2, 80 MHz write)");
+  else    SLog.println("[DISPLAY] FAIL: LovyanGFX init() returned false for the ST7789");
 }
 
 // The logo bitmap (splash_logo.h, generated from meshpunk-logo.svg) is
@@ -81,38 +94,28 @@ void display_dev_init(void) {
 // LVGL buffer.
 void display_dev_splash(void) {
   SPI_LOCK();
-  tft.fillScreen(TFT_BLACK);
-  tft.startWrite();
-  tft.setAddrWindow((320 - SPLASH_LOGO_W) / 2, (240 - SPLASH_LOGO_H) / 2,
-                    SPLASH_LOGO_W, SPLASH_LOGO_H);
-  tft.pushColors((uint16_t*)kSplashLogo, SPLASH_LOGO_W * SPLASH_LOGO_H, false);
-  tft.endWrite();
+  lcd.fillScreen(0);
+  lcd.pushImage((320 - SPLASH_LOGO_W) / 2, (240 - SPLASH_LOGO_H) / 2,
+                SPLASH_LOGO_W, SPLASH_LOGO_H,
+                (const lgfx::swap565_t*)kSplashLogo);
   SPI_UNLOCK();
 }
 
 // Landscape orientations report 320x240, portraits 240x320. Stated as
 // literals on purpose: TFT_WIDTH/TFT_HEIGHT are defined with OPPOSITE values
 // by utilities.h (320x240, landscape) and TFT_eSPI's Setup210 (240x320,
-// panel-native) — whichever include comes last silently wins, and that
-// ordering trap already shipped one 240-wide UI. Never size anything off
-// those macros in this file.
+// panel-native; the updater's panel setup) — whichever include comes last
+// silently wins, and that ordering trap already shipped one 240-wide UI.
+// Never size anything off those macros.
 int display_dev_width(void)  { return (eff_orient() & 1) ? 240 : 320; }
 int display_dev_height(void) { return (eff_orient() & 1) ? 320 : 240; }
 
-// Helper: read the ILI9341 current scanline position via command 0x45.
-// Returns 0–319 indicating the gate line the panel is currently refreshing.
-static uint16_t ili9341_get_scanline() {
-  uint8_t hi = tft.readcommand8(0x45, 1); // GTS[8]
-  uint8_t lo = tft.readcommand8(0x45, 2); // GTS[7:0]
-  return ((hi & 0x01) << 8) | lo;
-}
-
 // Scanline-tracking flush.
 //
-// The ILI9341 physically scans gate lines 0→319 regardless of MADCTL
-// rotation settings. In landscape rotation 1 (MADCTL MV|MX), the gate
-// scan sweeps horizontally across the screen, so the scanline value
-// approximately maps to the LVGL x-coordinate.
+// The ST7789 scans its gate lines 0→319 whatever the MADCTL rotation; the
+// panel reports the line it is refreshing through command 0x45 (LovyanGFX's
+// getScanLine()). In rotation 1 (MADCTL MV|MX) that gate scan maps to the
+// y-axis of the flush area.
 //
 // Strategy: before writing pixels, read the current scanline. If it is
 // inside (or just ahead of) the flush area, busy-wait for it to pass.
@@ -131,47 +134,34 @@ void display_dev_flush_rect(int x, int y, int w, int h, const uint16_t* px) {
   // Scanline tear-sync. The gate-window math below is rotation 1's mapping;
   // the other orientations push without the wait.
   if (eff_orient() == 0) {
-    // Read current scanline position.
-    // In rotation 1 the gate scan maps to the y-axis of the flush area
-    // (the ILI9341's 320 native rows become the 240-pixel vertical axis
-    // after MV swap + rotation). Try y1/y2 first; if tearing persists,
-    // switch flush_start/flush_end to use x1/x2 instead.
-    uint16_t scanline = ili9341_get_scanline();
-    uint16_t flush_start = (uint16_t)y;
-    uint16_t flush_end   = (uint16_t)(y + h - 1 + SCANLINE_MARGIN);
+    int32_t scanline = lcd.getScanLine();
+    int32_t flush_start = y;
+    int32_t flush_end   = y + h - 1 + SCANLINE_MARGIN;
 
     // Busy-wait if the scanline is inside (or about to enter) the flush
-    // area.  Timeout after ~8 ms to avoid blocking the system forever
-    // if readcommand8 returns garbage (e.g. MISO not connected).
+    // area. Timeout after ~8 ms to avoid blocking the system forever if the
+    // read returns garbage.
     int wait_us = 0;
     while (scanline >= flush_start && scanline <= flush_end && wait_us < 8000) {
       delayMicroseconds(10);
       wait_us += 10;
-      scanline = ili9341_get_scanline();
+      scanline = lcd.getScanLine();
     }
   }
-  tft.startWrite();
-  tft.setAddrWindow(x, y, w, h);
-  tft.pushColors((uint16_t *)px, w * h, false);
-  tft.endWrite();
+  lcd.pushImage(x, y, w, h, (const lgfx::swap565_t*)px);
 
   SPI_UNLOCK();
 }
 
 void display_dev_blit(int x, int y, int w, int h, const uint16_t* px) {
   SPI_LOCK();
-  tft.startWrite();
-  tft.setAddrWindow(x, y, w, h);
-  tft.pushColors((uint16_t*)px, w * h, false);
-  tft.endWrite();
+  lcd.pushImage(x, y, w, h, (const lgfx::swap565_t*)px);
   SPI_UNLOCK();
 }
 
 void display_dev_fill_black(void) {
   SPI_LOCK();
-  tft.startWrite();
-  tft.fillScreen(TFT_BLACK);
-  tft.endWrite();
+  lcd.fillScreen(0);
   SPI_UNLOCK();
 }
 
@@ -180,10 +170,10 @@ void display_dev_backlight_init(void) {
 }
 
 // SLPIN/SLPOUT. The panel needs 120ms after SLPOUT before it accepts
-// further commands (datasheet minimum for both ST7789 and ILI9341).
+// further commands (ST7789 datasheet minimum).
 void display_dev_sleep(bool sleep) {
   SPI_LOCK();
-  tft.writecommand(sleep ? 0x10 : 0x11);
+  lcd.getPanel()->setSleep(sleep);
   SPI_UNLOCK();
   delay(sleep ? 5 : 120);
 }

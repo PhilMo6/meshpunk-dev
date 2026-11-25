@@ -141,6 +141,9 @@ PunkHeltecBoard board;   // FEM TX/RX switching + Heltec battery circuit
 #elif defined(BOARD_WIO_L2)
 #include "boards/punk_wio_l2_board.h"
 PunkWioL2Board board;    // battery through the power backend (ADS1115)
+#elif defined(BOARD_TDECK)
+#include "boards/punk_tdeck_board.h"
+PunkTDeckBoard board;    // battery through the power backend (ADC divider)
 #else
 ESP32Board board;
 #endif
@@ -707,12 +710,14 @@ static bool wifi_auto_kick() {
   return true;
 }
 
-// True while this chip's Bluetooth controller is started. On the Bluedroid
-// boards ble_transport_stack_up() starts it at boot when a BLE protocol is
-// selected. The T-Display P4's controller is on its C6 radio chip and comes
-// up with the BLE transport; this reads false there.
+// True while this chip's Bluetooth controller is started (Arduino's
+// btStarted(): the controller's status, with Bluedroid or NimBLE). The S3
+// boards' controller is on the chip (SOC_BT_SUPPORTED). The T-Display P4's
+// controller is on its C6 radio chip and comes up with the BLE transport;
+// this reads false there.
+#include <soc/soc_caps.h>
 static bool bt_controller_started() {
-#if defined(CONFIG_BLUEDROID_ENABLED)
+#if SOC_BT_SUPPORTED
   return btStarted();
 #else
   return false;
@@ -1556,6 +1561,15 @@ void listDir(fs::FS &fs, const char *dirname, int level = 0) {
       path += file.name();
       listDir(fs, path.c_str(), level + 1);
     }
+
+    // One yield per entry so IDLE0 feeds the task watchdog: the boot listing
+    // of L: runs for seconds (openNextFile re-opens every entry by path, see
+    // fs_bridge.cpp), and on IDF 5 a flash read never blocks its caller
+    // (spi_flash cache_utils.c stalls the other CPU with
+    // esp_ipc_call_nonblocking and busy-waits; IDF 4.4's esp_ipc_call waited
+    // on a semaphore, which let IDLE0 run on every read). Without it the IDF 5
+    // S3 build's task watchdog fired 5 s into the listing.
+    vTaskDelay(1);
 
     file = root.openNextFile();
   }
@@ -3232,13 +3246,15 @@ static bool copyFile(fs::FS &srcFS, const char* srcPath, fs::FS &dstFS, const ch
 #include "esp_partition.h"
 #include "esp_rom_md5.h"   // the ROM's MD5 under the names ESP-IDF 4.4 and 5 share
 
-// Symbol names. The S3 envs' builder embeds the file with objcopy, which
-// mangles the project-relative source path ("pack/data_pack.bin"),
-// directories included - verified with nm on the generated .txt.o; if the
-// pack file moves, these must change with it. The T-Display P4's builder
-// (p4/platformio.ini) writes an assembly file whose symbols carry the
-// file's name alone (data_pack.bin.S in its build directory).
-#if defined(BOARD_TDISPLAY_P4)
+// Symbol names. The root platformio.ini's Arduino 2 envs embed the file
+// with objcopy, which mangles the project-relative source path
+// ("pack/data_pack.bin"), directories included - verified with nm on the
+// generated .txt.o; if the pack file moves, these must change with it. The
+// IDF 5 projects' builder (p4/ and s3/, pioarduino's espidf) writes an
+// assembly file whose symbols carry the file's name alone (data_pack.bin.S
+// in its build directory).
+#include <esp_idf_version.h>
+#if ESP_IDF_VERSION_MAJOR >= 5
 extern const uint8_t data_pack_start[] asm("_binary_data_pack_bin_start");
 extern const uint8_t data_pack_end[]   asm("_binary_data_pack_bin_end");
 #else
@@ -7796,11 +7812,13 @@ void setup() {
   // BLE protocol slot (two-slot model, docs/PROTOCOL_ABI.md §6): selected
   // independently of the LoRa protocol. The companion protocol declares
   // requires_lora="meshcore" and the selector enforces it loudly. This loads
-  // and inits the protocol module and, on the Bluedroid boards, brings up
-  // the BLE controller and host (ble_transport_stack_up) so their
-  // internal-RAM allocations are made before the Lua session (the P4's
-  // NimBLE host comes up with the transport in ble_proto_start()); the
-  // protocol's start() opens the GATT service in ble_proto_start() below.
+  // and inits the protocol module and, on the Bluedroid builds (the S3
+  // boards' Arduino 2 firmware), brings up the BLE controller and host
+  // (ble_transport_stack_up) so their internal-RAM allocations are made
+  // before the Lua session (on the NimBLE builds, the ESP-IDF 5 S3 boards and
+  // the P4, controller and host come up with the transport in
+  // ble_proto_start()); the protocol's start() opens the GATT service in
+  // ble_proto_start() below.
   ble_proto_select_and_init();
   log_boot_mem("after BLE early");
 

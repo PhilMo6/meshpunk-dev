@@ -45,7 +45,10 @@ class McPolledRadio : public mesh::Radio {
     int32_t  _floor_sample_sum = 0;
     uint8_t  _sf = 10;              // as configured (packetScore)
 
-    bool isReceivingPacket() {
+    // Out of line on purpose: meshcore_hot.ld lists it for .iram.text, and
+    // the IDF 5 toolchain (GCC 14.2.0) inlined it into its callers, leaving
+    // no function for that list to place (GCC 8.4.0 emitted it out of line).
+    __attribute__((noinline)) bool isReceivingPacket() {
         uint32_t irq = MCH->radio_poll_irq();
         return (irq & MC_IRQ_PREAMBLE) || (irq & MC_IRQ_HDR_VALID);
     }

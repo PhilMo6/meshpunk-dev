@@ -9,7 +9,13 @@
 # audits below cross-check against proto_exports[] (src/elf_host.cpp) and
 # hard-fail on any symbol the firmware does not export.
 #
-# -Arch s3 (default) builds the Xtensa artifacts for the S3 boards;
+# -Arch s3 (default) builds the Xtensa artifacts for the S3 boards' Arduino 2
+# firmware (toolchain-xtensa-esp32s3 8.4.0); -Arch s3idf5 builds them for the
+# S3 boards' ESP-IDF 5 firmware (s3/): the IDF 5 toolchain, ABI version 5 in
+# each elf's e_ident[EI_ABIVERSION] (../module_abi.ps1), the elfs written to
+# idf5/ and staged into s3/data_overlay/ (this folder and data/ keep the
+# Arduino 2 elfs, same file names, while both firmware generations are
+# built);
 # -Arch rv32 builds the RISC-V artifacts for the T-Display P4
 # (docs/DEVICE_EXPANSION_PLAN_2026-09-08.md 3.1 / 3.4): same sources, the
 # riscv32-esp toolchain, the P4 firmware's ISA and float ABI
@@ -26,9 +32,14 @@
 # reaches outside it PC-relatively. The rv32 elf and both companion elfs are
 # built without it.
 param(
-    [ValidateSet("s3", "rv32")]
+    [ValidateSet("s3", "s3idf5", "rv32")]
     [string]$Arch = "s3"
 )
+
+. (Join-Path $PSScriptRoot "..\module_abi.ps1")
+$ABI_VERSION = $null      # e_ident[EI_ABIVERSION] to write after each link
+$STAGE_ROOT = "..\..\data"
+$OUT_DIR = "."
 
 if ($Arch -eq "rv32") {
     $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-riscv32-esp\bin"
@@ -39,7 +50,14 @@ if ($Arch -eq "rv32") {
     $LIBS = @()
     $HOT_FLAGS = @()
 } else {
-    $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp32s3\bin"
+    if ($Arch -eq "s3idf5") {
+        $toolchain = $XTENSA_IDF5_BIN
+        $ABI_VERSION = $XTENSA_ABI_IDF5
+        $STAGE_ROOT = "..\..\s3\data_overlay"
+        $OUT_DIR = "idf5"
+    } else {
+        $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp32s3\bin"
+    }
     $CXX     = "$toolchain\xtensa-esp32s3-elf-g++.exe"
     $READELF = "$toolchain\xtensa-esp32s3-elf-readelf.exe"
     $OBJDUMP = "$toolchain\xtensa-esp32s3-elf-objdump.exe"
@@ -54,8 +72,11 @@ if ($Arch -eq "rv32") {
     $HOT_FLAGS = @("-mtext-section-literals", "-Wl,-T,$HOT_LD")
 }
 
-$OUT  = "meshcore.loraproto$ARCH_EXT"
-$OUT2 = "meshcore_companion.bleproto$ARCH_EXT"
+$NAME1 = "meshcore.loraproto$ARCH_EXT"
+$NAME2 = "meshcore_companion.bleproto$ARCH_EXT"
+if (-not (Test-Path $OUT_DIR)) { New-Item -ItemType Directory $OUT_DIR | Out-Null }
+$OUT  = Join-Path $OUT_DIR $NAME1
+$OUT2 = Join-Path $OUT_DIR $NAME2
 
 $MC     = "..\..\lib\MeshCore\src"
 # Vendored in lib/ (the same versions the S3 envs' libdeps hold: Crypto
@@ -142,6 +163,7 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "Compilation failed!"
     exit 1
 }
+if ($ABI_VERSION -ne $null) { Set-ElfAbiVersion $OUT $ABI_VERSION }
 
 $size = (Get-Item $OUT).Length
 Write-Host "Success: $OUT ($([math]::Round($size / 1KB)) KB)"
@@ -160,9 +182,10 @@ $exported = @{}
 foreach ($em in [regex]::Matches($tbl.Groups[1].Value, '\{\s*"([^"]+)"')) {
     $exported[$em.Groups[1].Value] = $true
 }
-# Entries whose linkage name differs per architecture: U32_MANGLED(xtensa, riscv)
-# in src/elf_host.cpp (uint32_t mangles as 'j' on Xtensa, 'm' on RISC-V).
-$grp = if ($Arch -eq "rv32") { 2 } else { 1 }
+# Entries whose linkage name differs per toolchain: U32_MANGLED(j, m) in
+# src/elf_host.cpp (uint32_t mangles as 'j' with GCC 8.4.0 for Xtensa, 'm'
+# with the IDF 5 toolchains, Xtensa GCC 14.2.0 and RISC-V).
+$grp = if ($Arch -eq "s3") { 1 } else { 2 }
 foreach ($em in [regex]::Matches($tbl.Groups[1].Value, 'U32_MANGLED\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)')) {
     $exported[$em.Groups[$grp].Value] = $true
 }
@@ -303,6 +326,7 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "Companion compilation failed!"
     exit 1
 }
+if ($ABI_VERSION -ne $null) { Set-ElfAbiVersion $OUT2 $ABI_VERSION }
 $size2 = (Get-Item $OUT2).Length
 Write-Host "Success: $OUT2 ($([math]::Round($size2 / 1KB)) KB)"
 
@@ -356,17 +380,17 @@ if ($ops2) {
 # meshpunk-apps-dev/protocols/meshcore/ and the sources to
 # meshpunk-apps-dev/module-src/meshcore/ (version bumped in its catalog.toml;
 # the stable catalog gets it through that repo's promote script).
-$D1 = "..\..\data\meshpunk\lora_protos\meshcore"
-$D2 = "..\..\data\meshpunk\ble_protos\meshcore_companion"
+$D1 = "$STAGE_ROOT\meshpunk\lora_protos\meshcore"
+$D2 = "$STAGE_ROOT\meshpunk\ble_protos\meshcore_companion"
 New-Item -ItemType Directory -Force $D1 | Out-Null
 New-Item -ItemType Directory -Force $D2 | Out-Null
-Copy-Item $OUT  (Join-Path $D1 $OUT)  -Force
-Copy-Item $OUT2 (Join-Path $D2 $OUT2) -Force
-$c1 = (Get-FileHash $OUT).Hash -eq (Get-FileHash (Join-Path $D1 $OUT)).Hash
-$c2 = (Get-FileHash $OUT2).Hash -eq (Get-FileHash (Join-Path $D2 $OUT2)).Hash
+Copy-Item $OUT  (Join-Path $D1 $NAME1) -Force
+Copy-Item $OUT2 (Join-Path $D2 $NAME2) -Force
+$c1 = (Get-FileHash $OUT).Hash -eq (Get-FileHash (Join-Path $D1 $NAME1)).Hash
+$c2 = (Get-FileHash $OUT2).Hash -eq (Get-FileHash (Join-Path $D2 $NAME2)).Hash
 if ($c1 -and $c2) {
     Write-Host ""
-    Write-Host "Staged: data/meshpunk/lora_protos/meshcore/ + data/meshpunk/ble_protos/meshcore_companion/"
+    Write-Host "Staged: $STAGE_ROOT\meshpunk\lora_protos\meshcore\ + $STAGE_ROOT\meshpunk\ble_protos\meshcore_companion\"
 } else {
     Write-Host "ERROR: staged copies do not match!"
     exit 1

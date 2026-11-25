@@ -1,10 +1,10 @@
 // power_tdeck.cpp — T-Deck power/battery backend (contract: power_dev.h).
 //
 // Peripheral power rail on BOARD_POWERON, battery on a 1:2 divider read by
-// the ESP32-S3 ADC (PIN_VBAT_READ, set in platformio.ini). The averaging and
-// scaling match MeshCore's ESP32Board::getBattMilliVolts() exactly — that
-// object stays in main.cpp for MeshCore's own use, and both paths must
-// report the same number.
+// the ESP32-S3 ADC (PIN_BAT_ADC, boards/board_pins.h). The averaging and
+// scaling are MeshCore's ESP32Board::getBattMilliVolts(); the board object
+// in main.cpp (boards/punk_tdeck_board.h) reports this function's number to
+// MeshCore and the protocol modules.
 //
 // Power tree (LilyGo schematic, decoded 2026-08-18): BOARD_POWERON (GPIO10)
 // drives a diode-OR into an NPN+PMOS latch that switches the V3V rail
@@ -24,6 +24,7 @@
 
 #include "power_dev.h"
 #include "../utilities.h"   // BOARD_POWERON, BOARD_BOOT_PIN
+#include "../boards/board_pins.h"   // PIN_BAT_ADC
 
 void power_dev_init(void) {
   if (esp_reset_reason() == ESP_RST_DEEPSLEEP) {
@@ -45,19 +46,15 @@ void power_dev_init(void) {
 }
 
 uint16_t power_dev_battery_mv(void) {
-#ifdef PIN_VBAT_READ
   analogReadResolution(12);
 
   uint32_t raw = 0;
   for (int i = 0; i < 4; i++) {
-    raw += analogReadMilliVolts(PIN_VBAT_READ);
+    raw += analogReadMilliVolts(PIN_BAT_ADC);
   }
   raw = raw / 4;
 
   return (uint16_t)(2 * raw);   // 1:2 divider
-#else
-  return 0;   // not supported
-#endif
 }
 
 void power_dev_shutdown(void) {

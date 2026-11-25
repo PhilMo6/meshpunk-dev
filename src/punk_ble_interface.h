@@ -8,9 +8,9 @@ extern bool ble_bond_clear_pref;
 
 #if defined(CONFIG_NIMBLE_ENABLED)
 
-// NimBLE backend (T-Display P4: NimBLE host on the P4, controller on the
-// C6): the Meshpunk serial-BLE class, NimBLE connection descriptors and
-// bond store.
+// NimBLE backend (the ESP-IDF 5 builds: the S3 boards with their own
+// controller, the T-Display P4 with the C6's over esp-hosted): the Meshpunk
+// serial-BLE class, NimBLE connection descriptors and bond store.
 #include "radio/punk_serial_ble.h"
 #include <host/ble_store.h>
 
@@ -45,7 +45,7 @@ protected:
   }
 };
 
-#else  // Bluedroid backend (the S3 boards)
+#else  // Bluedroid backend (the S3 boards' Arduino 2 builds)
 
 #include <helpers/esp32/SerialBLEInterface.h>
 

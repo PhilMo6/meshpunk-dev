@@ -1,6 +1,8 @@
 // BleHostApi serial transport — the firmware half of the BLE slot's module
 // seam. Wraps its OWN PunkBLEInterface instance (the BLE stack stays
-// firmware: Bluedroid on the S3 boards, NimBLE over the C6 on the P4).
+// firmware: Bluedroid on the S3 boards' Arduino 2 builds, NimBLE on the
+// ESP-IDF 5 builds, with the S3's own controller or the P4's C6 over
+// esp-hosted).
 // Polled + frame-based, one-to-one with MeshCore's BaseSerialInterface: the
 // ported companion's McBleSerial calls straight through these.
 
@@ -22,10 +24,10 @@ static PunkBLEInterface* s_bt = nullptr;
 
 #if defined(CONFIG_NIMBLE_ENABLED)
 
-// NimBLE over esp-hosted (T-Display P4): BLEDevice::init(), called by
-// begin() in ble_transport_open(), brings the C6 controller and the host up
-// together, so there is no earlier stage to run here. Reports whether that
-// has happened.
+// NimBLE (the ESP-IDF 5 builds): BLEDevice::init(), called by begin() in
+// ble_transport_open(), brings the controller (the S3's own; on the P4 the
+// C6 over esp-hosted) and the host up together, so there is no earlier
+// stage to run here. Reports whether that has happened.
 bool ble_transport_stack_up(void) {
     return BLEDevice::getInitialized();
 }

@@ -1,6 +1,12 @@
 # Build the speech-to-text audio plugin.
-#   -Variant s3 (default)  stt.audioplug.elf, the ESP32-S3 boards: the engine
-#                          with upstream's S3 assembly kernels
+#   -Variant s3 (default)  stt.audioplug.elf, the ESP32-S3 boards' Arduino 2
+#                          firmware: the engine with upstream's S3 assembly
+#                          kernels
+#   -Variant s3idf5        idf5/stt.audioplug.elf, the same for the S3 boards'
+#                          ESP-IDF 5 firmware (s3/): the IDF 5 Xtensa
+#                          toolchain (GCC 14.2.0), ABI version 5 in
+#                          e_ident[EI_ABIVERSION] (../module_abi.ps1); not
+#                          published while both firmware generations are built
 #   -Variant rv32          stt.audioplug.rv32.elf, the T-Display P4: the
 #                          portable kernels (STT_KERNELS_C) with their int8
 #                          sums on the P4's 128-bit multiply-accumulate
@@ -47,12 +53,14 @@
 # (src/audio/audio_plugin.cpp). The stack summary lists each function's frame
 # (-fstack-usage); the worker's stack is 8 KB.
 param(
-    [ValidateSet("s3", "rv32", "rv32prof", "s3c", "kcheck", "kcheck_p4")]
+    [ValidateSet("s3", "s3idf5", "rv32", "rv32prof", "s3c", "kcheck", "kcheck_p4")]
     [string]$Variant = "s3"
 )
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $here
+
+. (Join-Path $here "..\module_abi.ps1")
 
 $RV32 = ($Variant -eq "rv32" -or $Variant -eq "rv32prof" -or $Variant -eq "kcheck_p4")
 if ($RV32) {
@@ -66,7 +74,8 @@ if ($RV32) {
     # The P4 kernels' assembler: the same ISA plus the PIE extension.
     $ARCH_PIE = @("-march=rv32imafc_zicsr_zifencei_xesppie", "-mabi=ilp32f", "-mno-relax")
 } else {
-    $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp32s3\bin"
+    $toolchain = if ($Variant -eq "s3idf5") { $XTENSA_IDF5_BIN }
+                 else { "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp32s3\bin" }
     $CC      = "$toolchain\xtensa-esp32s3-elf-gcc.exe"
     $CXX     = "$toolchain\xtensa-esp32s3-elf-g++.exe"
     $READELF = "$toolchain\xtensa-esp32s3-elf-readelf.exe"
@@ -75,8 +84,10 @@ if ($RV32) {
     $LIBS    = @("-lgcc")
 }
 
+if ($Variant -eq "s3idf5" -and -not (Test-Path "idf5")) { New-Item -ItemType Directory "idf5" | Out-Null }
 $OUT = switch ($Variant) {
     "s3"        { "stt.audioplug.elf" }
+    "s3idf5"    { "idf5\stt.audioplug.elf" }
     "rv32"      { "stt.audioplug.rv32.elf" }
     "rv32prof"  { "stt_prof.audioplug.rv32.elf" }
     "s3c"       { "stt_c.audioplug.elf" }
@@ -128,6 +139,7 @@ foreach ($f in $all) {
     $prof = $PROF_ONLY -contains $rel
     $take = switch ($Variant) {
         "s3"        { -not $p4Kernel -and -not $prof -and -not ($C_IMPL -contains $rel) -and -not ($C_KERNELS -contains $rel) }
+        "s3idf5"    { -not $p4Kernel -and -not $prof -and -not ($C_IMPL -contains $rel) -and -not ($C_KERNELS -contains $rel) }
         "rv32"      { -not $s3Kernel -and -not $prof -and -not ($S3_ONLY -contains $rel) }
         "rv32prof"  { -not $s3Kernel -and -not ($S3_ONLY -contains $rel) }
         "s3c"       { -not $s3Kernel -and -not $p4Kernel -and -not $prof -and -not ($S3_ONLY -contains $rel) }
@@ -175,12 +187,17 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "Link failed!"
     exit 1
 }
+if ($Variant -eq "s3idf5") { Set-ElfAbiVersion $OUT $XTENSA_ABI_IDF5 }
 Write-Host "Success: $OUT ($((Get-Item $OUT).Length) bytes)"
 
-# The host's export names, read from its table.
+# The host's export names, read from its table (U32_MANGLED entries as this
+# variant's toolchain spells them).
 $hostSrc = Get-Content "..\..\src\audio\audio_plugin.cpp" -Raw
 $block = [regex]::Match($hostSrc, 'audioplug_exports\[\]\s*=\s*\{(.*?)\n\};', 'Singleline').Groups[1].Value
-$exports = [regex]::Matches($block, '\{\s*"([A-Za-z_0-9]+)"') | ForEach-Object { $_.Groups[1].Value }
+$exports = @([regex]::Matches($block, '\{\s*"([A-Za-z_0-9]+)"') | ForEach-Object { $_.Groups[1].Value })
+$abiArch = if ($RV32) { "rv32" } elseif ($Variant -eq "s3idf5") { "s3idf5" } else { "s3" }
+$tableNames = Get-ExportNames "audioplug_exports" $abiArch "src\audio\audio_plugin.cpp"
+if ($tableNames -ne $null) { $exports += @($tableNames.Keys) }
 
 Write-Host ""
 Write-Host "Undefined symbols (each must be in audioplug_exports[]):"

@@ -881,7 +881,16 @@ bool sdcard_mount(uint8_t pdrv, const char* path, uint8_t max_files, bool format
               log_e("alloc for f_mkfs failed");
               return false;
             }
+#if ESP_IDF_VERSION_MAJOR >= 5
+            // MESHPUNK: IDF 5.5.6's FatFs (R0.15) takes the format options as
+            // a MKFS_PARM (fmt, n_fat, align, n_root, au_size; zero =
+            // default), the form Arduino 3.3.12's sd_diskio.cpp uses; IDF
+            // 4.4.7's (R0.13c) takes fmt and the cluster size as arguments.
+            const MKFS_PARM opt = {(BYTE)FM_ANY, 0, 0, 0, 0};
+            res = f_mkfs(drv, &opt, work, sizeof(BYTE) * FF_MAX_SS);
+#else
             res = f_mkfs(drv, FM_ANY, 0, work, sizeof(BYTE) * FF_MAX_SS);
+#endif
             free(work);
             if (res != FR_OK) {
                 log_e("f_mkfs failed: %s", fferr2str[res]);

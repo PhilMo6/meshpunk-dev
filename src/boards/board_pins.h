@@ -52,6 +52,9 @@ SPIClass& board_sd_spi(void);
 // Boot button
 #define PIN_BOOT_BTN   BOARD_BOOT_PIN
 
+// Battery: a 1:2 divider into this ADC pin (power/power_tdeck.cpp)
+#define PIN_BAT_ADC    BOARD_BAT_ADC
+
 #elif defined(BOARD_HELTEC_V4)
 
 // Heltec WiFi LoRa 32 V4-R8 + Expansion Kit V2. Pin sources: Heltec's
@@ -99,6 +102,10 @@ SPIClass& board_sd_spi(void);
 // line). GPIO35/36/37 must NEVER be driven on this board (octal PSRAM).
 #define PIN_BOOT_BTN   0
 #define PIN_IO_BTN     46
+
+// Battery: a 390K/100K divider into this ADC pin, no ADC gate on the R8
+// (boards/punk_heltec_board.h)
+#define PIN_BAT_ADC    1
 
 #elif defined(BOARD_WIO_L2)
 

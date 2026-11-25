@@ -1,8 +1,10 @@
 # components/meshpunk — the firmware (../../../src) as one IDF component.
 #
-# The S3 boards build src/ through PlatformIO (platformio.ini); this is the
-# same tree for the T-Display P4, with the board define BOARD_TDISPLAY_P4
-# set build-wide in p4/CMakeLists.txt. Sources are globbed at configure
+# The root platformio.ini's Arduino 2 envs build src/ for the S3 boards
+# through PlatformIO's library builder; this component builds the same tree
+# for the IDF 5 projects, p4/ (board define BOARD_TDISPLAY_P4, set
+# build-wide in p4/CMakeLists.txt) and s3/ (the S3 board's define,
+# s3/CMakeLists.txt). Sources are globbed at configure
 # time, so a new file in src/ needs no edit here but does need a
 # reconfigure: IDF reads this file in CMake script mode first
 # (tools/cmake/scripts/component_get_requirements.cmake), where file(GLOB)
@@ -34,31 +36,37 @@ file(GLOB_RECURSE MESHPUNK_SOURCES
 # define and needs no exclusion.
 list(FILTER MESHPUNK_SOURCES EXCLUDE REGEX "/src/updater/")
 
-idf_component_register(
-    SRCS ${MESHPUNK_SOURCES}
-    INCLUDE_DIRS "${MESHPUNK_SRC}"
-    REQUIRES
-        # the vendored libraries (p4/components/<name> -> ../../../lib/<lib>)
-        arduino-esp32 lvgl luavgl lua meshcore ed25519 elf_loader radiolib
-        tinygpsplus audioi2s crypto rtclib busio
-        # ESP-IDF components src/ includes directly
-        esp_mm esp_partition app_update mbedtls esp_wifi lwip esp_netif
-        driver esp_driver_gpio esp_hw_support esp_system esp_timer heap
-        freertos soc esp_rom spi_flash nvs_flash vfs esp_psram
+# This component serves two projects: p4/ (the T-Display P4) and s3/ (the
+# S3 boards, which add ../p4/components to their component search path).
+# IDF_TARGET is set while IDF expands component requirements; sdkconfig
+# values are not, so the chip decides the list below.
+set(MESHPUNK_REQUIRES
+    # the vendored libraries (p4/components/<name> -> ../../../lib/<lib>)
+    arduino-esp32 lvgl luavgl lua meshcore ed25519 elf_loader radiolib
+    tinygpsplus audioi2s crypto rtclib busio
+    # ESP-IDF components src/ includes directly
+    esp_mm esp_partition app_update mbedtls esp_wifi lwip esp_netif
+    driver esp_driver_gpio esp_hw_support esp_system esp_timer heap
+    freertos soc esp_rom spi_flash nvs_flash vfs esp_psram
+    # the I2C master driver (driver/i2c_master.h; `driver` requires it
+    # publicly, named here for the include anyway)
+    esp_driver_i2c
+    # ESP-IDF components the Arduino storage headers include (Audio.h
+    # brings in FFat.h -> wear_levelling.h, SD.h -> diskio.h (fatfs),
+    # SD_MMC.h -> driver/sdmmc_types.h); the Arduino component requires
+    # them privately, so they do not propagate to us.
+    fatfs wear_levelling sdmmc esp_driver_sdmmc
+    # the USB host library (src/usb/usb_core.cpp) and esp_tinyusb with
+    # the TinyUSB core (src/usb/usb_msc_dev.cpp, drive mode)
+    usb espressif__esp_tinyusb espressif__tinyusb)
+if(IDF_TARGET STREQUAL "esp32p4")
+    list(APPEND MESHPUNK_REQUIRES
         # the T-Display P4 board layer and display backend: MIPI-DSI panel
-        # (esp_lcd_mipi_dsi.h), the I2C master driver (driver/i2c_master.h;
-        # `driver` requires it publicly, named here for the include anyway),
-        # esp-hosted's transport config (the C6 reset callback,
-        # esp_hosted_transport_config.h — libraries/esp_hosted)
-        esp_lcd esp_driver_i2c esp_hosted
-        # ESP-IDF components the Arduino storage headers include (Audio.h
-        # brings in FFat.h -> wear_levelling.h, SD.h -> diskio.h (fatfs),
-        # SD_MMC.h -> driver/sdmmc_types.h); the Arduino component requires
-        # them privately, so they do not propagate to us.
-        fatfs wear_levelling sdmmc esp_driver_sdmmc
-        # the USB host library (src/usb/usb_core.cpp) and esp_tinyusb with
-        # the TinyUSB core (src/usb/usb_msc_dev.cpp, drive mode); the UVC class driver (src/usb/usb_drv_uvc.cpp)
-        usb espressif__esp_tinyusb espressif__tinyusb espressif__usb_host_uvc
+        # (esp_lcd_mipi_dsi.h), esp-hosted's transport config (the C6 reset
+        # callback, esp_hosted_transport_config.h — libraries/esp_hosted)
+        esp_lcd esp_hosted
+        # the UVC class driver (src/usb/usb_drv_uvc.cpp)
+        espressif__usb_host_uvc
         # the camera (src/camera/): esp_video's capture device over the
         # MIPI-CSI receiver and the ISP; it brings the sensor driver
         # component (esp_cam_sensor) and IDF's camera drivers with it. The
@@ -67,6 +75,23 @@ idf_component_register(
         # a USB camera; esp_ipa holds the sensor's tuning table (see below);
         # quirc (components/quirc -> lib/quirc) decodes QR codes.
         espressif__esp_video esp_driver_jpeg esp_driver_ppa espressif__esp_ipa quirc)
+elseif(IDF_TARGET STREQUAL "esp32s3")
+    list(APPEND MESHPUNK_REQUIRES
+        # the S3 boards' libraries (s3/components): the panels' display
+        # library, the GT911 touch driver (T-Deck, Wio L2), the T-Deck
+        # microphone ADC and the SD card library of the SPI card slots
+        lovyangfx sensorslib es7210 sd
+        # Arduino's WiFiGeneric.h includes network_provisioning/manager.h
+        # when CONFIG_NETWORK_PROV_NETWORK_TYPE_WIFI, which that component's
+        # Kconfig selects on a chip with its own WiFi; the Arduino component
+        # requires it only privately (its manifest).
+        espressif__network_provisioning)
+endif()
+
+idf_component_register(
+    SRCS ${MESHPUNK_SOURCES}
+    INCLUDE_DIRS "${MESHPUNK_SRC}"
+    REQUIRES ${MESHPUNK_REQUIRES})
 
 # The camera's tuning table. esp_ipa generates it from the sensor's JSON file
 # (esp_video_ipa_config.c, with esp_ipa_pipeline_get_config) into its own
@@ -78,7 +103,9 @@ idf_component_register(
 # for "OV2710" ("failed to get configuration to initialize ISP controller",
 # no ISP pipeline controller). With the symbol undefined from the start the
 # linker takes the first definition in its path, the generated one.
-target_link_libraries(${COMPONENT_LIB} INTERFACE "-u esp_ipa_pipeline_get_config")
+if(IDF_TARGET STREQUAL "esp32p4")
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "-u esp_ipa_pipeline_get_config")
+endif()
 
 # The release build's first-boot data pack (platformio.ini env
 # meshpunk_p4_release: -DMESHPUNK_EMBED_PACK=1). PlatformIO generates

@@ -1,7 +1,12 @@
 # Build gnuboy (Game Boy / Game Boy Color) as a loadable ELF module
 # for ESP32-S3 T-Deck. Uses the Xtensa toolchain from PlatformIO.
 #
-# -Arch s3 (default) = the Xtensa artifact gameboy.app.elf, unchanged.
+# -Arch s3 (default) = the Xtensa artifact gameboy.app.elf for the S3 boards'
+# Arduino 2 firmware, unchanged.
+# -Arch s3idf5 = idf5/gameboy.app.elf for the S3 boards' ESP-IDF 5 firmware
+# (s3/): the IDF 5 Xtensa toolchain (GCC 14.2.0), objects in obj-s3idf5/,
+# ABI version 5 in e_ident[EI_ABIVERSION] (../module_abi.ps1), and the UND
+# audit below hard-fails as for rv32.
 # -Arch rv32 = gameboy.app.rv32.elf for the T-Display P4
 # (docs/DEVICE_EXPANSION_PLAN_2026-09-08.md 3.1 / 3.4): the riscv32-esp
 # toolchain, the P4 firmware's ISA and float ABI (rv32imafc, ilp32f),
@@ -9,9 +14,12 @@
 # position-independent, so every builtin comes from host_exports[]
 # (src/elf_host.cpp) and the UND audit below hard-fails on anything else.
 param(
-    [ValidateSet("s3", "rv32")]
+    [ValidateSet("s3", "s3idf5", "rv32")]
     [string]$Arch = "s3"
 )
+
+. (Join-Path $PSScriptRoot "..\module_abi.ps1")
+$ABI_VERSION = $null      # e_ident[EI_ABIVERSION] to write after the link
 
 if ($Arch -eq "rv32") {
     $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-riscv32-esp\bin"
@@ -23,14 +31,22 @@ if ($Arch -eq "rv32") {
     $OUT = "gameboy.app.rv32.elf"
     $obj_dir = "obj-rv32"
 } else {
-    $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp32s3\bin"
+    if ($Arch -eq "s3idf5") {
+        $toolchain = $XTENSA_IDF5_BIN
+        $ABI_VERSION = $XTENSA_ABI_IDF5
+        $OUT = "idf5\gameboy.app.elf"
+        $obj_dir = "obj-s3idf5"
+        if (-not (Test-Path "idf5")) { New-Item -ItemType Directory "idf5" | Out-Null }
+    } else {
+        $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp32s3\bin"
+        $OUT = "gameboy.app.elf"
+        $obj_dir = "obj"
+    }
     $CC = "$toolchain\xtensa-esp32s3-elf-gcc.exe"
     $READELF = "$toolchain\xtensa-esp32s3-elf-readelf.exe"
     $ARCH_CFLAGS = @("-mlongcalls")
     $ARCH_LDFLAGS = @()
     $LIBS = @("-lgcc")
-    $OUT = "gameboy.app.elf"
-    $obj_dir = "obj"
 }
 
 $SRC = "gnuboy-src"
@@ -103,22 +119,18 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "Link failed!"
     exit 1
 }
+if ($ABI_VERSION -ne $null) { Set-ElfAbiVersion $OUT $ABI_VERSION }
 
 $size = (Get-Item $OUT).Length
 Write-Host "Success: $OUT ($([math]::Round($size/1024, 1)) KB)"
 
 # Every UND symbol must be resolvable from host_exports[] in src/elf_host.cpp,
 # or the module will fail to load on device. Audit at build time instead:
-# the table is parsed from the source; a miss is printed for both arches and
-# fails the rv32 build (the Xtensa build keeps its print-only behaviour).
-$hostSrc = Get-Content (Join-Path $PSScriptRoot "..\..\src\elf_host.cpp") -Raw
-$tbl = [regex]::Match($hostSrc, 'host_exports\[\]\s*=\s*\{(.*?)\n\};', 'Singleline')
-$exported = @{}
-if ($tbl.Success) {
-    foreach ($em in [regex]::Matches($tbl.Groups[1].Value, '\{\s*"([^"]+)"')) {
-        $exported[$em.Groups[1].Value] = $true
-    }
-} else {
+# the table is parsed from the source; a miss is printed for every arch and
+# fails the rv32 and s3idf5 builds (the Arduino 2 Xtensa build keeps its
+# print-only behaviour).
+$exported = Get-ExportNames "host_exports" $Arch
+if ($exported -eq $null) {
     Write-Host "WARNING: could not parse host_exports[] from src/elf_host.cpp"
 }
 $missing = @()
@@ -128,7 +140,7 @@ Write-Host "Undefined symbols (each must be a host export):"
     $parts = ($_ -replace '\s+', ' ').Trim().Split(' ')
     $sym = $parts[$parts.Length - 1]
     if ($sym -and $sym -ne "UND" -and $sym -ne "Name") {
-        if ($tbl.Success -and -not $exported.ContainsKey($sym)) {
+        if ($exported -ne $null -and -not $exported.ContainsKey($sym)) {
             Write-Host "  $sym   <-- NOT IN host_exports[]"
             $missing += $sym
         } else {
@@ -136,7 +148,7 @@ Write-Host "Undefined symbols (each must be a host export):"
         }
     }
 }
-if ($missing.Count -gt 0 -and $Arch -eq "rv32") {
+if ($missing.Count -gt 0 -and $Arch -ne "s3") {
     Write-Host ""
     Write-Host "ERROR: $($missing.Count) symbol(s) missing from host_exports[] - the elf WILL fail to load:"
     $missing | ForEach-Object { Write-Host "  $_" }

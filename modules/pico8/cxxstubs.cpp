@@ -57,17 +57,21 @@ namespace std {
     void __throw_range_error(const char*) { abort(); }
     void __throw_bad_function_call() { abort(); }
     void __throw_overflow_error(const char*) { abort(); }
-#if defined(__riscv)
-    // Referenced by gcc 11+ headers (the riscv32-esp gcc 14 build).
+#if __GNUC__ >= 11
+    // Referenced by gcc 11+ headers (the gcc 14 builds: riscv32-esp and the
+    // ESP-IDF 5 Xtensa toolchain).
     void __throw_bad_array_new_length() { abort(); }
 #endif
 }
 
-#if defined(__riscv)
-// riscv32-esp gcc 14's <string> declares basic_string<char> an extern
-// template at C++17, so the other files call its members out of line, and
-// the rv32 build links no libstdc++.a (not position-independent). The
-// members are instantiated here instead, as libstdc++'s string-inst.cc does.
+#if __GNUC__ >= 14
+// gcc 14's <string> (riscv32-esp and the ESP-IDF 5 Xtensa toolchain)
+// declares basic_string<char> an extern template at C++17 (gcc 8.4's does
+// not), so the other files call its members out of line, and neither build
+// links libstdc++'s instantiation: rv32 links no libstdc++.a (not
+// position-independent), and the Xtensa link line names -lstdc++ before the
+// objects. The members are instantiated here instead, as libstdc++'s
+// string-inst.cc does.
 #include <string>
 template class std::basic_string<char>;
 #endif

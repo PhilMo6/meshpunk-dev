@@ -40,12 +40,14 @@ bool ble_proto_apply(const char* id, const char** reason);
 // once the notify system is up. NULL when the boot was clean.
 const char* ble_proto_boot_notice(void);
 
-// The Bluedroid serial transport backing BleHostApi (ble_transport.cpp).
+// The serial transport backing BleHostApi (ble_transport.cpp: Bluedroid on
+// the S3 boards' Arduino 2 builds, NimBLE on the ESP-IDF 5 builds).
 // stack_up: controller + host only (open calls it; a no-op once both are
 // up). open: stack_up, then the GATT serial service and advertising.
 bool ble_transport_stack_up(void);
-// The Bluetooth stack is up; a query that starts nothing. The controller on
-// the S3 boards (btStarted), the NimBLE host over the C6 on the T-Display P4.
+// The Bluetooth stack is up; a query that starts nothing. Bluedroid builds:
+// the controller is started (btStarted); NimBLE builds: BLEDevice is
+// initialized (controller and host come up together).
 bool ble_transport_stack_running(void);
 bool ble_transport_open(const char* name_prefix, const char* dev_name,
                         uint32_t pin);

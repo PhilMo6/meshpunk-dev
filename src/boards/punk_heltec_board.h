@@ -19,6 +19,7 @@
 
 #include <Arduino.h>
 #include <helpers/ESP32Board.h>
+#include "board_pins.h"   // PIN_BAT_ADC
 #include "heltec_fem.h"
 
 class PunkHeltecBoard : public ESP32Board {
@@ -34,14 +35,14 @@ public:
   void onBeforeTransmit(void) override { fem.setTxModeEnable(); }
   void onAfterTransmit(void) override  { fem.setRxModeEnable(); }
 
-  // R8 battery path: permanent 390K/100K divider into GPIO1 (no ADC gate on
-  // this board revision — the base V4's GPIO37 gate is a PSRAM pin here).
-  // Divider ratio (390+100)/100 = 4.9; analogReadMilliVolts is
-  // factory-calibrated so no manual attenuation math is needed.
+  // R8 battery path: permanent 390K/100K divider into PIN_BAT_ADC (GPIO1;
+  // no ADC gate on this board revision — the base V4's GPIO37 gate is a
+  // PSRAM pin here). Divider ratio (390+100)/100 = 4.9; analogReadMilliVolts
+  // is factory-calibrated so no manual attenuation math is needed.
   uint16_t getBattMilliVolts() override {
     uint32_t mv = 0;
     for (int i = 0; i < 8; i++) {
-      mv += analogReadMilliVolts(PIN_VBAT_READ);
+      mv += analogReadMilliVolts(PIN_BAT_ADC);
     }
     mv = mv / 8;
     return (uint16_t)((mv * 49UL) / 10UL);   // x4.9

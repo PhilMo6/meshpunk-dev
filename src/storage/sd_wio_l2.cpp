@@ -24,6 +24,7 @@
 #include "ff.h"
 
 #include "sd_dev.h"
+#include "../boards/core1_job.h"
 #include "../boards/wio_l2_board.h"
 #include "../meshpunk_sync.h"    // SLog
 
@@ -45,7 +46,7 @@ static sdmmc_card_t* s_card = nullptr;
 // Descending clock caps, the SPI backend's probe order: high-speed
 // (40 MHz), default speed (20 MHz), then a 4 MHz floor. Runs on core 1:
 // the SDMMC host allocates its interrupt on the calling core
-// (wio_l2_run_on_core1, wio_l2_board.h).
+// (board_run_on_core1, boards/core1_job.h).
 static void mount_job(void* mounted) {
   static const int freqs_khz[] = {SDMMC_FREQ_HIGHSPEED, SDMMC_FREQ_DEFAULT, 4000};
   for (int khz : freqs_khz) {
@@ -94,7 +95,7 @@ bool sd_dev_mount(void) {
     SLog.printf("[SD] card-detect (P02): %s\n", detect ? "HIGH" : "LOW");
 
   bool mounted = false;
-  wio_l2_run_on_core1(mount_job, &mounted);
+  board_run_on_core1(mount_job, &mounted);
   return mounted;
 }
 
@@ -105,7 +106,7 @@ static void unmount_job(void*) {
 
 void sd_dev_unmount(void) {
   if (!s_card) return;
-  wio_l2_run_on_core1(unmount_job, nullptr);
+  board_run_on_core1(unmount_job, nullptr);
   s_fs.set_mountpoint(NULL);
   s_card = nullptr;
 }

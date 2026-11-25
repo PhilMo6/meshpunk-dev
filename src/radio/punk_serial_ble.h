@@ -1,10 +1,10 @@
 // PunkSerialBLE — MeshCore's BaseSerialInterface over the Arduino BLE
-// library's NimBLE backend: the T-Display P4, whose BLE controller is the
-// ESP32-C6 behind esp-hosted (NimBLE host on the P4, HCI over SDIO). The
-// service, characteristics, pairing requirements and frame queues are those
-// of MeshCore's SerialBLEInterface (lib/MeshCore/src/helpers/esp32/), which
-// is written against the Bluedroid callback types and remains the class of
-// the S3 boards.
+// library's NimBLE backend: the ESP-IDF 5 builds (the S3 boards, controller
+// on the chip; the T-Display P4, whose BLE controller is the ESP32-C6 behind
+// esp-hosted, HCI over SDIO). The service, characteristics, pairing
+// requirements and frame queues are those of MeshCore's SerialBLEInterface
+// (lib/MeshCore/src/helpers/esp32/), which is written against the Bluedroid
+// callback types and remains the class of the S3 boards' Arduino 2 builds.
 #pragma once
 
 #include <sdkconfig.h>

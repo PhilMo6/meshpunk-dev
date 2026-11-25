@@ -1,0 +1,11 @@
+dependencies:
+  idf: ">=5.5"
+  # The Arduino core as an IDF component: the version the P4 project uses
+  # (../../p4/main/idf_component.yml). Its own manifest pulls the Arduino
+  # dependency set for the ESP32-S3.
+  espressif/arduino-esp32: "3.3.12"
+  # TinyUSB device stack for drive mode (src/usb/usb_msc_dev.cpp): upstream
+  # 2.4.0 vendored with the MESHPUNK application medium
+  # (../../p4/libraries/esp_tinyusb/MESHPUNK.md).
+  espressif/esp_tinyusb:
+    override_path: "../../p4/libraries/esp_tinyusb"

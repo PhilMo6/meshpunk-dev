@@ -11,7 +11,11 @@
    PunkMesh::checkPendingRepeats, which PunkMesh::loop calls while
    msg_repeat_enabled is set.
 
-   build.ps1 fails the build when a listed function is not in the section. */
+   build.ps1 fails the build when a listed function is not in the section.
+
+   An entry whose function takes a uint32_t ends in "E*": that parameter
+   mangles as 'j' with GCC 8.4.0 (the Arduino 2 builds) and as 'm' with
+   the IDF 5 toolchain (GCC 14.2.0), where uint32_t is unsigned long. */
 SECTIONS
 {
   .iram.text :
@@ -33,10 +37,10 @@ SECTIONS
     *(.text._ZNK4mesh10Dispatcher19getAGCResetIntervalEv)
     *(.text._ZNK4mesh10Dispatcher24getInterferenceThresholdEv)
     /* packet queues */
-    *(.text._ZN23StaticPoolPacketManager14getNextInboundEj)
-    *(.text._ZNK23StaticPoolPacketManager16getOutboundCountEj)
-    *(.text._ZN11PacketQueue3getEj)
-    *(.text._ZNK11PacketQueue11countBeforeEj)
+    *(.text._ZN23StaticPoolPacketManager14getNextInboundE*)
+    *(.text._ZNK23StaticPoolPacketManager16getOutboundCountE*)
+    *(.text._ZN11PacketQueue3getE*)
+    *(.text._ZNK11PacketQueue11countBeforeE*)
     /* clock + serial shims */
     *(.text._ZN13ArduinoMillis9getMillisEv)
     *(.text._Z6millisv)

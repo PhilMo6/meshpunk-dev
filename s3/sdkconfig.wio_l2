@@ -1,0 +1,8 @@
+# Seeed Wio Tracker L2 — this board's settings on top of sdkconfig.defaults
+# (CMakeLists.txt names both). ESP-IDF reads them when it creates
+# sdkconfig.meshpunk_wio_l2, so that file has to be deleted for a change here
+# to take effect.
+
+# The USB drive's name in drive mode (src/usb/usb_msc_dev.cpp).
+CONFIG_TINYUSB_DESC_PRODUCT_STRING="Wio L2 SD"
+CONFIG_TINYUSB_DESC_MSC_STRING="Wio L2 SD"

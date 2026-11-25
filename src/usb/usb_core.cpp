@@ -30,6 +30,7 @@
 #include <Arduino.h>
 #include <usb/usb_host.h>
 #include <esp_heap_caps.h>
+#include <esp_idf_version.h>
 #if CONFIG_IDF_TARGET_ESP32S3
 #include <soc/rtc_cntl_struct.h>    // the S3's PHY select (restore_serial_jtag_phy)
 #include <soc/usb_serial_jtag_struct.h>
@@ -1219,6 +1220,18 @@ static void usb_task(void*) {
     usb_host_config_t host_cfg = {};
     host_cfg.skip_phy_setup = false;
     host_cfg.intr_flags     = 0;
+#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+    // The S3's FIFO (200 usable lines of 4 bytes) split as IDF 4.4.7's
+    // balanced setting split it (components/usb/hcd_dwc.c v4.4.7,
+    // fifo_config_default): receive 104 lines (IN packets up to 408 bytes),
+    // non-periodic and periodic transmit 48 each (OUT packets up to 192
+    // bytes). IDF 5.5.6's balanced split gives periodic OUT 32 lines (128
+    // bytes, hcd_dwc.c), below the 192-byte packets of the USB audio driver
+    // (usb_drv_audio.cpp).
+    host_cfg.fifo_settings_custom.rx_fifo_lines   = 104;
+    host_cfg.fifo_settings_custom.nptx_fifo_lines = 48;
+    host_cfg.fifo_settings_custom.ptx_fifo_lines  = 48;
+#endif
     esp_err_t err = usb_host_install(&host_cfg);
     if (err != ESP_OK) {
         ulog("usb_host_install failed: %s", esp_err_to_name(err));

@@ -12,6 +12,7 @@ Todo.txt
 docs
 modules/*/obj/
 modules/*/obj-rv32/
+modules/*/obj-s3idf5/
 modules/*/build/
 modules/stt/kcheck*.elf
 modules/stt/stt_c.audioplug.elf

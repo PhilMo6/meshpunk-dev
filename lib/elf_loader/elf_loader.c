@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <sdkconfig.h>
 #include <esp_heap_caps.h>
+#include <esp_idf_version.h>
 #if defined(CONFIG_IDF_TARGET_ESP32P4)
 #include <esp_cache.h>       // esp_cache_msync: loaded code reaches the fetch path
 #include <esp_err.h>
@@ -66,6 +67,16 @@
 // e_machine values for the load-time architecture gate
 #define EM_XTENSA           94
 #define EM_RISCV            243
+
+// Xtensa modules' C-library generation, carried in e_ident[EI_ABIVERSION]
+// (the modules' build scripts write it after the link). The two Xtensa
+// toolchains disagree on the types modules and firmware pass each other:
+// GCC 8.4.0 of the Arduino 2 builds (IDF 4.4) has a 32-bit time_t and
+// uint32_t = unsigned int, GCC 14.2.0 of the IDF 5 builds a 64-bit time_t
+// and uint32_t = unsigned long. A firmware loads only its own generation.
+#define EI_ABIVERSION        8
+#define ELF_XTENSA_ABI_IDF4  0   // what the linker writes
+#define ELF_XTENSA_ABI_IDF5  5
 
 // Segment flags
 #define PF_X        0x1
@@ -557,6 +568,29 @@ elf_module_t* elf_load_ex(const void* data, size_t size,
               " %u/RISC-V) — install the rv32 build of this app",
               ehdr->e_machine, EM_RISCV);
         return NULL;
+    }
+#elif defined(__xtensa__)
+    if (ehdr->e_machine != EM_XTENSA) {
+        LOG_E("module built for another CPU (e_machine=%u, this device needs"
+              " %u/Xtensa) — install the Xtensa build of this app",
+              ehdr->e_machine, EM_XTENSA);
+        return NULL;
+    }
+    {
+#if ESP_IDF_VERSION_MAJOR >= 5
+        const unsigned want = ELF_XTENSA_ABI_IDF5;
+#else
+        const unsigned want = ELF_XTENSA_ABI_IDF4;
+#endif
+        const unsigned got = ehdr->e_ident[EI_ABIVERSION];
+        if (got != want) {
+            LOG_E("module built for another firmware generation (ABI version"
+                  " %u, this firmware needs %u: %s) — install the build of this"
+                  " module made for this firmware", got, want,
+                  want == ELF_XTENSA_ABI_IDF5 ? "ESP-IDF 5 / GCC 14"
+                                              : "ESP-IDF 4.4 / GCC 8");
+            return NULL;
+        }
     }
 #endif
 

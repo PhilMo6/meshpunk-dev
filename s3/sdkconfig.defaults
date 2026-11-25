@@ -1,0 +1,234 @@
+# Meshpunk S3 boards — settings every S3 board shares (sdkconfig.<board>
+# adds the board's own; CMakeLists.txt names both).
+#
+# Values marked "S3 SDK" are the ones the Arduino 2.0.17 builds of these
+# boards run with: framework-arduinoespressif32 3.20017.241212,
+# tools/sdk/esp32s3/qio_opi/include/sdkconfig.h (IDF 4.4.7). They are
+# repeated here where IDF 5.5.6's default differs, so the move to IDF 5
+# changes no behaviour the firmware relies on.
+
+CONFIG_IDF_TARGET="esp32s3"
+
+# ── Flash, partitions, clocks ───────────────────────────────────────────────
+# 16 MB QIO flash at 80 MHz (the board definitions; S3 SDK QIO, 80 MHz).
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../meshpunk_custom_16Mb.csv"
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+# Arduino requires a 1000 Hz tick (its component's CMakeLists.txt stops the
+# build otherwise).
+CONFIG_FREERTOS_HZ=1000
+
+# ── PSRAM: 8 MB octal at 80 MHz ─────────────────────────────────────────────
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+# A board whose PSRAM does not start stops at boot instead of running
+# without it (the S3 SDK continued: SPIRAM_IGNORE_NOTFOUND).
+CONFIG_SPIRAM_IGNORE_NOTFOUND=n
+# malloc(): requests up to 4095 bytes from internal RAM, larger ones from
+# PSRAM first (S3 SDK 4096; main.cpp sets the same at run time); no internal
+# RAM held back for internal-only requests (S3 SDK 0); WiFi and lwIP buffers
+# in PSRAM where they can be (S3 SDK).
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=0
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+
+# ── ELF modules ─────────────────────────────────────────────────────────────
+# Modules ask for hot code in internal RAM (MALLOC_CAP_EXEC |
+# MALLOC_CAP_INTERNAL, lib/elf_loader): the memory protection IDF 5.5.6
+# turns on by default for the S3 (esp_system/Kconfig) splits internal RAM
+# into fixed code and data regions and refuses that. The S3 SDK has no
+# memory protection.
+CONFIG_ESP_SYSTEM_MEMPROT_FEATURE=n
+
+# ── Arduino 3.3.12 as a component ───────────────────────────────────────────
+# Its main.cpp is app_main() and runs setup()/loop(). loop() on core 0, the
+# event task on core 1 and a 16 KB loop stack: the root build's
+# -DARDUINO_RUNNING_CORE=0 / -DARDUINO_LOOP_STACK_SIZE=16384 and the board
+# definitions' ARDUINO_EVENT_RUNNING_CORE=1 (meshpunk_tasks.cpp pins the mesh
+# task to core 1).
+CONFIG_AUTOSTART_ARDUINO=y
+CONFIG_ARDUINO_RUN_CORE0=y
+CONFIG_ARDUINO_EVENT_RUN_CORE1=y
+CONFIG_ARDUINO_LOOP_STACK_SIZE=16384
+# Arduino's own SD library stays out of the build: the S3 boards build
+# lib/SD (Arduino 2.0.17's SD with the MESHPUNK bus-handshake edits in
+# sd_diskio.cpp), component components/sd. With SD off, the component also
+# drops libraries/SD/src from its include path (its CMakeLists.txt), so SD.h
+# is lib/SD's.
+CONFIG_ARDUINO_SELECTIVE_COMPILATION=y
+CONFIG_ARDUINO_SELECTIVE_SD=n
+# Selective compilation builds only the libraries whose option is on, and a
+# library without an option of its own (ESP_I2S, ESP_NOW, USB, Console,
+# HTTPUpdate, ...) is never built (the component's CMakeLists.txt,
+# ARDUINO_ALL_LIBRARIES). Off as well, the libraries nothing in the firmware
+# or its libraries includes. ESP_SR includes ESP_I2S.h and drives the new
+# I2S driver, which may not be linked next to the legacy one (I2S note
+# below).
+CONFIG_ARDUINO_SELECTIVE_ESP_SR=n
+CONFIG_ARDUINO_SELECTIVE_ESP_Video=n
+CONFIG_ARDUINO_SELECTIVE_Zigbee=n
+CONFIG_ARDUINO_SELECTIVE_Matter=n
+CONFIG_ARDUINO_SELECTIVE_RainMaker=n
+CONFIG_ARDUINO_SELECTIVE_Insights=n
+CONFIG_ARDUINO_SELECTIVE_OpenThread=n
+CONFIG_ARDUINO_SELECTIVE_WiFiProv=n
+CONFIG_ARDUINO_SELECTIVE_BluetoothSerial=n
+CONFIG_ARDUINO_SELECTIVE_SimpleBLE=n
+CONFIG_ARDUINO_SELECTIVE_Ethernet=n
+CONFIG_ARDUINO_SELECTIVE_PPP=n
+CONFIG_ARDUINO_SELECTIVE_NetBIOS=n
+CONFIG_ARDUINO_SELECTIVE_ArduinoOTA=n
+CONFIG_ARDUINO_SELECTIVE_AsyncUDP=n
+CONFIG_ARDUINO_SELECTIVE_DNSServer=n
+CONFIG_ARDUINO_SELECTIVE_ESPmDNS=n
+CONFIG_ARDUINO_SELECTIVE_WebServer=n
+# Arduino's log_e() lines (for example a digitalWrite() on a pin that
+# pinMode() never set up, which Arduino 3 refuses) reach the console,
+# through ESP-IDF's log (S3 SDK ARDUHAL_ESP_LOG), so the USB-Serial-JTAG
+# console carries them too. The root build compiles them out
+# (CORE_DEBUG_LEVEL=0).
+CONFIG_ARDUHAL_LOG_DEFAULT_LEVEL_ERROR=y
+CONFIG_ARDUHAL_ESP_LOG=y
+
+# Arduino's NetworkClientSecure (the TLS behind HTTPClient's https:// and
+# WiFiClientSecure) compiles its whole ssl_client.cpp only when mbedTLS has
+# a PSK key exchange enabled (MBEDTLS_KEY_EXCHANGE_SOME_PSK_ENABLED); without
+# these two the library is an empty object and the link fails on
+# start_ssl_client/ssl_init/... The #warning in ssl_client.cpp names them.
+CONFIG_MBEDTLS_PSK_MODES=y
+CONFIG_MBEDTLS_KEY_EXCHANGE_PSK=y
+
+# -Os, what the Arduino S3 builds use.
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+
+# sound.cpp, lib/ESP32-audioI2S and the microphone backends drive the legacy
+# I2S driver (driver/i2s.h), which IDF 5 marks deprecated with a #warning per
+# file. Nothing in this build may link the new I2S driver: IDF 5.5.6 aborts
+# at start-up when both are present (driver/deprecated/i2s_legacy.c).
+CONFIG_I2S_SUPPRESS_DEPRECATE_WARN=y
+
+# ── Boot, OTA ───────────────────────────────────────────────────────────────
+# App rollback (S3 SDK): an image the updater installs boots as "pending
+# verify" until it marks itself valid — Arduino's initArduino() does so on
+# every boot when this option is on. The boards in the field run a
+# bootloader built with it.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+# A wake from deep sleep (power-off, the trackball/USER wake) boots without
+# re-validating the image (S3 SDK).
+CONFIG_BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP=y
+# Two universal MAC addresses per chip (S3 SDK): WiFi station = the base MAC,
+# Bluetooth = base + 1. IDF 5.5.6's default (four) would give Bluetooth
+# base + 2, a new address for phones that know the board.
+CONFIG_ESP32S3_UNIVERSAL_MAC_ADDRESSES_TWO=y
+
+# ── Logging, watchdogs, stack and heap checks ───────────────────────────────
+# ESP-IDF log level ERROR (S3 SDK).
+CONFIG_LOG_DEFAULT_LEVEL_ERROR=y
+# Stack-smashing protection on functions with arrays (-fstack-protector)
+# and a watchpoint at the end of every task stack (S3 SDK).
+CONFIG_COMPILER_STACK_CHECK_MODE_NORM=y
+CONFIG_FREERTOS_WATCHPOINT_END_OF_STACK=y
+# Task watchdog: 5 s, a starved idle task on core 0 panics (S3 SDK; core 1's
+# idle task is not checked, as there). elf_host.cpp re-arms "5 s, panic"
+# after every module run.
+CONFIG_ESP_TASK_WDT_PANIC=y
+CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=n
+# Heap canaries on every block (S3 SDK).
+CONFIG_HEAP_POISONING_LIGHT=y
+
+# ── Task stacks (S3 SDK) ────────────────────────────────────────────────────
+# Arduino's Ticker callbacks (the LVGL tick) run in the esp_timer task.
+CONFIG_ESP_TIMER_TASK_STACK_SIZE=4096
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=4096
+CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=3120
+CONFIG_FREERTOS_ISR_STACKSIZE=2096
+CONFIG_ESP_SYSTEM_EVENT_QUEUE_SIZE=32
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=2048
+
+# ── Storage ─────────────────────────────────────────────────────────────────
+# FAT long file names on the SD card (the P4 project's block, values from
+# the S3 SDK): the long-name buffer on the caller's stack, 255-character
+# names, UTF-8 on the API side, OEM codepage 850, FatFs buffers in PSRAM.
+CONFIG_FATFS_LFN_STACK=y
+CONFIG_FATFS_MAX_LFN=255
+CONFIG_FATFS_API_ENCODING_UTF_8=y
+CONFIG_FATFS_CODEPAGE_850=y
+CONFIG_FATFS_ALLOC_PREFER_EXTRAM=y
+# Flash erase and write pacing (S3 SDK): an erase yields every 10 ms for 2
+# ticks, writes go in 4 KB chunks.
+CONFIG_SPI_FLASH_ERASE_YIELD_DURATION_MS=10
+CONFIG_SPI_FLASH_ERASE_YIELD_TICKS=2
+CONFIG_SPI_FLASH_WRITE_CHUNK_SIZE=4096
+
+# ── WiFi buffers and lwIP (S3 SDK) ──────────────────────────────────────────
+# WiFi and PHY code stays in flash (the S3 SDK has no IRAM placement for
+# them): IRAM and the internal heap share the S3's internal SRAM.
+CONFIG_ESP_WIFI_IRAM_OPT=n
+CONFIG_ESP_WIFI_RX_IRAM_OPT=n
+CONFIG_ESP_PHY_IRAM_OPT=n
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=32
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER=y
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=8
+CONFIG_ESP_WIFI_CACHE_TX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_MGMT_SBUF_NUM=32
+CONFIG_ESP_WIFI_TX_BA_WIN=6
+CONFIG_ESP_WIFI_RX_BA_WIN=16
+CONFIG_ESP_WIFI_CSI_ENABLED=y
+CONFIG_ESP_WIFI_TASK_PINNED_TO_CORE_0=y
+CONFIG_LWIP_MAX_SOCKETS=16
+CONFIG_LWIP_MAX_ACTIVE_TCP=16
+CONFIG_LWIP_TCP_MSS=1436
+CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=32
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=6
+CONFIG_LWIP_UDP_RECVMBOX_SIZE=6
+CONFIG_LWIP_TCPIP_TASK_STACK_SIZE=2560
+CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y
+CONFIG_LWIP_TCP_RTO_TIME=3000
+CONFIG_LWIP_TCP_SYNMAXRTX=6
+# A reconnect asks DHCP for the last address, kept in NVS (S3 SDK).
+CONFIG_LWIP_DHCP_RESTORE_LAST_IP=y
+
+# ── Light sleep (standby) workarounds (S3 SDK) ──────────────────────────────
+CONFIG_ESP_SLEEP_PSRAM_LEAKAGE_WORKAROUND=y
+CONFIG_ESP_SLEEP_FLASH_LEAKAGE_WORKAROUND=y
+
+# ── Bluetooth: NimBLE host, the chip's own controller ───────────────────────
+# The Arduino BLE library's NimBLE backend (Arduino 3.3.12
+# libraries/BLE/README.md: NimBLE on every chip but the original ESP32), the
+# firmware's class for it src/radio/punk_serial_ble.cpp — the P4 project's
+# Bluetooth block with the S3's controller in place of the P4's esp-hosted
+# link. Peripheral + broadcaster only (the companion is an advertising GATT
+# server), one connection, bonded secure-connections or legacy pairing with
+# the bonds kept in NVS, host memory in PSRAM.
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+CONFIG_BT_NIMBLE_SECURITY_ENABLE=y
+CONFIG_BT_NIMBLE_SM_LEGACY=y
+CONFIG_BT_NIMBLE_SM_SC=y
+CONFIG_BT_NIMBLE_NVS_PERSIST=y
+CONFIG_BT_NIMBLE_MAX_BONDS=3
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+CONFIG_BT_NIMBLE_50_FEATURE_SUPPORT=n
+CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y
+
+# ── USB: the OTG full-speed controller ──────────────────────────────────────
+# Host mode (src/usb/usb_core.cpp) uses IDF's host library; the largest
+# control transfer (and configuration descriptor) is the S3 SDK's 256 bytes.
+CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=256
+# Drive mode (src/usb/usb_msc_dev.cpp) uses esp_tinyusb's MSC class over the
+# MESHPUNK application medium (p4/libraries/esp_tinyusb/MESHPUNK.md), with
+# the S3 SDK's 4096-byte MSC buffer; the product strings are in
+# sdkconfig.<board>.
+CONFIG_TINYUSB_MSC_ENABLED=y
+CONFIG_TINYUSB_MSC_BUFSIZE=4096
+CONFIG_TINYUSB_DESC_MANUFACTURER_STRING="MeshPunk"
+# TinyUSB's own log off (S3 SDK).
+CONFIG_TINYUSB_DEBUG_LEVEL=0

@@ -40,7 +40,8 @@ void PunkSerialBLE::begin(const char* prefix, char* name, uint32_t pin_code) {
   char dev_name[32+16];
   sprintf(dev_name, "%s%s", prefix, name);
 
-  // The hosted controller (C6) and the NimBLE host come up inside init().
+  // The controller (the S3's own, or the P4's C6 over esp-hosted) and the
+  // NimBLE host come up inside init().
   BLEDevice::init(dev_name);
   BLEDevice::setSecurityCallbacks(this);
   BLEDevice::setMTU(MAX_FRAME_SIZE);

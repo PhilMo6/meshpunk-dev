@@ -10,16 +10,23 @@
 #    link in; the UND audit below must then show ONLY proto_exports[] symbols
 #    (src/elf_host.cpp): libc string/stdio, rand/srand, the mesh_* crypto seam
 #
-# -Arch s3 (default) builds the Xtensa artifact for the S3 boards; -Arch rv32
+# -Arch s3 (default) builds the Xtensa artifact for the S3 boards' Arduino 2
+# firmware; -Arch s3idf5 builds idf5/mtlite.loraproto.elf for the S3 boards'
+# ESP-IDF 5 firmware (s3/): the IDF 5 Xtensa toolchain (GCC 14.2.0) and ABI
+# version 5 in e_ident[EI_ABIVERSION] (../module_abi.ps1); -Arch rv32
 # builds mtlite.loraproto.rv32.elf for the T-Display P4 (the meshcore
 # module's pattern): the riscv32-esp toolchain, the P4 firmware's ISA and
 # float ABI (rv32imafc, ilp32f), -mno-relax, and no -lm/-lgcc: the
 # toolchain's libgcc.a/libm.a are not position-independent, so every
 # builtin and math function comes from proto_exports[].
 param(
-    [ValidateSet("s3", "rv32")]
+    [ValidateSet("s3", "s3idf5", "rv32")]
     [string]$Arch = "s3"
 )
+
+. (Join-Path $PSScriptRoot "..\module_abi.ps1")
+$ABI_VERSION = $null      # e_ident[EI_ABIVERSION] to write after the link
+$OUT_DIR = "."
 
 if ($Arch -eq "rv32") {
     $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-riscv32-esp\bin"
@@ -29,7 +36,14 @@ if ($Arch -eq "rv32") {
     $ARCH_CFLAGS = @("-march=rv32imafc_zicsr_zifencei", "-mabi=ilp32f", "-mno-relax")
     $LIBS = @()
 } else {
-    $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp32s3\bin"
+    if ($Arch -eq "s3idf5") {
+        $toolchain = $XTENSA_IDF5_BIN
+        $ABI_VERSION = $XTENSA_ABI_IDF5
+        $OUT_DIR = "idf5"
+        if (-not (Test-Path "idf5")) { New-Item -ItemType Directory "idf5" | Out-Null }
+    } else {
+        $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp32s3\bin"
+    }
     $CXX     = "$toolchain\xtensa-esp32s3-elf-g++.exe"
     $READELF = "$toolchain\xtensa-esp32s3-elf-readelf.exe"
     $ARCH_EXT = ".elf"
@@ -38,7 +52,7 @@ if ($Arch -eq "rv32") {
 }
 
 $SRC = "mtlite.cpp"
-$OUT = "mtlite.loraproto$ARCH_EXT"
+$OUT = Join-Path $OUT_DIR "mtlite.loraproto$ARCH_EXT"
 
 $FLAGS = @(
     "-shared", "-fPIC", "-fno-common", "-Os"
@@ -60,6 +74,7 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "Compilation failed!"
     exit 1
 }
+if ($ABI_VERSION -ne $null) { Set-ElfAbiVersion $OUT $ABI_VERSION }
 
 $size = (Get-Item $OUT).Length
 Write-Host "Success: $OUT ($([math]::Round($size / 1KB)) KB)"
@@ -78,9 +93,10 @@ $exported = @{}
 foreach ($em in [regex]::Matches($tbl.Groups[1].Value, '\{\s*"([^"]+)"')) {
     $exported[$em.Groups[1].Value] = $true
 }
-# Entries whose linkage name differs per architecture: U32_MANGLED(xtensa, riscv)
-# in src/elf_host.cpp (uint32_t mangles as 'j' on Xtensa, 'm' on RISC-V).
-$grp = if ($Arch -eq "rv32") { 2 } else { 1 }
+# Entries whose linkage name differs per toolchain: U32_MANGLED(j, m) in
+# src/elf_host.cpp (uint32_t mangles as 'j' with GCC 8.4.0 for Xtensa, 'm'
+# with the IDF 5 toolchains, Xtensa GCC 14.2.0 and RISC-V).
+$grp = if ($Arch -eq "s3") { 1 } else { 2 }
 foreach ($em in [regex]::Matches($tbl.Groups[1].Value, 'U32_MANGLED\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)')) {
     $exported[$em.Groups[$grp].Value] = $true
 }

@@ -1,7 +1,13 @@
 # Build the Jet 3D engine (Jet rasteriser + private Lua 5.5) as a loadable ELF
 # module for ESP32-S3 T-Deck. Uses the Xtensa toolchain from PlatformIO.
 #
-# -Arch s3 (default) = the Xtensa artifact jet3d.app.elf, unchanged.
+# -Arch s3 (default) = the Xtensa artifact jet3d.app.elf for the S3 boards'
+# Arduino 2 firmware, unchanged.
+# -Arch s3idf5 = idf5/jet3d.app.elf for the S3 boards' ESP-IDF 5 firmware
+# (s3/): the IDF 5 Xtensa toolchain (GCC 14.2.0), objects in obj-s3idf5/,
+# the Xtensa .iram.text flag and audit as for s3, ABI version 5 in
+# e_ident[EI_ABIVERSION] (../module_abi.ps1), and the UND audit below
+# hard-fails as for rv32.
 # -Arch rv32 = jet3d.app.rv32.elf for the T-Display P4 (the gameboy module's
 # pattern): the riscv32-esp toolchain, the P4 firmware's ISA and float ABI
 # (rv32imafc, ilp32f), -mno-relax, objects in obj-rv32/, and no -lgcc: the
@@ -12,9 +18,12 @@
 # flag and the l32r audit; it also leaves out CONFIG_IDF_TARGET_ESP32S3
 # (Jet's ESP32-S3 PIE assembly), so Jet compiles its portable C++ paths.
 param(
-    [ValidateSet("s3", "rv32")]
+    [ValidateSet("s3", "s3idf5", "rv32")]
     [string]$Arch = "s3"
 )
+
+. (Join-Path $PSScriptRoot "..\module_abi.ps1")
+$ABI_VERSION = $null      # e_ident[EI_ABIVERSION] to write after the link
 
 if ($Arch -eq "rv32") {
     $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-riscv32-esp\bin"
@@ -27,7 +36,17 @@ if ($Arch -eq "rv32") {
     $OUT = "jet3d.app.rv32.elf"
     $obj_dir = "obj-rv32"
 } else {
-    $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp32s3\bin"
+    if ($Arch -eq "s3idf5") {
+        $toolchain = $XTENSA_IDF5_BIN
+        $ABI_VERSION = $XTENSA_ABI_IDF5
+        $OUT = "idf5\jet3d.app.elf"
+        $obj_dir = "obj-s3idf5"
+        if (-not (Test-Path "idf5")) { New-Item -ItemType Directory "idf5" | Out-Null }
+    } else {
+        $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp32s3\bin"
+        $OUT = "jet3d.app.elf"
+        $obj_dir = "obj"
+    }
     $CC      = "$toolchain\xtensa-esp32s3-elf-gcc.exe"
     $CXX     = "$toolchain\xtensa-esp32s3-elf-g++.exe"
     $READELF = "$toolchain\xtensa-esp32s3-elf-readelf.exe"
@@ -35,8 +54,6 @@ if ($Arch -eq "rv32") {
     $ARCH_CFLAGS = @("-mlongcalls", "-DCONFIG_IDF_TARGET_ESP32S3")
     $ARCH_LDFLAGS = @()
     $LIBS = @("-lgcc")
-    $OUT = "jet3d.app.elf"
-    $obj_dir = "obj"
 }
 
 $JET = "jet-src"
@@ -170,7 +187,7 @@ function Compile-One($src, $isCpp, $flagOverride = $null) {
 
     $srcname = [System.IO.Path]::GetFileName($src)
     $opt = if ($hot -contains $srcname) { "-O2" } else { "-Os" }
-    $extra = if ($Arch -eq "s3" -and $literals_in_text -contains $srcname) { @("-mtext-section-literals") } else { @() }
+    $extra = if ($Arch -ne "rv32" -and $literals_in_text -contains $srcname) { @("-mtext-section-literals") } else { @() }
     Write-Host "  $(if ($isCpp) { 'CXX' } else { 'CC ' }) $srcname ($opt)"
     if ($isCpp) {
         & $CXX $CXXFLAGS $opt $extra -c -o $obj $src
@@ -212,6 +229,7 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "Link failed!"
     exit 1
 }
+if ($ABI_VERSION -ne $null) { Set-ElfAbiVersion $OUT $ABI_VERSION }
 
 $size = (Get-Item $OUT).Length
 Write-Host "Success: $OUT ($([math]::Round($size/1024, 1)) KB)"
@@ -325,16 +343,11 @@ if ($iram -and $Arch -eq "rv32") {
 
 # Every UND symbol must be resolvable from host_exports[] in src/elf_host.cpp,
 # or the module will fail to load on device. Audit at build time instead:
-# the table is parsed from the source; a miss is printed for both arches and
-# fails the rv32 build (the Xtensa build keeps its print-only behaviour).
-$hostSrc = Get-Content (Join-Path $PSScriptRoot "..\..\src\elf_host.cpp") -Raw
-$tbl = [regex]::Match($hostSrc, 'host_exports\[\]\s*=\s*\{(.*?)\n\};', 'Singleline')
-$exported = @{}
-if ($tbl.Success) {
-    foreach ($em in [regex]::Matches($tbl.Groups[1].Value, '\{\s*"([^"]+)"')) {
-        $exported[$em.Groups[1].Value] = $true
-    }
-} else {
+# the table is parsed from the source; a miss is printed for every arch and
+# fails the rv32 and s3idf5 builds (the Arduino 2 Xtensa build keeps its
+# print-only behaviour).
+$exported = Get-ExportNames "host_exports" $Arch
+if ($exported -eq $null) {
     Write-Host "WARNING: could not parse host_exports[] from src/elf_host.cpp"
 }
 $missing = @()
@@ -346,9 +359,9 @@ Write-Host "resolves to NULL when unexported, lib/elf_loader/elf_loader.c):"
     $sym = $parts[$parts.Length - 1]
     $weak = ($parts.Length -ge 8 -and $parts[4] -eq "WEAK")
     if ($sym -and $sym -ne "UND" -and $sym -ne "Name") {
-        if ($weak -and -not $exported.ContainsKey($sym)) {
+        if ($weak -and ($exported -eq $null -or -not $exported.ContainsKey($sym))) {
             Write-Host "  $sym   (weak: NULL at load)"
-        } elseif ($tbl.Success -and -not $exported.ContainsKey($sym)) {
+        } elseif ($exported -ne $null -and -not $exported.ContainsKey($sym)) {
             Write-Host "  $sym   <-- NOT IN host_exports[]"
             $missing += $sym
         } else {
@@ -356,7 +369,7 @@ Write-Host "resolves to NULL when unexported, lib/elf_loader/elf_loader.c):"
         }
     }
 }
-if ($missing.Count -gt 0 -and $Arch -eq "rv32") {
+if ($missing.Count -gt 0 -and $Arch -ne "s3") {
     Write-Host ""
     Write-Host "ERROR: $($missing.Count) symbol(s) missing from host_exports[] - the elf WILL fail to load:"
     $missing | ForEach-Object { Write-Host "  $_" }

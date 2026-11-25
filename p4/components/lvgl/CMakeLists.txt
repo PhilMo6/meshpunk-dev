@@ -15,8 +15,14 @@ file(GLOB_RECURSE LVGL_SOURCES
 # board's SD backend, so lv_fs_arduino_sd.cpp includes storage/sd_dev.h —
 # an include path only, not a component requirement (components/meshpunk
 # requires lvgl, so lvgl cannot require it back).
+# On the S3 boards SD.h is lib/SD's (s3/components/sd: Arduino's own SD
+# library is out of that build).
+set(LVGL_PRIV_REQUIRES arduino-esp32 fatfs)
+if(IDF_TARGET STREQUAL "esp32s3")
+    list(APPEND LVGL_PRIV_REQUIRES sd)
+endif()
 idf_component_register(
     SRCS ${LVGL_SOURCES}
     INCLUDE_DIRS "${LVGL_DIR}"
     PRIV_INCLUDE_DIRS "${CMAKE_CURRENT_LIST_DIR}/../../../src"
-    PRIV_REQUIRES arduino-esp32 fatfs)
+    PRIV_REQUIRES ${LVGL_PRIV_REQUIRES})

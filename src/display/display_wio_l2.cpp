@@ -26,6 +26,7 @@
 
 #include "display_dev.h"
 #include "splash_logo.h"       // generated boot logo bitmap
+#include "../boards/core1_job.h"
 #include "../boards/wio_l2_board.h"
 #include "../boards/wio_l2_lgfx.h"
 #include "../meshpunk_sync.h"  // SPI_LOCK/SPI_UNLOCK, SLog
@@ -76,11 +77,11 @@ void display_dev_orient_point(int16_t* x, int16_t* y) {
 static void lcd_init_job(void* ok) { *(bool*)ok = lcd.init(); }
 
 // lcd.init() allocates the SPI3 bus interrupt through the ESP-IDF SPI
-// driver, so it runs on core 1 (wio_l2_run_on_core1, wio_l2_board.h).
+// driver, so it runs on core 1 (board_run_on_core1, boards/core1_job.h).
 void display_dev_init(void) {
   bool ok = false;
   SPI_LOCK();
-  wio_l2_run_on_core1(lcd_init_job, &ok);
+  board_run_on_core1(lcd_init_job, &ok);
   lcd.setRotation(0);
   lcd.fillScreen(0);
   SPI_UNLOCK();

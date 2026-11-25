@@ -6,7 +6,13 @@
 # (data/lua/apps/Games/Pyxel) is copied from there by hand when a build is
 # wanted in the firmware for testing.
 #
-# -Arch s3 (default) = the Xtensa artifact pyxel.app.elf, unchanged.
+# -Arch s3 (default) = the Xtensa artifact pyxel.app.elf for the S3 boards'
+# Arduino 2 firmware, unchanged.
+# -Arch s3idf5 = idf5/pyxel.app.elf for the S3 boards' ESP-IDF 5 firmware
+# (s3/): the IDF 5 Xtensa toolchain (GCC 14.2.0), objects in obj-s3idf5/,
+# the Xtensa .iram.text flags and audit as for s3, ABI version 5 in
+# e_ident[EI_ABIVERSION] (../module_abi.ps1). Not published: the catalog
+# holds the Arduino 2 build while both firmware generations are built.
 # -Arch rv32 = pyxel.app.rv32.elf for the T-Display P4 (the gameboy module's
 # pattern): the riscv32-esp toolchain, the P4 firmware's ISA and float ABI
 # (rv32imafc, ilp32f), -mno-relax, objects in obj-rv32/, and no -lgcc: the
@@ -16,9 +22,12 @@
 # drops the Xtensa section flags and the l32r audit. Both publish to the
 # same app folder (the catalog's files and files_rv32).
 param(
-    [ValidateSet("s3", "rv32")]
+    [ValidateSet("s3", "s3idf5", "rv32")]
     [string]$Arch = "s3"
 )
+
+. (Join-Path $PSScriptRoot "..\module_abi.ps1")
+$ABI_VERSION = $null      # e_ident[EI_ABIVERSION] to write after the link
 
 if ($Arch -eq "rv32") {
     $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-riscv32-esp\bin"
@@ -29,14 +38,22 @@ if ($Arch -eq "rv32") {
     $OUT = "pyxel.app.rv32.elf"
     $obj_dir = "obj-rv32"
 } else {
-    $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp32s3\bin"
+    if ($Arch -eq "s3idf5") {
+        $toolchain = $XTENSA_IDF5_BIN
+        $ABI_VERSION = $XTENSA_ABI_IDF5
+        $OUT = "idf5\pyxel.app.elf"
+        $obj_dir = "obj-s3idf5"
+        if (-not (Test-Path "idf5")) { New-Item -ItemType Directory "idf5" | Out-Null }
+    } else {
+        $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp32s3\bin"
+        $OUT = "pyxel.app.elf"
+        $obj_dir = "obj"
+    }
     $CC = "$toolchain\xtensa-esp32s3-elf-gcc.exe"
     $READELF = "$toolchain\xtensa-esp32s3-elf-readelf.exe"
     $OBJDUMP = "$toolchain\xtensa-esp32s3-elf-objdump.exe"
     $ARCH_CFLAGS = @("-mlongcalls")
     $LIBS = @("-lgcc")
-    $OUT = "pyxel.app.elf"
-    $obj_dir = "obj"
 }
 
 $MP = "micropython"
@@ -117,7 +134,7 @@ foreach ($src in $sources) {
     # src/: no fused multiply-add (madd.s), so float rounding matches upstream's
     # (Rust never contracts) and blit transforms pick the same source pixels.
     $extra = @(if (($iram_files -contains $srcname) -and ($dir -eq "py")) {
-        if ($Arch -eq "s3") { "-mtext-section-literals", "-fno-jump-tables" }
+        if ($Arch -ne "rv32") { "-mtext-section-literals", "-fno-jump-tables" }
     } elseif ($dir -eq "src") {
         "-ffp-contract=off"
     })
@@ -140,6 +157,7 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "Link failed!"
     exit 1
 }
+if ($ABI_VERSION -ne $null) { Set-ElfAbiVersion $OUT $ABI_VERSION }
 
 $size = (Get-Item $OUT).Length
 Write-Host "Success: $OUT ($([math]::Round($size/1024, 1)) KB)"
@@ -187,6 +205,9 @@ $exports = @{}
 Select-String -Path "..\..\src\elf_host.cpp" -Pattern '\{\s*"([A-Za-z_0-9]+)"' -AllMatches | ForEach-Object {
     foreach ($m in $_.Matches) { $exports[$m.Groups[1].Value] = $true }
 }
+# host_exports[]' U32_MANGLED entries, spelled as this arch's firmware links them.
+$hostNames = Get-ExportNames "host_exports" $Arch
+if ($hostNames -ne $null) { foreach ($k in $hostNames.Keys) { $exports[$k] = $true } }
 $missing = @()
 Write-Host ""
 Write-Host "Undefined symbols:"
@@ -203,6 +224,10 @@ if ($missing.Count -gt 0) {
     exit 1
 }
 
+if ($Arch -eq "s3idf5") {
+    Write-Host "Not published ($OUT stays here): the catalog holds the Arduino 2 build."
+    exit 0
+}
 if (-not (Test-Path $DEST)) { New-Item -ItemType Directory $DEST | Out-Null }
 if (-not (Test-Path "$DEST\pylib")) { New-Item -ItemType Directory "$DEST\pylib" | Out-Null }
 Copy-Item $OUT "$DEST\$OUT" -Force

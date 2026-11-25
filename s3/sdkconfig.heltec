@@ -1,0 +1,8 @@
+# Heltec WiFi LoRa 32 V4-R8 + Expansion Kit V2 — this board's settings on top
+# of sdkconfig.defaults (CMakeLists.txt names both). ESP-IDF reads them when
+# it creates sdkconfig.meshpunk_heltec, so that file has to be deleted for a
+# change here to take effect.
+
+# The USB drive's name in drive mode (src/usb/usb_msc_dev.cpp).
+CONFIG_TINYUSB_DESC_PRODUCT_STRING="Heltec V4 SD"
+CONFIG_TINYUSB_DESC_MSC_STRING="Heltec V4 SD"

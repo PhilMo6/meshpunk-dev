@@ -1142,15 +1142,15 @@ extern "C" void mcs_append_extra_path(const char* msg_log_path,
 extern "C" int  mcs_read_one_stored_msg(const char* path, uint32_t offset,
                                         StoredMsg* m);
 
-// C++ exports whose signatures carry uint32_t: newlib types it as unsigned
-// int on Xtensa (mangled 'j') and as unsigned long on RISC-V ('m'), so the
-// same function has a different linkage name per architecture, and a module
-// built for this CPU imports this CPU's spelling.
-#if defined(__riscv)
-#define U32_MANGLED(xtensa_name, riscv_name) riscv_name
-#else
-#define U32_MANGLED(xtensa_name, riscv_name) xtensa_name
-#endif
+// C++ exports whose signatures carry uint32_t: the toolchain types it as
+// unsigned int (mangled 'j': the Xtensa GCC 8.4.0 of the Arduino 2 builds)
+// or as unsigned long ('m': the IDF 5 toolchains, Xtensa GCC 14.2.0 and
+// RISC-V), so the same function has a different linkage name per toolchain,
+// and a module built with this firmware's toolchain imports its spelling.
+// The name follows the type this build gives uint32_t.
+#include <type_traits>
+#define U32_MANGLED(j_name, m_name) \
+    (std::is_same<uint32_t, unsigned long>::value ? (m_name) : (j_name))
 
 static const elf_symbol_t proto_exports[] = {
     { "memcpy",    (void*)memcpy },
@@ -1676,9 +1676,10 @@ static void rect_canvas_borders(void) {
 // 50-72 ms Core-0 step — Core 0 then stalled ~a full transfer every frame
 // (blitwait ~= 11.5 ms). At 3 it preempts the radio task and, via the mutex's
 // priority inheritance, gets the SPI bus released to it sooner; tied with synth
-// (which is mostly blocked waiting on I2S) keeps audio fed. DMA isn't an option
-// here: the TFT shares one register-level SPI bus with the radio and SD, so
-// TFT_eSPI initDMA() would install the esp-idf driver on it and break them.
+// (which is mostly blocked waiting on I2S) keeps audio fed. The T-Deck's panel
+// writes run without DMA: the panel shares one SPI peripheral with the radio
+// and SD card, whose transfers go through Arduino's SPI, which does not use
+// DMA either (boards/tdeck_lgfx.h).
 // If audio underruns/crackles after this, drop back to 2.
 static TaskHandle_t      s_blit_task = nullptr;
 static SemaphoreHandle_t s_blit_idle = nullptr;   // given when no push in flight
