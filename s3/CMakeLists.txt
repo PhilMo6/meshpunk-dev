@@ -36,7 +36,11 @@ project(meshpunk_s3)
 # WRAPPER_CLASS, BLE_PIN_CODE, BLE_NAME_PREFIX, BLE_DEBUG_LOGGING) are not
 # repeated: the protocol is an ELF module built with its own flags.
 set(MESHPUNK_DEFINITIONS
-    # Arduino's String keeps its buffers in PSRAM (WString.h).
+    # Arduino's String may grow to 3 MB (WString.h CAPACITY_MAX; 65,535
+    # without it), its buffers still from realloc (internal RAM below
+    # CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL, 4096); the audio library's AAC
+    # decoder adds SBR on the S3 (aac_decoder.h); LovyanGFX's miniz allocates
+    # from PSRAM (lgfx_miniz.c).
     "BOARD_HAS_PSRAM=1"
     # Serial = the chip's USB-Serial-JTAG port (HWCDC): HardwareSerial.h and
     # HWCDC.cpp select it when both are 1, the board definitions'

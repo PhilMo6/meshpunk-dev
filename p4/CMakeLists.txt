@@ -27,7 +27,9 @@ project(meshpunk_p4)
 set(MESHPUNK_DEFINITIONS
     # Board select for the per-device backends (src/boards/board_pins.h).
     "BOARD_TDISPLAY_P4"
-    # Arduino's String keeps its buffers in PSRAM (WString.h), as on the S3.
+    # Arduino's String may grow to 3 MB (WString.h CAPACITY_MAX; 65,535
+    # without it), its buffers still from realloc (internal RAM below
+    # CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL, 16384).
     "BOARD_HAS_PSRAM=1"
     # Serial = UART0 (HardwareSerial.h maps Serial to Serial0 when
     # ARDUINO_USB_CDC_ON_BOOT is unset): the board's USB-C data port is a
