@@ -6565,8 +6565,9 @@ void setupLuaVGL() {
     return 1;
   });
 #else
-  // The same compat aliases in a build without the BLE companion (the T-Display
-  // P4): the slot always holds none, so both report false and nothing changes.
+  // The same compat aliases in a build without BLE_COMPANION_ENABLED (every
+  // board's build defines it: platformio.ini, s3/ and p4/CMakeLists.txt): the
+  // slot always holds none, so both report false and nothing changes.
   lua_register(L, "_ble_get_enabled", [](lua_State* L) -> int {
     lua_pushboolean(L, 0);
     return 1;
