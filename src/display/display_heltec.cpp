@@ -1,11 +1,14 @@
 // display_heltec.cpp — Heltec V4 Expansion Kit display backend
 // (contract: display_dev.h).
 //
-// ST7789 240x320 over HSPI (SCK 17 / MOSI 33, no MISO wired), rotation 1 ->
-// 320x240 landscape — the same logical geometry as the T-Deck, so the Lua UI
-// and the 320x240 module video contract carry over unchanged. Panel config
-// comes from the env's USER_SETUP_LOADED build flags (platformio.ini), not a
-// vendored TFT_eSPI Setup file.
+// ST7789 240x320 over HSPI (SCK 16 / MOSI 15, the panel's MISO not wired),
+// rotation 1 -> 320x240 landscape — the same logical geometry as the T-Deck,
+// so the Lua UI and the 320x240 module video contract carry over unchanged.
+// The driver: on the ESP-IDF 5 build (s3/), the LovyanGFX device of
+// boards/heltec_lgfx.h; on the Arduino 2 env, TFT_eSPI configured by the
+// env's USER_SETUP_LOADED build flags (platformio.ini), not a vendored
+// TFT_eSPI Setup file. The panel_* helpers below are the only code that
+// differs.
 //
 // Differences from the T-Deck backend:
 //  - NO scanline tear-sync: the panel's MISO line is not connected to the
@@ -24,17 +27,23 @@
 
 #include <Arduino.h>
 #include <SPI.h>
+#include <esp_idf_version.h>
+#if ESP_IDF_VERSION_MAJOR >= 5
+#include "../boards/heltec_lgfx.h"
+#include "../boards/core1_job.h"
+#else
 #include <TFT_eSPI.h>
+#endif
 
 #include "display_dev.h"
 #include "splash_logo.h"       // generated boot logo bitmap
 #include "../boards/board_pins.h"
-#include "../meshpunk_sync.h"  // SPI_LOCK/SPI_UNLOCK
+#include "../meshpunk_sync.h"  // SPI_LOCK/SPI_UNLOCK, SLog
 
 // The SD slot's bus: HSPI, shared with the panel. Lazily begun because the
-// SD mount runs earlier in setup() than display_dev_init(); TFT_eSPI's own
-// HSPI attach later coexists with this (same pattern as the T-Deck's shared
-// FSPI global).
+// SD mount runs earlier in setup() than display_dev_init(); the panel
+// driver's own attach to HSPI later coexists with this (same pattern as the
+// T-Deck's shared FSPI global).
 SPIClass& board_sd_spi(void) {
   static SPIClass hspi(HSPI);
   static bool begun = false;
@@ -57,12 +66,46 @@ SPIClass& board_sd_spi(void) {
 #define HELTEC_BL_FREQ      44000
 #define HELTEC_BL_RES_BITS  8
 
+#if ESP_IDF_VERSION_MAJOR >= 5
+static HeltecLgfx lcd;
+
+static void lcd_init_job(void* ok) { *(bool*)ok = lcd.init(); }
+
+// lcd.init() registers the SPI3 bus with the ESP-IDF SPI driver, which
+// allocates the bus interrupt on the calling core, so it runs on core 1
+// (board_run_on_core1, boards/core1_job.h).
+static bool panel_begin(void) {
+  bool ok = false;
+  board_run_on_core1(lcd_init_job, &ok);
+  return ok;
+}
+static void panel_rotate(uint8_t r) { lcd.setRotation(r); }
+static void panel_fill_black(void)  { lcd.fillScreen(0); }
+// LV_COLOR_16_SWAP=1: LVGL buffers and the splash bitmap are byte-swapped
+// RGB565, pushed as lgfx::swap565_t, which LovyanGFX sends unconverted.
+static void panel_push(int x, int y, int w, int h, const uint16_t* px) {
+  lcd.pushImage(x, y, w, h, (const lgfx::swap565_t*)px);
+}
+static void panel_sleep(bool sleep) { lcd.getPanel()->setSleep(sleep); }
+#else
 static TFT_eSPI tft;
 
+static bool panel_begin(void)       { tft.begin(); return true; }
+static void panel_rotate(uint8_t r) { tft.setRotation(r); }
+static void panel_fill_black(void)  { tft.fillScreen(TFT_BLACK); }
+static void panel_push(int x, int y, int w, int h, const uint16_t* px) {
+  tft.startWrite();
+  tft.setAddrWindow(x, y, w, h);
+  tft.pushColors((uint16_t*)px, w * h, false);
+  tft.endWrite();
+}
+static void panel_sleep(bool sleep) { tft.writecommand(sleep ? 0x10 : 0x11); }
+#endif
+
 // Orientation state (contract: display_dev.h). This panel's native
-// landscape is TFT_eSPI rotation 1, same as the T-Deck, so the quarter-turn
-// count maps to rotation (1 + o) & 3. Portrait 0/2 is the ST7789's native
-// 240x320 scan order.
+// landscape is rotation 1, same as the T-Deck, so the quarter-turn count
+// maps to rotation (1 + o) & 3. Portrait 0/2 is the ST7789's native 240x320
+// scan order.
 static uint8_t s_orient = 0;
 static bool    s_module_video = false;
 
@@ -70,8 +113,8 @@ static uint8_t eff_orient(void) { return s_module_video ? 0 : s_orient; }
 
 static void apply_rotation(void) {
   SPI_LOCK();
-  tft.setRotation((1 + eff_orient()) & 3);
-  tft.fillScreen(TFT_BLACK);
+  panel_rotate((1 + eff_orient()) & 3);
+  panel_fill_black();
   SPI_UNLOCK();
 }
 
@@ -102,9 +145,19 @@ void display_dev_orient_point(int16_t* x, int16_t* y) {
 }
 
 void display_dev_init(void) {
-  tft.begin();
-  tft.setRotation(1);
-  tft.fillScreen(TFT_BLACK);
+#if ESP_IDF_VERSION_MAJOR >= 5
+  SPI_LOCK();
+  bool ok = panel_begin();
+  panel_rotate(1);
+  panel_fill_black();
+  SPI_UNLOCK();
+  if (ok) SLog.println("[DISPLAY] ST7789 up (SPI3, 40 MHz write)");
+  else    SLog.println("[DISPLAY] FAIL: LovyanGFX init() returned false for the ST7789");
+#else
+  panel_begin();
+  panel_rotate(1);
+  panel_fill_black();
+#endif
 }
 
 // The logo bitmap (splash_logo.h, generated from meshpunk-logo.svg) is
@@ -112,12 +165,9 @@ void display_dev_init(void) {
 // LVGL buffer.
 void display_dev_splash(void) {
   SPI_LOCK();
-  tft.fillScreen(TFT_BLACK);
-  tft.startWrite();
-  tft.setAddrWindow((320 - SPLASH_LOGO_W) / 2, (240 - SPLASH_LOGO_H) / 2,
-                    SPLASH_LOGO_W, SPLASH_LOGO_H);
-  tft.pushColors((uint16_t*)kSplashLogo, SPLASH_LOGO_W * SPLASH_LOGO_H, false);
-  tft.endWrite();
+  panel_fill_black();
+  panel_push((320 - SPLASH_LOGO_W) / 2, (240 - SPLASH_LOGO_H) / 2,
+             SPLASH_LOGO_W, SPLASH_LOGO_H, kSplashLogo);
   SPI_UNLOCK();
 }
 
@@ -129,33 +179,41 @@ int display_dev_height(void) { return (eff_orient() & 1) ? 320 : 240; }
 
 void display_dev_flush_rect(int x, int y, int w, int h, const uint16_t* px) {
   SPI_LOCK();
-  tft.startWrite();
-  tft.setAddrWindow(x, y, w, h);
-  tft.pushColors((uint16_t *)px, w * h, false);
-  tft.endWrite();
+  panel_push(x, y, w, h, px);
   SPI_UNLOCK();
 }
 
 void display_dev_blit(int x, int y, int w, int h, const uint16_t* px) {
   SPI_LOCK();
-  tft.startWrite();
-  tft.setAddrWindow(x, y, w, h);
-  tft.pushColors((uint16_t*)px, w * h, false);
-  tft.endWrite();
+  panel_push(x, y, w, h, px);
   SPI_UNLOCK();
 }
 
 void display_dev_fill_black(void) {
   SPI_LOCK();
+#if ESP_IDF_VERSION_MAJOR >= 5
+  panel_fill_black();
+#else
   tft.startWrite();
   tft.fillScreen(TFT_BLACK);
   tft.endWrite();
+#endif
   SPI_UNLOCK();
 }
 
+// Arduino 3 (the ESP-IDF 5 build) attaches LEDC by pin and picks the channel
+// and a timer of its own (esp32-hal-ledc.c: a timer already running this
+// frequency and resolution, else a free one), so the backlight's 44 kHz
+// timer is not the buzzer's (audio_heltec.cpp). Arduino 2 takes the channel
+// number; channel 1's timer is not channel 2's, the buzzer's.
 void display_dev_backlight_init(void) {
+#if ESP_IDF_VERSION_MAJOR >= 5
+  if (!ledcAttach(HELTEC_TFT_BL_PIN, HELTEC_BL_FREQ, HELTEC_BL_RES_BITS))
+    SLog.println("[DISPLAY] FAIL: LEDC attach for the backlight (GPIO44)");
+#else
   ledcSetup(HELTEC_BL_LEDC_CH, HELTEC_BL_FREQ, HELTEC_BL_RES_BITS);
   ledcAttachPin(HELTEC_TFT_BL_PIN, HELTEC_BL_LEDC_CH);
+#endif
 }
 
 // LEDC PWM has no chip-side state to desync — a plain set is a full reset.
@@ -167,7 +225,7 @@ void display_dev_backlight_reset(uint8_t value) {
 // further commands (ST7789 datasheet minimum).
 void display_dev_sleep(bool sleep) {
   SPI_LOCK();
-  tft.writecommand(sleep ? 0x10 : 0x11);
+  panel_sleep(sleep);
   SPI_UNLOCK();
   delay(sleep ? 5 : 120);
 }
@@ -177,7 +235,11 @@ void display_dev_sleep(bool sleep) {
 void display_dev_brightness(uint8_t value) {
   if (value > 16) value = 16;
   uint32_t duty = ((uint32_t)value * 255u) / 16u;
+#if ESP_IDF_VERSION_MAJOR >= 5
+  ledcWrite(HELTEC_TFT_BL_PIN, duty);
+#else
   ledcWrite(HELTEC_BL_LEDC_CH, duty);
+#endif
 }
 
 #endif // BOARD_HELTEC_V4

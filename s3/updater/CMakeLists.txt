@@ -7,7 +7,7 @@ cmake_minimum_required(VERSION 3.16)
 # main/idf_component.yml installs (the Arduino core and its dependency set);
 # the firmware project's (../main/idf_component.yml) are not part of it.
 if(NOT MESHPUNK_BOARD)
-    message(FATAL_ERROR "MESHPUNK_BOARD is not set (tdeck or wio_l2)")
+    message(FATAL_ERROR "MESHPUNK_BOARD is not set (tdeck, heltec or wio_l2)")
 endif()
 
 # The S3 boards' library wrappers (../components): lovyangfx for the panels
@@ -50,6 +50,8 @@ set(UPDATER_DEFINITIONS
     "ARDUINO_USB_CDC_ON_BOOT=1")
 if(MESHPUNK_BOARD STREQUAL "tdeck")
     list(APPEND UPDATER_DEFINITIONS "BOARD_TDECK")
+elseif(MESHPUNK_BOARD STREQUAL "heltec")
+    list(APPEND UPDATER_DEFINITIONS "BOARD_HELTEC_V4")
 elseif(MESHPUNK_BOARD STREQUAL "wio_l2")
     list(APPEND UPDATER_DEFINITIONS "BOARD_WIO_L2")
 else()

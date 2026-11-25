@@ -19,6 +19,10 @@ set(UPDATER_SRCS
 if(MESHPUNK_BOARD STREQUAL "tdeck")
     # The card on the FSPI bus the panel and the radio share, through lib/SD.
     list(APPEND UPDATER_SRCS "${MESHPUNK_SRC}/storage/sd_spi.cpp")
+elseif(MESHPUNK_BOARD STREQUAL "heltec")
+    # The card on the HSPI bus the panel shares (board_sd_spi() in
+    # main_updater.cpp), through lib/SD.
+    list(APPEND UPDATER_SRCS "${MESHPUNK_SRC}/storage/sd_spi.cpp")
 elseif(MESHPUNK_BOARD STREQUAL "wio_l2")
     # The expander rails, panel reset and LP5814 backlight; the SDMMC card,
     # which sd_wio_l2.cpp mounts on core 1 (core1_job.cpp).

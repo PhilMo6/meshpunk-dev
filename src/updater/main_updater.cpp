@@ -33,7 +33,8 @@
 // WiFi, no BLE, no input. The S3 boards' ESP-IDF 5 builds are the envs of
 // s3/updater/, a project of its own (s3/updater/main/CMakeLists.txt), with
 // the same sources per board; there the T-Deck's panel is the LovyanGFX
-// device of boards/tdeck_lgfx.h.
+// device of boards/tdeck_lgfx.h and the Heltec's that of
+// boards/heltec_lgfx.h.
 //
 // The T-Display P4's env builds this file in an ESP-IDF project of its own,
 // p4/updater/ (p4/updater/main/CMakeLists.txt), with the board layer
@@ -67,6 +68,8 @@
 #include <Fonts/Font16.h>   // widtbl_f16, chrtbl_f16 (the header includes Font16.c)
 #elif defined(BOARD_TDECK) && ESP_IDF_VERSION_MAJOR >= 5
 #include "boards/tdeck_lgfx.h"
+#elif defined(BOARD_HELTEC_V4) && ESP_IDF_VERSION_MAJOR >= 5
+#include "boards/heltec_lgfx.h"
 #else
 #include <TFT_eSPI.h>
 #endif
@@ -94,15 +97,20 @@ static bool     s_sd_mounted = false;
 
 // The main build's panel driver, and its rotation number for the 320 x 240
 // landscape the main firmware uses (rotation 0 on the Wio L2: the
-// offset_rotation in boards/wio_l2_lgfx.h). The T-Deck's ESP-IDF 5 builds
-// use the LovyanGFX device of boards/tdeck_lgfx.h, as that board's IDF 5
-// firmware does (display/display_tdeck.cpp, rotation 1). The T-Display P4
-// has no driver object: its panel backend is display/display_dev.h.
+// offset_rotation in boards/wio_l2_lgfx.h). The T-Deck's and the Heltec's
+// ESP-IDF 5 builds use the LovyanGFX devices of boards/tdeck_lgfx.h and
+// boards/heltec_lgfx.h, as those boards' IDF 5 firmware does
+// (display/display_tdeck.cpp, display/display_heltec.cpp, rotation 1). The
+// T-Display P4 has no driver object: its panel backend is
+// display/display_dev.h.
 #if defined(BOARD_WIO_L2)
 static WioL2Lgfx     tft;
 static const uint8_t kLandscape = 0;
 #elif defined(BOARD_TDECK) && ESP_IDF_VERSION_MAJOR >= 5
 static TDeckLgfx     tft;
+static const uint8_t kLandscape = 1;
+#elif defined(BOARD_HELTEC_V4) && ESP_IDF_VERSION_MAJOR >= 5
+static HeltecLgfx    tft;
 static const uint8_t kLandscape = 1;
 #elif !defined(BOARD_TDISPLAY_P4)
 static TFT_eSPI      tft;
@@ -188,10 +196,17 @@ static void board_init(void) {
   board_sd_spi();
 }
 
+// Arduino 3 (ESP-IDF 5 builds) attaches LEDC by pin and picks the channel
+// itself; Arduino 2 takes the channel number.
 static void board_backlight_on(void) {
+#if ESP_IDF_VERSION_MAJOR >= 5
+  ledcAttach(HELTEC_TFT_BL_PIN, 44000, 8);
+  ledcWrite(HELTEC_TFT_BL_PIN, 255);
+#else
   ledcSetup(HELTEC_BL_LEDC_CH, 44000, 8);
   ledcAttachPin(HELTEC_TFT_BL_PIN, HELTEC_BL_LEDC_CH);
   ledcWrite(HELTEC_BL_LEDC_CH, 255);
+#endif
 }
 
 #elif defined(BOARD_WIO_L2)
