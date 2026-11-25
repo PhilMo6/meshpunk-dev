@@ -122,6 +122,90 @@ apply_btn:onClicked(function()
     end
 end)
 
+-- SD card wear protection. Every number on these rows comes from the
+-- firmware (_storage_get_info); a firmware without the wear fields shows none.
+if storage.wear_bytes then
+    local function with_commas(n)
+        local s = tostring(math.floor(n))
+        local k
+        repeat
+            s, k = s:gsub("^(%d+)(%d%d%d)", "%1,%2")
+        until k == 0
+        return s
+    end
+
+    local wear_on = storage.wear_protect and true or false
+    local wear_btn = content:Button { w = lvgl.PCT(65), h = 30 }
+    local wear_btn_lbl = wear_btn:Label { text = "", align = lvgl.ALIGN.CENTER }
+    local wear_info = content:Label { text = "", w = lvgl.PCT(100), h = 16 }
+    local wear_ram = content:Label { text = "", w = lvgl.PCT(100), h = 16 }
+    local wear_state = content:Label { text = "", w = lvgl.PCT(100), h = 16 }
+    content:Label { text = "Save every (minutes, 1-60):", w = lvgl.PCT(100), h = 16 }
+    local wear_mins = content:Textarea {
+        one_line = true, text = tostring(math.floor(storage.wear_secs / 60)),
+        accepted_chars = "0123456789", w = lvgl.PCT(40), h = 30,
+    }
+    wear_mins:clear_flag(lvgl.FLAG.SCROLLABLE)
+    local wear_save_btn = content:Button { w = lvgl.PCT(30), h = 30 }
+    wear_save_btn:Label { text = "Save", align = lvgl.ALIGN.CENTER }
+
+    local function wear_refresh()
+        wear_btn_lbl.text = (wear_on and "[x]" or "[ ]") .. " SD wear protection"
+        wear_info.text = "Saves at " .. storage.wear_msgs .. " msgs or "
+                         .. math.floor(storage.wear_secs / 60) .. " min"
+        wear_ram.text = "RAM while on: " .. with_commas(storage.wear_bytes) .. " bytes"
+        if wear_on and storage.type ~= "SD" then
+            wear_state.text = "Needs the SD card as storage"
+        elseif wear_on and not storage.wear_active then
+            wear_state.text = "Starts after restart"
+        else
+            wear_state.text = ""
+        end
+    end
+    wear_refresh()
+
+    local function wear_reread()
+        local ok_i, s = pcall(_storage_get_info)
+        if ok_i and s then storage = s end
+    end
+
+    wear_btn:onClicked(function()
+        local was_active = storage.wear_active
+        if not pcall(_storage_set_wear_protect, not wear_on) then
+            status_label.text = "Wear protection: save failed"
+            return
+        end
+        wear_on = not wear_on
+        wear_reread()
+        wear_refresh()
+        if wear_on then
+            if storage.type == "SD" and not storage.wear_active then
+                reboot_prompt.show("SD wear protection starts after restart")
+            end
+        elseif was_active then
+            status_label.text = "Wear protection off: " .. with_commas(storage.wear_bytes)
+                                .. " bytes free"
+        end
+    end)
+
+    wear_save_btn:onClicked(function()
+        local n = tonumber(wear_mins.text)
+        if not n or n < 1 or n > 60 then
+            status_label.text = "Minutes: 1 to 60"
+            return
+        end
+        n = math.floor(n)
+        if not pcall(_storage_set_wear_protect, wear_on, n) then
+            status_label.text = "Wear protection: save failed"
+            return
+        end
+        wear_reread()
+        wear_mins.text = tostring(n)
+        wear_refresh()
+        status_label.text = "Messages and contacts: saved every " .. n .. " min"
+    end)
+end
+
 -- ── Section: Message History ──
 content:Label { text = "-- Message History --", w = lvgl.PCT(100), h = 16 }
 content:Label { text = "Days kept (0 = forever):", w = lvgl.PCT(100), h = 16 }

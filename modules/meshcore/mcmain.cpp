@@ -416,6 +416,16 @@ static bool mc_set_config(const char* key, const char* val) {
         mc_max_tx_dbm = (int8_t)v;
         return true;
     }
+    // SD card wear protection: the host's flush time in seconds while its
+    // write queue runs, 0 otherwise. Contact saves follow it
+    // (PunkMesh::setSdWearSecs). The host sends it at boot and on every change.
+    if (strcmp(key, "sd_wear") == 0) {
+        if (!the_mesh) return false;
+        unsigned long v = strtoul(val, nullptr, 10);
+        if (v > 3600) return false;   // the host clamps to 60..3600
+        the_mesh->setSdWearSecs((uint32_t)v);
+        return true;
+    }
     return false;
 }
 

@@ -17,6 +17,7 @@
 #include <freertos/task.h>
 
 #include "meshpunk_sync.h"
+#include "mesh_store.h"               // mstore::tick
 #include "radio/proto_loader.h"
 #include "radio/ble_proto.h"
 #include "notify.h"
@@ -62,6 +63,10 @@ static void mesh_task_body(void *param) {
     MESH_LOCK();
     lora_proto_loop();
     host_rtc->tick();
+    // The store's pass: a failed write's bell notice, and (SD card wear
+    // protection) at most one queued file written, inside this lock (standby
+    // takes MESH_LOCK before each light sleep).
+    mstore::tick(millis());
     MESH_UNLOCK();
 
     // BLE protocol slot: the selected protocol's tick (companion today).

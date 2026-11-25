@@ -233,6 +233,13 @@ public:
   void loadContacts();
   void saveContacts();                          // full rewrite (removal/clear/bulk)
   void saveOneContact(const ContactInfo& c);    // O(1) in-place single-slot write
+  // SD card wear protection (the host's "sd_wear" config key, seconds):
+  // while it is non-zero, saveOneContact marks the contact's slot instead of
+  // writing it, and loop() writes the marked slots that many seconds after
+  // the first mark. 0 writes the marked slots now and every later save at
+  // once. Call both under MESH_LOCK.
+  void setSdWearSecs(uint32_t secs);
+  void writeDirtyContacts();                    // the marked slots, now
   // Shutdown/reboot: write out everything that persists lazily (contacts,
   // room sync cursors, path history) so a power-off can't lose the deferred
   // tail. Call under MESH_LOCK.
@@ -510,11 +517,19 @@ public:
   // ── Path history persistence ─────────────────────────────────────
   // _path_history (below) feeds the Paths picker; persist it so the picker
   // isn't empty after every reboot. /path_hist.bin = version + record size +
-  // count + raw array dump; ignored on version/size mismatch. Lazy write:
-  // first change arms ~1 min, then at most one write per 10 min (the ring
-  // is dirtied by every RX message, so write-through would wear flash).
+  // count + one record per slot, all MAX_PATH_CONTACTS slots; ignored on
+  // version/size mismatch. Lazy write: first change arms ~1 min, then at
+  // most one write per 10 min (the ring is dirtied by every RX message, so
+  // write-through would wear flash). A save overwrites only the slots that
+  // changed, in place.
   bool _path_hist_dirty = false;
   unsigned long _path_hist_save_at = 0;
+  uint32_t _path_hist_slot_dirty = 0;     // bit i: _path_history[i] changed since the last save
+  // Contact slots waiting for writeDirtyContacts (setSdWearSecs).
+  uint32_t _sd_wear_secs = 0;
+  uint8_t  _contact_dirty[(MAX_CONTACTS + 7) / 8] = {};
+  bool     _contact_dirty_any = false;
+  unsigned long _contact_save_at = 0;
   void loadPathHistory();
   void savePathHistory();
   void markPathHistDirty();

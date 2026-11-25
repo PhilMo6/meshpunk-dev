@@ -71,11 +71,12 @@ typedef spi_flash_mmap_handle_t ota_mmap_handle_t;
 #include "meshpunk_sync.h"       // SLog, sd_spi_take, MESH_LOCK, mesh_task_paused
 #include "usb_manager.h"         // UsbFlashGuard(If), usbdrive_active
 #include "boards/board_pins.h"   // MESHPUNK_BOARD_NAME
-#include "radio/proto_loader.h"  // lora_proto_flush
+#include "radio/proto_loader.h"
 #include "ota_tag.h"
 
 extern bool sd_mounted;        // main.cpp
 extern void sd_spi_release();  // main.cpp
+extern void meshpunk_persist_and_quiesce(const char* why);   // main.cpp
 
 // This image's board tag (ota_tag.h); both verifiers look for it in a
 // candidate image, and _ota_info reports it.
@@ -839,19 +840,9 @@ static int lua_ota_install(lua_State* L) {
   }
   SLog.printf("[OTA] handoff: %s (%u bytes, %s) -> updater, restarting\n", s.path.c_str(),
               (unsigned)s.total, s.tag.c_str());
-  // Same quiesce order as system_shutdown(): flush, stop the mesh task, then
-  // unmount the card so no SD transaction is in flight at the reset.
-  MESH_LOCK();
-  lora_proto_flush();   // pending mesh writes hit disk first
-  MESH_UNLOCK();
-  mesh_task_paused = true;
-  delay(60);   // let an in-flight dispatcher tick finish
-  if (sd_mounted) {
-    sd_spi_take();
-    sd_dev_unmount();
-    sd_mounted = false;
-    sd_spi_release();
-  }
+  // Same quiesce as system_shutdown(): saves, the mesh task stopped, the card
+  // unmounted so no SD transaction is in flight at the reset.
+  meshpunk_persist_and_quiesce("OTA");
   delay(100);
   esp_restart();
   return 0;

@@ -117,7 +117,9 @@ void     prune_mark_due();                 // schedule a sweep (boot / new day)
 void     prune_step(uint32_t now_ts);
 
 // Write paths. Self-lock SD / flash guard. append_channel_message also feeds
-// the daily routing store and flags the retention sweep on a new day.
+// the daily routing store and flags the retention sweep on a new day. A
+// failed write is logged, and the first failure after a good write posts a
+// bell notice.
 void append_channel_message(const char* ch_name, int channel_idx,
                             const char* from, const char* text,
                             uint32_t timestamp, float snr, float rssi,
@@ -135,6 +137,31 @@ void append_dm_message(const char* peer, const char* from, const char* text,
 // O(1) append of one observed extra path to the conversation's .paths sidecar.
 void append_extra_path(const String& msg_log_path, const uint8_t* hash,
                        const ObservedPath& op);
+
+// ── SD card wear protection (the write queue) ─────────────────────────────
+// While it runs, message, route and path records wait in one PSRAM block and
+// each file gets its waiting records in one write: when MSTORE_WEAR_MSGS
+// message records wait, when a file's oldest waiting record is the flush
+// time old, or when a record does not fit. The block is allocated only by
+// the first set_storage() (boot), and only on the SD backend; that call also
+// measures what the block costs the PSRAM heap (wear_bytes). wear_off()
+// writes everything and frees it. Store readers write the files they read
+// first, so every reader sees every record.
+#define MSTORE_WEAR_MSGS 16
+
+void        wear_configure(bool on, uint32_t flush_secs);  // before the first set_storage
+bool        wear_active();            // the block is allocated
+uint32_t    wear_bytes();             // PSRAM the block takes, the heap's own bytes included
+uint32_t    wear_secs();              // the flush time
+void        wear_set_secs(uint32_t flush_secs);   // applies at once
+void        wear_off();               // write everything waiting, free the block
+void        wear_flush_all();         // write everything waiting
+// The mesh task's store pass: call inside its MESH_LOCK tick. Posts the bell
+// notice of a failed write (queued by the write paths, which hold the SD
+// lock), then writes at most one due queue file.
+void        tick(uint32_t now_ms);
+// Bell text when the boot allocation failed, else nullptr.
+const char* wear_boot_notice();
 
 // Unread counters (RAM, name-keyed; survive Lua teardown). NO internal lock —
 // see the contract above.

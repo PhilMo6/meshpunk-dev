@@ -15,9 +15,11 @@ extern "C" {
 }
 #include <esp_heap_caps.h>
 #include <new>
+#include <stdarg.h>
 
 #include "meshpunk_sync.h"   // SLog, sd_spi_take, SPI lock, meshpunk_gps_last_fix
-#include "usb_manager.h"     // UsbFlashGuardIf
+#include "usb_manager.h"     // UsbFlashGuardIf, usbdrive_active
+#include "notify.h"          // notify_post: the bell notice of a failed write
 
 extern void sd_spi_release();
 extern "C" char * emoji_compose(const char * in);
@@ -94,6 +96,36 @@ namespace mstore {
 // 255 characters (the FAT long-name limit) + NUL.
 #define MSTORE_SWEEP_PATH_MAX 304
 
+// ── SD card wear protection: the write queue's block ─────────────────────────
+// One PSRAM block while the setting runs (wear_* in mesh_store.h). The arena
+// holds chunks [file index][length, 2 bytes little-endian][record bytes] in
+// arrival order, so each file's records keep their order.
+#define WB_FILES    16
+#define WB_PATH_MAX 96
+#define WB_ARENA    12288
+enum : uint8_t { WB_MSGLOG = 1, WB_PATHS = 2, WB_ROUTE = 3 };
+
+struct WbFile {
+    char     path[WB_PATH_MAX];
+    fs::FS*  fs;
+    uint32_t first_ms;   // millis() when its oldest waiting record was queued
+    uint16_t bytes;      // its waiting record bytes
+    uint16_t msgs;       // its waiting message records
+    uint8_t  kind;       // WB_MSGLOG / WB_PATHS / WB_ROUTE
+    uint8_t  used;
+    uint8_t  pad[2];
+};
+struct WbBlock {
+    uint16_t used;       // arena bytes in use
+    uint16_t msgs;       // waiting message records, every file
+    uint16_t files;      // table entries in use
+    uint16_t pad;
+    WbFile   file[WB_FILES];
+    uint8_t  arena[WB_ARENA];
+};
+static_assert(sizeof(WbFile) == 112, "WbFile layout");
+static_assert(sizeof(WbBlock) == 14088, "WbBlock layout: 8 + 16 x 112 + 12,288 bytes");
+
 struct MStoreState {
     fs::FS*  storage = nullptr;
     String   prefix;
@@ -116,6 +148,22 @@ struct MStoreState {
     struct Unread { char name[32]; uint16_t count; };
     Unread   unread_ch[MSTORE_UNREAD_CH_SLOTS] = {};
     Unread   unread_dm[MSTORE_UNREAD_DM_SLOTS] = {};
+    // SD card wear protection (wear_* in mesh_store.h). The block and its
+    // table change under the SD lock; tick() reads wb_files, wb_drain and
+    // wb_due_ms without it.
+    WbBlock* wb = nullptr;
+    bool     wb_requested = false;        // the saved choice, for the first set_storage
+    bool     wb_boot_done = false;        // the first set_storage has run
+    volatile bool     wb_drain = false;   // MSTORE_WEAR_MSGS reached: write every file
+    volatile uint16_t wb_files = 0;       // table entries in use
+    volatile uint32_t wb_due_ms = 0;      // millis() when the oldest file is due
+    uint32_t wb_flush_ms = 600000;        // the flush time
+    uint32_t wb_cost = 0;                 // PSRAM the block takes, measured at boot
+    char     wb_notice[96] = {};          // boot allocation failure (bell text)
+    bool     write_failing = false;       // the last store write failed
+    // A failed write's bell notice, posted by tick() outside the SD lock.
+    char     bell[128] = {};
+    volatile bool bell_pending = false;
 };
 
 // Allocated in PSRAM on first touch (setup's set_storage), keeping the state
@@ -277,16 +325,69 @@ void push_path_table(lua_State* L, uint16_t path_len, const uint8_t* path) {
 // Each record is a block of key=value lines terminated by "---".
 // Unknown keys are ignored on load (forward-compatible).
 
+// Where a stored record's bytes go: straight into an open File, or into a
+// memory buffer (the wear-protection queue). The record writers below feed
+// both through the same calls, so both get the same bytes.
+struct RecSink {
+    File*  f    = nullptr;  // non-null: write into this file
+    char*  buf  = nullptr;  // else: write here, up to cap bytes
+    size_t cap  = 0;
+    size_t len  = 0;        // bytes taken so far
+    bool   over = false;    // buf too small: the record is incomplete
+    bool   err  = false;    // the file took fewer bytes than it was given
+
+    void put(const char* s, size_t n) {
+        if (f) {
+            size_t w = f->write((const uint8_t*)s, n);
+            if (w != n) err = true;
+            len += w;
+            return;
+        }
+        if (over) return;
+        if (n > cap - len) { over = true; return; }
+        memcpy(buf + len, s, n);
+        len += n;
+    }
+    void puts(const char* s) { put(s, strlen(s)); }
+    void printf(const char* fmt, ...) {
+        va_list ap;
+        if (f) {
+            // As Print::printf: a 64-byte buffer, a heap one for longer text.
+            char small[64];
+            va_start(ap, fmt);
+            int n = vsnprintf(small, sizeof(small), fmt, ap);
+            va_end(ap);
+            if (n < 0) { err = true; return; }
+            if ((size_t)n < sizeof(small)) { put(small, (size_t)n); return; }
+            char* big = (char*)malloc((size_t)n + 1);
+            if (!big) { err = true; return; }
+            va_start(ap, fmt);
+            vsnprintf(big, (size_t)n + 1, fmt, ap);
+            va_end(ap);
+            put(big, (size_t)n);
+            free(big);
+            return;
+        }
+        if (over) return;
+        size_t room = cap - len;
+        va_start(ap, fmt);
+        int n = vsnprintf(buf + len, room, fmt, ap);
+        va_end(ap);
+        if (n < 0 || (size_t)n >= room) { over = true; return; }
+        len += (size_t)n;
+    }
+};
+
 // Write path hashes as "aa,bb,cc" (no key, no newline). Shared by the path=
 // field, the inline rpath= line, and the .paths sidecar.
-static void write_path_hex(File& f, uint16_t path_len, const uint8_t* path) {
+static void put_path_hex(RecSink& s, uint16_t path_len, const uint8_t* path) {
     uint8_t hash_size = (path_len >> 6) + 1;
     uint8_t hash_count = path_len & 63;
     char hex[9];  // up to 4-byte hashes
     for (int j = 0; j < hash_count && (j + 1) * hash_size <= MSTORE_PATH_MAX; j++) {
-        if (j > 0) f.print(",");
+        if (j > 0) s.puts(",");
         mstore_to_hex(hex, &path[j * hash_size], hash_size);
-        f.print(hex);
+        s.puts(hex);
     }
 }
 
@@ -300,18 +401,18 @@ static String paths_sidecar_for(const String& msg_log_path) {
     return msg_log_path + ".paths";
 }
 
-static void write_path_field(File& f, uint16_t path_len, const uint8_t* path) {
+static void put_path_field(RecSink& s, uint16_t path_len, const uint8_t* path) {
     if ((path_len & 63) == 0) return;
-    f.print("path=");
-    write_path_hex(f, path_len, path);
-    f.print("\n");
+    s.puts("path=");
+    put_path_hex(s, path_len, path);
+    s.puts("\n");
 }
 
-static void write_rpath_line(File& f, uint16_t path_len, const uint8_t* path,
-                             float snr, float rssi, bool is_direct) {
-    f.print("rpath=");
-    write_path_hex(f, path_len, path);
-    f.printf(";%.2f;%.2f;%d\n", snr, rssi, is_direct ? 1 : 0);
+static void put_rpath_line(RecSink& s, uint16_t path_len, const uint8_t* path,
+                           float snr, float rssi, bool is_direct) {
+    s.puts("rpath=");
+    put_path_hex(s, path_len, path);
+    s.printf(";%.2f;%.2f;%d\n", snr, rssi, is_direct ? 1 : 0);
 }
 
 // Buffered line reader: pulls a File in 512-byte blocks instead of one byte at a
@@ -416,54 +517,103 @@ static void trim_msg_text_file(fs::FS* storage, const String& path, int cap) {
     free(buf);
 }
 
+// One message's text record: key=value lines, "---" last. The longest one
+// the fields allow is 1,571 bytes (every float at its largest printed width),
+// so a record always fits an empty queue arena.
+static void put_msg_record(RecSink& s, const StoredMsg& m) {
+    s.printf("ts=%u\n", m.timestamp);          // authoritative (our RX/send clock)
+    if (m.sender_ts) s.printf("sender_ts=%u\n", m.sender_ts);  // sender's claimed clock
+    s.printf("from=%s\n", m.from);
+    if (m.peer[0]) s.printf("peer=%s\n", m.peer);
+    s.printf("text=%s\n", m.text);
+    s.printf("ch=%d\n", (int)m.channel_idx);
+    s.printf("hops=%d\n", (int)m.hops);
+    s.printf("snr=%.2f\n", m.snr);
+    s.printf("rssi=%.2f\n", m.rssi);
+    s.printf("direct=%d\n", (m.flags & 0x01) ? 1 : 0);
+    s.printf("dm=%d\n", (m.flags & 0x02) ? 1 : 0);
+    put_path_field(s, m.path_len, m.path);
+    if (m.has_hash) {
+        char hash_hex[MSTORE_HASH_SIZE * 2 + 1];
+        mstore_to_hex(hash_hex, m.pkt_hash, MSTORE_HASH_SIZE);
+        s.printf("hash=%s\n", hash_hex);
+        put_rpath_line(s, m.path_len, m.path, m.snr, m.rssi,
+                       (m.flags & 0x01) != 0);
+    }
+    if (m.has_pub_key) {
+        char pk_hex[13];
+        mstore_to_hex(pk_hex, m.sender_pub_key, 6);
+        s.printf("pubkey=%s\n", pk_hex);
+    }
+    if (m.has_loc) {
+        s.printf("lat=%.6f\n", m.lat);
+        s.printf("lon=%.6f\n", m.lon);
+    }
+    s.puts("---\n");
+}
+
+static void fill_msg(RecSink& s, const void* ctx) {
+    put_msg_record(s, *(const StoredMsg*)ctx);
+}
+
+// Pushes the File's buffered bytes to the card, compares the size the card
+// then reports with `expect`, and closes the file. Arduino's write() only
+// fills the stdio buffer and close() reports nothing, so this is where a
+// write the card refused shows. flush() syncs the file; the close after it
+// writes nothing more.
+static bool file_finish(File& f, size_t expect) {
+    f.flush();
+    bool ok = ((size_t)f.size() == expect);
+    f.close();
+    return ok;
+}
+
+// Logs a failed store write; the first failure after a good write also
+// queues a bell notice, which tick() posts (the writers hold the SD lock,
+// and notify_post takes the sound mutex). `what` = the file, `bytes` = what
+// was not saved (0 = the file did not open, before the record was formatted).
+static void store_write_result(bool ok, const String& what, size_t bytes) {
+    if (ok) { SS().write_failing = false; return; }
+    if (bytes) SLog.printf("[STORE] FAIL: write to %s, %u bytes not saved\n",
+                           what.c_str(), (unsigned)bytes);
+    else       SLog.printf("[STORE] FAIL: cannot open %s, record not saved\n", what.c_str());
+    if (SS().write_failing) return;
+    SS().write_failing = true;
+    int slash = what.lastIndexOf('/');
+    snprintf(SS().bell, sizeof(SS().bell), "SD card write failed: %s not saved",
+             what.c_str() + (slash >= 0 ? slash + 1 : 0));
+    SS().bell_pending = true;
+}
+
+// The wear-protection queue (defined with the routing store below).
+typedef void (*WbFill)(RecSink& s, const void* ctx);
+static bool wb_put(fs::FS* fs, const String& path, uint8_t kind, bool is_msg,
+                   WbFill fill, const void* ctx);
+
 static void append_msg_text(fs::FS* storage, const String& prefix,
                             const String& fpath, const StoredMsg& m, int cap) {
     if (!storage) return;
     bool is_sd = (storage != &LittleFS);
     UsbFlashGuardIf _g(!is_sd);   // LittleFS backend: internal-flash write
     if (is_sd) sd_spi_take();
-    ensure_messages_dir(storage, prefix);
-
-    // open("a", true) creates on demand — no separate exists() probe. (The old
-    // pre-text binary-format detection is long obsolete and was removed.)
-    size_t fsize = 0;
-    File f = storage->open(fpath.c_str(), "a", true);
-    if (f) {
-        f.printf("ts=%u\n", m.timestamp);          // authoritative (our RX/send clock)
-        if (m.sender_ts) f.printf("sender_ts=%u\n", m.sender_ts);  // sender's claimed clock
-        f.printf("from=%s\n", m.from);
-        if (m.peer[0]) f.printf("peer=%s\n", m.peer);
-        f.printf("text=%s\n", m.text);
-        f.printf("ch=%d\n", (int)m.channel_idx);
-        f.printf("hops=%d\n", (int)m.hops);
-        f.printf("snr=%.2f\n", m.snr);
-        f.printf("rssi=%.2f\n", m.rssi);
-        f.printf("direct=%d\n", (m.flags & 0x01) ? 1 : 0);
-        f.printf("dm=%d\n", (m.flags & 0x02) ? 1 : 0);
-        write_path_field(f, m.path_len, m.path);
-        if (m.has_hash) {
-            char hash_hex[MSTORE_HASH_SIZE * 2 + 1];
-            mstore_to_hex(hash_hex, m.pkt_hash, MSTORE_HASH_SIZE);
-            f.printf("hash=%s\n", hash_hex);
-            write_rpath_line(f, m.path_len, m.path, m.snr, m.rssi,
-                             (m.flags & 0x01) != 0);
+    if (!wb_put(storage, fpath, WB_MSGLOG, true, fill_msg, &m)) {
+        ensure_messages_dir(storage, prefix);
+        // open("a", true) creates on demand — no separate exists() probe.
+        size_t size0 = 0, n = 0;
+        bool ok = false;
+        File f = storage->open(fpath.c_str(), "a", true);
+        if (f) {
+            size0 = f.size();
+            RecSink s;
+            s.f = &f;
+            put_msg_record(s, m);
+            n = s.len;
+            ok = file_finish(f, size0 + n) && !s.err;
         }
-        if (m.has_pub_key) {
-            char pk_hex[13];
-            mstore_to_hex(pk_hex, m.sender_pub_key, 6);
-            f.printf("pubkey=%s\n", pk_hex);
-        }
-        if (m.has_loc) {
-            f.printf("lat=%.6f\n", m.lat);
-            f.printf("lon=%.6f\n", m.lon);
-        }
-        f.print("---\n");
-        fsize = f.size();
-        f.close();
+        store_write_result(ok, fpath, n);
+        // Size-gated backstop. Retention by days is handled separately (pruneStep).
+        if (ok && size0 + n >= MSG_FILE_SAFETY_BYTES) trim_msg_text_file(storage, fpath, cap);
     }
-    // Size-gated backstop, measured from the append handle so the common path
-    // needs no extra open. Retention by days is handled separately (pruneStep).
-    if (fsize >= MSG_FILE_SAFETY_BYTES) trim_msg_text_file(storage, fpath, cap);
     if (is_sd) sd_spi_release();
 }
 
@@ -499,8 +649,25 @@ static void trim_paths_sidecar(fs::FS* storage, const String& spath) {
         SLog.printf("[STORAGE] paths sidecar trim rename failed: %s\n", spath.c_str());
 }
 
+// One .paths line: "<hash_hex> <pathhex>;snr;rssi;direct".
+static void put_path_line(RecSink& s, const uint8_t* hash, const ObservedPath& op) {
+    char hash_hex[MSTORE_HASH_SIZE * 2 + 1];
+    mstore_to_hex(hash_hex, hash, MSTORE_HASH_SIZE);
+    s.puts(hash_hex);
+    s.puts(" ");
+    put_path_hex(s, op.path_len, op.path);
+    s.printf(";%.2f;%.2f;%d\n", op.snr, op.rssi, op.is_direct ? 1 : 0);
+}
+
+struct PathRec { const uint8_t* hash; const ObservedPath* op; };
+
+static void fill_path(RecSink& s, const void* ctx) {
+    const PathRec* p = (const PathRec*)ctx;
+    put_path_line(s, p->hash, *p->op);
+}
+
 // Append one observed path for `hash` to the conversation's .paths sidecar.
-// Self-locks the SD bus; the size backstop is measured from the append handle.
+// Self-locks the SD bus.
 static void append_path_record(fs::FS* storage, const String& msg_log_path,
                                const uint8_t* hash, const ObservedPath& op) {
     if (!storage) return;
@@ -508,19 +675,22 @@ static void append_path_record(fs::FS* storage, const String& msg_log_path,
     UsbFlashGuardIf _g(!is_sd);   // LittleFS backend: internal-flash write
     if (is_sd) sd_spi_take();
     String spath = paths_sidecar_for(msg_log_path);
-    size_t sz = 0;
-    File f = storage->open(spath.c_str(), "a", true);
-    if (f) {
-        char hash_hex[MSTORE_HASH_SIZE * 2 + 1];
-        mstore_to_hex(hash_hex, hash, MSTORE_HASH_SIZE);
-        f.print(hash_hex);
-        f.print(" ");
-        write_path_hex(f, op.path_len, op.path);
-        f.printf(";%.2f;%.2f;%d\n", op.snr, op.rssi, op.is_direct ? 1 : 0);
-        sz = f.size();
-        f.close();
+    PathRec pr = { hash, &op };
+    if (!wb_put(storage, spath, WB_PATHS, false, fill_path, &pr)) {
+        size_t size0 = 0, n = 0;
+        bool ok = false;
+        File f = storage->open(spath.c_str(), "a", true);
+        if (f) {
+            size0 = f.size();
+            RecSink s;
+            s.f = &f;
+            put_path_line(s, hash, op);
+            n = s.len;
+            ok = file_finish(f, size0 + n) && !s.err;
+        }
+        store_write_result(ok, spath, n);
+        if (ok && size0 + n >= PATHS_FILE_SAFETY_BYTES) trim_paths_sidecar(storage, spath);
     }
-    if (sz >= PATHS_FILE_SAFETY_BYTES) trim_paths_sidecar(storage, spath);
     if (is_sd) sd_spi_release();
 }
 
@@ -718,24 +888,14 @@ static int collect_message_logs(fs::FS* storage, const String& prefix,
     return nf;
 }
 
-// Lock-free core: write one routing record (+idx) for `m`. CALLER HOLDS the SD
-// lock. Returns true if this was the first record of a new day file. Shared by
-// the live append path and the one-shot history backfill.
-static bool route_write_record(fs::FS* storage, const String& prefix, const StoredMsg& m) {
-    if (!storage) return false;
-    if (m.timestamp < 86400) return false;   // no valid clock / bad ts — would misbucket
-    if (m.from[0] == '\0') return false;
+#define ROUTE_REC_MAX (2 + 1 + 31 + 4 + 4 + 4 + 2 + 1 + MSTORE_PATH_MAX)
+#define ROUTE_IDX_MAX (1 + 31 + 4)
 
-    char datestr[11];
-    route_date_str(m.timestamp, datestr);
-    String dir = route_dir(prefix);
-    String logpath = dir + "/" + datestr + ".log";
-    String idxpath = dir + "/" + datestr + ".idx";
-
-    if (!storage->exists(dir.c_str())) storage->mkdir(dir.c_str());
-    bool new_day = !storage->exists(logpath.c_str());
-
-    // ── Record body (single write; on-device little-endian) ──
+// The routing record of `m` (layout above, on-device little-endian) into
+// `buf`; returns its length, 0 when m has no valid clock or no sender.
+static int build_route_record(const StoredMsg& m, uint8_t* buf /* ROUTE_REC_MAX */) {
+    if (m.timestamp < 86400) return 0;   // no valid clock / bad ts — would misbucket
+    if (m.from[0] == '\0') return 0;
     uint8_t from_len = strlen(m.from);
     if (from_len > 31) from_len = 31;
     uint8_t path_nbytes = (uint8_t)((m.path_len & 63) * ((m.path_len >> 6) + 1));
@@ -744,7 +904,6 @@ static bool route_write_record(fs::FS* storage, const String& prefix, const Stor
     int32_t lon_e6 = m.has_loc ? (int32_t)(m.lon * 1000000.0 + (m.lon >= 0 ? 0.5 : -0.5)) : 0;
     uint16_t body = (uint16_t)(1 + from_len + 4 + 4 + 4 + 2 + 1 + path_nbytes);
 
-    uint8_t buf[2 + 1 + 31 + 4 + 4 + 4 + 2 + 1 + MSTORE_PATH_MAX];
     int q = 0;
     memcpy(buf + q, &body, 2);            q += 2;
     buf[q++] = from_len;
@@ -755,48 +914,471 @@ static bool route_write_record(fs::FS* storage, const String& prefix, const Stor
     memcpy(buf + q, &m.path_len, 2);      q += 2;
     buf[q++] = path_nbytes;
     if (path_nbytes) { memcpy(buf + q, m.path, path_nbytes); q += path_nbytes; }
+    return q;
+}
+
+// The .idx record {from_len, from, offset} of the routing record `rec`
+// stored at byte `offset` of its day log; returns its length.
+static int build_route_idx(const uint8_t* rec, uint32_t offset,
+                           uint8_t* out /* ROUTE_IDX_MAX */) {
+    uint8_t from_len = rec[2];
+    if (from_len > 31) from_len = 31;
+    int ip = 0;
+    out[ip++] = from_len;
+    memcpy(out + ip, rec + 3, from_len);  ip += from_len;
+    memcpy(out + ip, &offset, 4);         ip += 4;
+    return ip;
+}
+
+// Lock-free core: append one built routing record and its .idx record to the
+// day files of `logpath`. CALLER HOLDS the SD lock. Returns true if this was
+// the first record of a new day file. The .idx record is written only when
+// the .log write succeeded.
+static bool route_write_record(fs::FS* storage, const String& logpath,
+                               const uint8_t* rec, int len) {
+    String dir = logpath.substring(0, logpath.lastIndexOf('/'));
+    String idxpath = logpath.substring(0, logpath.length() - 4) + ".idx";
+    if (!storage->exists(dir.c_str())) storage->mkdir(dir.c_str());
+    bool new_day = !storage->exists(logpath.c_str());
 
     uint32_t offset = 0;
+    bool ok = false;
     File lf = storage->open(logpath.c_str(), "a", true);
     if (lf) {
         offset = lf.size();   // append position = start of this record
-        lf.write(buf, q);
-        lf.close();
+        size_t w = lf.write(rec, len);
+        ok = file_finish(lf, offset + len) && w == (size_t)len;
     }
+    store_write_result(ok, logpath, len);
+    if (!ok) return new_day;
 
-    // Index record: {from_len, from, offset}
-    uint8_t ibuf[1 + 31 + 4];
-    int ip = 0;
-    ibuf[ip++] = from_len;
-    memcpy(ibuf + ip, m.from, from_len);  ip += from_len;
-    memcpy(ibuf + ip, &offset, 4);        ip += 4;
+    uint8_t ibuf[ROUTE_IDX_MAX];
+    int ip = build_route_idx(rec, offset, ibuf);
+    bool iok = false;
     File xf = storage->open(idxpath.c_str(), "a", true);
-    if (xf) { xf.write(ibuf, ip); xf.close(); }
-
+    if (xf) {
+        size_t x0 = xf.size();
+        size_t w = xf.write(ibuf, ip);
+        iok = file_finish(xf, x0 + ip) && w == (size_t)ip;
+    }
+    store_write_result(iok, idxpath, ip);
     return new_day;
+}
+
+struct RouteRec { const uint8_t* rec; int len; };
+
+static void fill_route(RecSink& s, const void* ctx) {
+    const RouteRec* r = (const RouteRec*)ctx;
+    s.put((const char*)r->rec, (size_t)r->len);
 }
 
 // Locking wrapper for the live append path. new_day → caller flags a deferred
 // retention sweep (run off this locked path on the device clock). See pruneStep.
+// A queued record decides new_day when its file is written (wb_write_file).
 static bool append_routing_record(fs::FS* storage, const String& prefix,
                                   const StoredMsg& m) {
     if (!storage) return false;
+    uint8_t rec[ROUTE_REC_MAX];
+    int len = build_route_record(m, rec);
+    if (len == 0) return false;
+    char datestr[11];
+    route_date_str(m.timestamp, datestr);
+    String logpath = route_dir(prefix) + "/" + datestr + ".log";
+
     bool is_sd = (storage != &LittleFS);
     UsbFlashGuardIf _g(!is_sd);   // LittleFS backend: internal-flash write
     if (is_sd) sd_spi_take();
-    bool new_day = route_write_record(storage, prefix, m);
+    bool new_day = false;
+    RouteRec rr = { rec, len };
+    if (!wb_put(storage, logpath, WB_ROUTE, false, fill_route, &rr))
+        new_day = route_write_record(storage, logpath, rec, len);
     if (is_sd) sd_spi_release();
     return new_day;
+}
+
+// ── SD card wear protection: the write queue ────────────────────────────────
+// The block, its table and its arena change only under the SD lock
+// (sd_spi_take). The block exists only on the SD backend.
+
+static inline uint16_t wb_chunk_len(const uint8_t* c) {
+    return (uint16_t)(c[1] | (c[2] << 8));
+}
+
+// For tick()'s unlocked checks: entries in use, and when the oldest is due.
+static void wb_publish(WbBlock* b) {
+    uint32_t now = millis();
+    uint32_t left_min = SS().wb_flush_ms;
+    for (int i = 0; i < WB_FILES; i++) {
+        const WbFile& e = b->file[i];
+        if (!e.used) continue;
+        uint32_t age = now - e.first_ms;
+        uint32_t left = (age >= SS().wb_flush_ms) ? 0 : SS().wb_flush_ms - age;
+        if (left < left_min) left_min = left;
+    }
+    SS().wb_due_ms = now + left_min;
+    SS().wb_files = b->files;
+}
+
+// The entry for (fs, path), created when absent; -1 when every entry is in use.
+static int wb_entry(WbBlock* b, fs::FS* fs, const String& path, uint8_t kind) {
+    int free_i = -1;
+    for (int i = 0; i < WB_FILES; i++) {
+        const WbFile& e = b->file[i];
+        if (e.used) {
+            if (e.fs == fs && path.equals(e.path)) return i;
+        } else if (free_i < 0) {
+            free_i = i;
+        }
+    }
+    if (free_i < 0) return -1;
+    WbFile& e = b->file[free_i];
+    memset(&e, 0, sizeof(e));
+    memcpy(e.path, path.c_str(), path.length() + 1);
+    e.fs = fs;
+    e.kind = kind;
+    e.used = 1;
+    e.first_ms = millis();
+    b->files++;
+    return free_i;
+}
+
+// The entry holding the most waiting bytes; -1 when no entry is in use.
+static int wb_largest(const WbBlock* b) {
+    int best = -1;
+    for (int i = 0; i < WB_FILES; i++) {
+        if (!b->file[i].used) continue;
+        if (best < 0 || b->file[i].bytes > b->file[best].bytes) best = i;
+    }
+    return best;
+}
+
+// Removes entry fi and its chunks; the other chunks keep their order.
+static void wb_drop(WbBlock* b, int fi) {
+    uint16_t rd = 0, wr = 0;
+    while (rd < b->used) {
+        uint16_t sz = 3 + wb_chunk_len(b->arena + rd);
+        if (b->arena[rd] != fi) {
+            if (wr != rd) memmove(b->arena + wr, b->arena + rd, sz);
+            wr += sz;
+        }
+        rd += sz;
+    }
+    b->used = wr;
+    b->msgs -= b->file[fi].msgs;
+    memset(&b->file[fi], 0, sizeof(WbFile));
+    b->files--;
+    if (b->files == 0) SS().wb_drain = false;
+    wb_publish(b);
+}
+
+// Writes entry fi's waiting records to its file (one open, one sync), then
+// drops them from the queue, written or not. A route log's .idx records are
+// made from its records here. The 768 KB / 256 KB size backstops run only
+// when `backstops` is set.
+static void wb_write_file(WbBlock* b, int fi, bool backstops) {
+    const WbFile& e = b->file[fi];
+    fs::FS* fs = e.fs;
+    const String path(e.path);
+    const uint8_t kind = e.kind;
+    const size_t waiting = e.bytes;
+
+    if (kind == WB_ROUTE) {
+        String dir = path.substring(0, path.lastIndexOf('/'));
+        if (!fs->exists(dir.c_str())) fs->mkdir(dir.c_str());
+        if (!fs->exists(path.c_str())) SS().prune_due = true;   // first record of a new day file
+    } else {
+        ensure_messages_dir(fs, SS().prefix);
+    }
+
+    size_t size0 = 0, done = 0;
+    int recs = 0;
+    bool ok = false;
+    File f = fs->open(path.c_str(), "a", true);
+    if (f) {
+        size0 = f.size();
+        bool wrote_all = true;
+        for (uint16_t p = 0; p < b->used; p += 3 + wb_chunk_len(b->arena + p)) {
+            const uint8_t* c = b->arena + p;
+            if (c[0] != fi) continue;
+            uint16_t n = wb_chunk_len(c);
+            if (f.write(c + 3, n) != n) wrote_all = false;
+            done += n;
+            recs++;
+        }
+        ok = file_finish(f, size0 + done) && wrote_all;
+    }
+    store_write_result(ok, path, waiting);
+
+    if (ok && kind == WB_ROUTE) {
+        String idx = path.substring(0, path.length() - 4) + ".idx";
+        size_t x0 = 0, idone = 0;
+        bool iok = false;
+        File xf = fs->open(idx.c_str(), "a", true);
+        if (xf) {
+            x0 = xf.size();
+            bool wrote_all = true;
+            uint32_t off = (uint32_t)size0;
+            for (uint16_t p = 0; p < b->used; p += 3 + wb_chunk_len(b->arena + p)) {
+                const uint8_t* c = b->arena + p;
+                if (c[0] != fi) continue;
+                uint8_t ib[ROUTE_IDX_MAX];
+                int il = build_route_idx(c + 3, off, ib);
+                if (xf.write(ib, il) != (size_t)il) wrote_all = false;
+                idone += il;
+                off += wb_chunk_len(c);
+            }
+            iok = file_finish(xf, x0 + idone) && wrote_all;
+        }
+        store_write_result(iok, idx, idone);
+    }
+
+    if (ok) {
+        SLog.printf("[STORE] saved %d record%s, %u B: %s\n", recs, recs == 1 ? "" : "s",
+                    (unsigned)done, path.c_str());
+        if (backstops) {
+            if (kind == WB_MSGLOG && size0 + done >= MSG_FILE_SAFETY_BYTES)
+                trim_msg_text_file(fs, path, SS().max_messages);
+            else if (kind == WB_PATHS && size0 + done >= PATHS_FILE_SAFETY_BYTES)
+                trim_paths_sidecar(fs, path);
+        }
+    }
+    wb_drop(b, fi);
+}
+
+// Queues one record for `path`. Returns false when the queue does not run,
+// and the caller writes the record now. Caller holds the SD lock. When the
+// record does not fit, or every entry is in use, the file holding the most
+// bytes is written first, here.
+static bool wb_put(fs::FS* fs, const String& path, uint8_t kind, bool is_msg,
+                   WbFill fill, const void* ctx) {
+    WbBlock* b = SS().wb;
+    if (!b || fs == &LittleFS) return false;
+    if (path.length() >= WB_PATH_MAX) {
+        SLog.printf("[STORE] FAIL: path longer than the write queue holds, written now: %s\n",
+                    path.c_str());
+        return false;
+    }
+    for (;;) {
+        int fi = wb_entry(b, fs, path, kind);
+        if (fi >= 0) {
+            WbFile& e = b->file[fi];
+            size_t room = WB_ARENA - b->used;
+            if (room > 3) {
+                RecSink s;
+                s.buf = (char*)(b->arena + b->used + 3);
+                s.cap = room - 3;
+                fill(s, ctx);
+                if (!s.over) {
+                    uint8_t* c = b->arena + b->used;
+                    c[0] = (uint8_t)fi;
+                    c[1] = (uint8_t)(s.len & 0xFF);
+                    c[2] = (uint8_t)(s.len >> 8);
+                    b->used += 3 + s.len;
+                    if (e.bytes == 0) e.first_ms = millis();
+                    e.bytes += s.len;
+                    if (is_msg) {
+                        e.msgs++;
+                        b->msgs++;
+                        if (b->msgs >= MSTORE_WEAR_MSGS) SS().wb_drain = true;
+                    }
+                    wb_publish(b);
+                    return true;
+                }
+            }
+            if (e.bytes == 0) {   // the entry was made for this record
+                memset(&e, 0, sizeof(WbFile));
+                b->files--;
+            }
+        }
+        int big = wb_largest(b);
+        if (big < 0) {
+            // Only an empty arena is left, and every record fits that
+            // (put_msg_record: at most 1,571 bytes of WB_ARENA).
+            SLog.printf("[STORE] FAIL: record does not fit the empty write queue, written now: %s\n",
+                        path.c_str());
+            wb_publish(b);
+            return false;
+        }
+        wb_write_file(b, big, true);
+    }
+}
+
+// Writes the waiting records of `path`, for a reader that is about to read
+// it. No backstops. Takes the SD lock.
+static void wb_flush_path(fs::FS* fs, const String& path) {
+    if (!SS().wb || usbdrive_active()) return;
+    sd_spi_take();
+    WbBlock* b = SS().wb;
+    if (b) {
+        for (int i = 0; i < WB_FILES; i++) {
+            const WbFile& e = b->file[i];
+            if (e.used && e.fs == fs && path.equals(e.path)) {
+                wb_write_file(b, i, false);
+                break;
+            }
+        }
+    }
+    sd_spi_release();
+}
+
+// Writes every waiting file of one kind (readers that list or scan a whole
+// folder). No backstops. Takes the SD lock.
+static void wb_flush_kind(uint8_t kind) {
+    if (!SS().wb || usbdrive_active()) return;
+    sd_spi_take();
+    WbBlock* b = SS().wb;
+    if (b) {
+        for (int i = 0; i < WB_FILES; i++)
+            if (b->file[i].used && b->file[i].kind == kind) wb_write_file(b, i, false);
+    }
+    sd_spi_release();
+}
+
+// The first set_storage (boot) measures what the block costs the PSRAM heap:
+// the heap's free count before and after allocating it, so the heap's own
+// bytes for the block (heap poisoning, block header) are included. It keeps
+// the block when the saved choice is on and the store is on the SD card, and
+// frees it at once otherwise, so the cost is known before the setting is on.
+// setup() makes this call before it starts the mesh and GPS tasks, BLE, WiFi,
+// sound and the Lua session.
+static void wb_boot_alloc(fs::FS* fs) {
+    if (SS().wb_boot_done) return;
+    SS().wb_boot_done = true;
+    bool keep = SS().wb_requested && fs != &LittleFS;
+    if (SS().wb_requested && !keep)
+        SLog.println("[STORE] SD wear protection: the store is on the internal drive, not started");
+    size_t free_before = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    WbBlock* b = (WbBlock*)heap_caps_malloc(sizeof(WbBlock), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!b) {
+        if (keep) {
+            snprintf(SS().wb_notice, sizeof(SS().wb_notice),
+                     "SD wear protection is not running: no memory for its %u-byte block",
+                     (unsigned)sizeof(WbBlock));
+            SLog.printf("[STORE] FAIL: %s\n", SS().wb_notice);
+        } else {
+            SLog.printf("[STORE] FAIL: no PSRAM for the %u-byte SD wear protection block; its cost is not measured\n",
+                        (unsigned)sizeof(WbBlock));
+        }
+        return;
+    }
+    SS().wb_cost = (uint32_t)(free_before - heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    if (!keep) {
+        heap_caps_free(b);
+        SLog.printf("[STORE] SD wear protection off; on, it takes %u bytes of PSRAM\n",
+                    (unsigned)SS().wb_cost);
+        return;
+    }
+    memset(b, 0, sizeof(*b));
+    SS().wb = b;
+    SLog.printf("[STORE] SD wear protection on: %u bytes of PSRAM (a %u-byte block) at %p; a file is written at %d waiting messages or after %lu s\n",
+                (unsigned)SS().wb_cost, (unsigned)sizeof(WbBlock), (void*)b, MSTORE_WEAR_MSGS,
+                (unsigned long)(SS().wb_flush_ms / 1000));
+}
+
+static uint32_t wear_clamp_ms(uint32_t secs) {
+    if (secs < 60) secs = 60;
+    if (secs > 3600) secs = 3600;
+    return secs * 1000;
+}
+
+void wear_configure(bool on, uint32_t flush_secs) {
+    SS().wb_requested = on;
+    SS().wb_flush_ms = wear_clamp_ms(flush_secs);
+}
+
+bool        wear_active()      { return SS().wb != nullptr; }
+uint32_t    wear_bytes()       { return SS().wb_cost; }
+uint32_t    wear_secs()        { return SS().wb_flush_ms / 1000; }
+const char* wear_boot_notice() { return SS().wb_notice[0] ? SS().wb_notice : nullptr; }
+
+void wear_set_secs(uint32_t flush_secs) {
+    sd_spi_take();
+    SS().wb_flush_ms = wear_clamp_ms(flush_secs);
+    if (SS().wb) wb_publish(SS().wb);
+    sd_spi_release();
+}
+
+void wear_flush_all() {
+    if (!SS().wb || usbdrive_active()) return;
+    // One file per lock hold, so the bus is free between files.
+    for (;;) {
+        sd_spi_take();
+        WbBlock* b = SS().wb;
+        int fi = b ? wb_largest(b) : -1;
+        if (fi >= 0) wb_write_file(b, fi, false);
+        else SS().wb_drain = false;
+        sd_spi_release();
+        if (fi < 0) break;
+    }
+}
+
+void wear_off() {
+    if (!SS().wb) return;
+    wear_flush_all();
+    sd_spi_take();
+    WbBlock* b = SS().wb;
+    if (b) {
+        // Records queued since the pass above.
+        for (int i = 0; i < WB_FILES; i++)
+            if (b->file[i].used) wb_write_file(b, i, false);
+    }
+    SS().wb = nullptr;
+    SS().wb_files = 0;
+    SS().wb_drain = false;
+    sd_spi_release();
+    if (b) {
+        heap_caps_free(b);
+        SLog.printf("[STORE] SD wear protection off: %u bytes freed\n", (unsigned)SS().wb_cost);
+    }
+}
+
+void tick(uint32_t now_ms) {
+    if (SS().bell_pending) {
+        char msg[sizeof(SS().bell)];
+        sd_spi_take();
+        memcpy(msg, SS().bell, sizeof(msg));
+        SS().bell_pending = false;
+        sd_spi_release();
+        notify_post(msg);
+    }
+    if (!SS().wb_files) return;
+    if (!SS().wb_drain && (int32_t)(now_ms - SS().wb_due_ms) < 0) return;
+    if (usbdrive_active()) return;
+    sd_spi_take();
+    WbBlock* b = SS().wb;
+    if (b && b->files) {
+        int fi = -1;
+        if (SS().wb_drain) {
+            fi = wb_largest(b);
+        } else {
+            uint32_t now = millis();
+            uint32_t oldest = 0;
+            for (int i = 0; i < WB_FILES; i++) {
+                const WbFile& e = b->file[i];
+                if (!e.used) continue;
+                uint32_t age = now - e.first_ms;
+                if (age >= SS().wb_flush_ms && (fi < 0 || age > oldest)) { fi = i; oldest = age; }
+            }
+        }
+        if (fi >= 0) wb_write_file(b, fi, true);
+        else wb_publish(b);
+        if (b->files == 0) SS().wb_drain = false;
+    }
+    sd_spi_release();
 }
 
 // ── Backend + accessors ──────────────────────────────────────────────────────
 
 void set_storage(fs::FS* fs, const char* pfx) {
+    // A switch to the other backend writes the queue's records to the old
+    // one first and stops the queue; only the first call (boot) starts it.
+    if (SS().wb && fs != SS().storage) wear_off();
     SS().storage = fs;
     SS().prefix = String(pfx);
     SLog.printf("[STORAGE] Set to %s, prefix=\"%s\"\n",
         (fs == &LittleFS) ? "LittleFS" : "SD", pfx);
     recover_tmp_files(SS().storage, messages_dir(SS().prefix));
+    wb_boot_alloc(fs);
 }
 fs::FS*       storage() { return SS().storage; }
 const String& prefix()  { return SS().prefix; }
@@ -964,6 +1546,7 @@ int push_routing_query(lua_State* L, const char* sender,
     lua_newtable(L);
     if (!SS().storage) return 1;
     bool is_sd = (SS().storage != &LittleFS);
+    wb_flush_kind(WB_ROUTE);   // queued route records reach the day files first
 
     char want[32] = {0};
     bool filter_sender = sender && sender[0];
@@ -1069,6 +1652,7 @@ int push_routing_senders(lua_State* L, const char* query, int max) {
         return 1;
     }
     bool is_sd = (SS().storage != &LittleFS);
+    wb_flush_kind(WB_ROUTE);   // queued route records reach the day files first
 
     char want[32] = {0};
     bool filter = query && query[0];
@@ -1186,8 +1770,9 @@ void prune_step(uint32_t now_ts) {
         // Same lock order as above: MESH_LOCK first, flash guard second.
         UsbFlashGuardIf _g(!is_sd);   // LittleFS backend: rewrite writes flash
         if (is_sd) sd_spi_take();
-        prune_msg_file_by_age(SS().storage, String(SS().sweep_files[SS().sweep_idx]),
-                              SS().sweep_cutoff);
+        String path(SS().sweep_files[SS().sweep_idx]);
+        wb_flush_path(SS().storage, path);   // the rewrite starts from every record
+        prune_msg_file_by_age(SS().storage, path, SS().sweep_cutoff);
         if (is_sd) sd_spi_release();
     }
     MESH_UNLOCK();
@@ -1356,6 +1941,8 @@ static int read_msg_text_file(lua_State* L, fs::FS* storage, const String& fpath
     int msgs_idx = lua_gettop(L);
     if (!storage) return 1;
     bool is_sd = (storage != &LittleFS);
+    wb_flush_path(storage, fpath);                      // queued records first
+    wb_flush_path(storage, paths_sidecar_for(fpath));
     if (is_sd) sd_spi_take();
     if (!storage->exists(fpath.c_str())) {
         if (is_sd) sd_spi_release();
@@ -1514,6 +2101,7 @@ int push_dm_thread_names(lua_State* L) {
     if (!SS().storage) return 1;
 
     bool is_sd = (SS().storage != &LittleFS);
+    wb_flush_kind(WB_MSGLOG);   // a thread whose records all wait gets its file
     if (is_sd) sd_spi_take();
 
     String dir = messages_dir(SS().prefix);
@@ -1652,6 +2240,7 @@ int push_msg_summaries(lua_State* L, const MStoreChanRef* chans, int nch) {
 
     // ── Phase A: file I/O only, no Lua calls ──
     bool is_sd = (SS().storage != &LittleFS);
+    wb_flush_kind(WB_MSGLOG);   // every conversation's queued records first
     if (is_sd) sd_spi_take();
 
     StoredMsg last;
@@ -1738,6 +2327,7 @@ int push_msg_summaries(lua_State* L, const MStoreChanRef* chans, int nch) {
 int enumerate_message_files(MsgFileInfo* out, int max_paths) {
     if (!SS().storage || max_paths <= 0) return 0;
     bool is_sd = (SS().storage != &LittleFS);
+    wb_flush_kind(WB_MSGLOG);   // the sizes include every queued record
     if (is_sd) sd_spi_take();
 
     String dir = messages_dir(SS().prefix);
@@ -1824,6 +2414,7 @@ int read_one_stored_msg(fs::FS* storage, const char* path,
                                size_t offset, StoredMsg& m) {
     if (!storage) return -1;
     bool is_sd = (storage != &LittleFS);
+    wb_flush_path(storage, String(path));   // queued records first
     if (is_sd) sd_spi_take();
 
     File f = storage->open(path, "r");
@@ -1848,6 +2439,7 @@ int read_one_stored_msg(fs::FS* storage, const char* path,
 int read_all_stored_msgs(const char* path, StoredMsg* out, int max_count) {
     if (!SS().storage || max_count <= 0) return 0;
     bool is_sd = (SS().storage != &LittleFS);
+    wb_flush_path(SS().storage, String(path));   // queued records first
     if (is_sd) sd_spi_take();
 
     File f = SS().storage->open(path, "r");
@@ -1908,6 +2500,7 @@ int read_stored_msgs_from(const char* path, uint32_t start_offset,
     *file_size = 0;
     if (!SS().storage || max_count <= 0) return 0;
     bool is_sd = (SS().storage != &LittleFS);
+    wb_flush_path(SS().storage, String(path));   // queued records first
     if (is_sd) sd_spi_take();
 
     File f = SS().storage->open(path, "r");
@@ -2003,6 +2596,7 @@ static uint32_t skip_records(File& f, bool is_sd, uint32_t from, int skip) {
 uint32_t offset_of_newest_records(const char* path, uint32_t start_offset, int n) {
     if (!SS().storage || n < 1) return start_offset;
     bool is_sd = (SS().storage != &LittleFS);
+    wb_flush_path(SS().storage, String(path));   // queued records first
     if (is_sd) sd_spi_take();
 
     uint32_t res = start_offset;
@@ -2110,6 +2704,7 @@ static int read_chat_page(lua_State* L, fs::FS* storage, const String& fpath,
 
     if (storage) {
         bool is_sd = (storage != &LittleFS);
+        wb_flush_path(storage, fpath);   // queued records first
         if (is_sd) sd_spi_take();
         if (storage->exists(fpath.c_str())) {
             File f = storage->open(fpath.c_str(), "r");
@@ -2180,6 +2775,8 @@ int lookup_persisted_paths(lua_State* L, const char* hash_hex,
     }
 
     bool is_sd = (SS().storage != &LittleFS);
+    wb_flush_path(SS().storage, fpath);                      // queued records first
+    wb_flush_path(SS().storage, paths_sidecar_for(fpath));
     if (is_sd) sd_spi_take();
 
     int rpath_idx = 1;

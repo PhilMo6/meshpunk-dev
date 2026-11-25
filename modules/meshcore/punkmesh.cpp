@@ -549,6 +549,9 @@ void PunkMesh::flushForShutdown()
 void PunkMesh::saveContacts()
 {
     contacts_generation++;  // invalidate the Lua-side contacts cache
+    // Every slot is written below, the marked ones too.
+    memset(_contact_dirty, 0, sizeof(_contact_dirty));
+    _contact_dirty_any = false;
 
     bool is_sd = (_storage != &LittleFS);
     UsbFlashGuardIf _g(!is_sd);   // LittleFS backend: internal-flash write
@@ -595,6 +598,15 @@ void PunkMesh::saveOneContact(const ContactInfo& c)
     }
     if (idx < 0) { saveContacts(); return; }
 
+    if (_sd_wear_secs) {
+        _contact_dirty[idx >> 3] |= (uint8_t)(1u << (idx & 7));
+        if (!_contact_dirty_any) {
+            _contact_dirty_any = true;
+            _contact_save_at = futureMillis(_sd_wear_secs * 1000UL);
+        }
+        return;
+    }
+
     bool is_sd = (_storage != &LittleFS);
     UsbFlashGuardIf _g(!is_sd);   // LittleFS backend: internal-flash write
     if (is_sd) sd_spi_take();
@@ -607,6 +619,58 @@ void PunkMesh::saveOneContact(const ContactInfo& c)
     f.write(rec, CONTACT_REC);
     f.close();
     if (is_sd) sd_spi_release();
+}
+
+void PunkMesh::setSdWearSecs(uint32_t secs)
+{
+    _sd_wear_secs = secs;
+    if (secs == 0) writeDirtyContacts();
+    else if (_contact_dirty_any) _contact_save_at = futureMillis(secs * 1000UL);
+}
+
+// The marked slots in one "r+" session, each from the live table (file slot
+// i == contacts[i]). A slot at or past the file's end extends the file; every
+// slot between the old end and the last marked one is written too, so the
+// file never gets a gap.
+void PunkMesh::writeDirtyContacts()
+{
+    if (!_contact_dirty_any) return;
+    _contact_dirty_any = false;
+
+    bool is_sd = (_storage != &LittleFS);
+    UsbFlashGuardIf _g(!is_sd);   // LittleFS backend: internal-flash write
+    if (is_sd) sd_spi_take();
+    String path = storagePath(_storage_prefix, "/contacts.bin");
+    File f = _storage->open(path.c_str(), "r+");
+    if (!f) { if (is_sd) sd_spi_release(); saveContacts(); return; }  // no file yet
+
+    int n = getNumContacts();
+    int on_file = (int)(f.size() / CONTACT_REC);
+    int last = -1;
+    for (int i = 0; i < n; i++)
+        if (_contact_dirty[i >> 3] & (1u << (i & 7))) last = i;
+
+    uint8_t rec[CONTACT_REC];
+    int written = 0;
+    for (int i = 0; i <= last; i++) {
+        bool marked = (_contact_dirty[i >> 3] & (1u << (i & 7))) != 0;
+        if (!marked && i < on_file) continue;
+        ContactInfo c;
+        if (!getContactByIdx(i, c)) break;
+        serialize_contact(c, rec);
+        f.seek((uint32_t)i * CONTACT_REC);
+        if (f.write(rec, CONTACT_REC) != CONTACT_REC)
+            SLog.printf("[STORAGE] FAIL: contacts.bin slot %d not written\n", i);
+        if (is_sd && ++written % 50 == 0) {
+            sd_spi_release();
+            vTaskDelay(1);
+            sd_spi_take();
+        }
+    }
+    f.close();
+    memset(_contact_dirty, 0, sizeof(_contact_dirty));
+    if (is_sd) sd_spi_release();
+    SLog.printf("[STORAGE] contacts.bin: %d slot(s) written\n", written);
 }
 
 // ── Room sync_since sidecar ──────────────────────────────────────────
@@ -758,31 +822,70 @@ void PunkMesh::loadPathHistory()
     if (is_sd) sd_spi_release();
 }
 
+// The file always holds every slot: 4 + MAX_PATH_CONTACTS records. A save
+// overwrites the changed slots in place ("r+"), and the header only when the
+// count changed, so the file keeps its clusters (no FAT or FSInfo write). A
+// file of another size, version or record size is rewritten whole with "w",
+// slots past the count as zeros.
+static const uint32_t PATH_HIST_FILE_BYTES = 4 + MAX_PATH_CONTACTS * sizeof(ContactPathHistory);
+
 void PunkMesh::savePathHistory()
 {
     bool is_sd = (_storage != &LittleFS);
     UsbFlashGuardIf _g(!is_sd);   // LittleFS backend: internal-flash write
     if (is_sd) sd_spi_take();
 
+    uint8_t hdr[4];
+    hdr[0] = PATH_HIST_VER;
+    uint16_t rec_size = sizeof(ContactPathHistory);
+    memcpy(&hdr[1], &rec_size, 2);
+    hdr[3] = (uint8_t)_path_history_count;
+
     String path = storagePath(_storage_prefix, "/path_hist.bin");
-    File file = _storage->open(path.c_str(), "w", true);
+    File file = _storage->open(path.c_str(), "r+");
+    bool in_place = false;
+    uint8_t old[4] = {0};
+    if (file && (uint32_t)file.size() == PATH_HIST_FILE_BYTES)
+        in_place = file.read(old, 4) == 4 && memcmp(old, hdr, 3) == 0;
+    uint32_t slots = _path_hist_slot_dirty;
+    bool write_hdr = !in_place || old[3] != hdr[3];
+    if (!in_place) {
+        if (file) file.close();
+        file = _storage->open(path.c_str(), "w", true);
+        slots = 0xFFFFFFFFu;   // every slot
+    }
     if (file) {
-        uint8_t ver = PATH_HIST_VER;
-        uint16_t rec_size = sizeof(ContactPathHistory);
-        uint8_t count = (uint8_t)_path_history_count;
-        file.write(&ver, 1);
-        file.write((uint8_t*)&rec_size, 2);
-        file.write(&count, 1);
-        for (int i = 0; i < _path_history_count; i++) {
-            file.write((uint8_t*)&_path_history[i], sizeof(ContactPathHistory));
-            if (is_sd && (i + 1) % 8 == 0) {
-                file.flush();
+        bool ok = true;
+        if (write_hdr) {
+            file.seek(0);
+            ok = file.write(hdr, 4) == 4;
+        }
+        static const uint8_t zeros[64] = {0};
+        int done = 0;
+        for (int i = 0; i < MAX_PATH_CONTACTS; i++) {
+            if (!(slots & (1u << i))) continue;
+            file.seek(4 + (uint32_t)i * sizeof(ContactPathHistory));
+            if (i < _path_history_count) {
+                if (file.write((const uint8_t*)&_path_history[i], sizeof(ContactPathHistory))
+                        != sizeof(ContactPathHistory)) ok = false;
+            } else {
+                for (size_t left = sizeof(ContactPathHistory); left > 0; ) {
+                    size_t n = left < sizeof(zeros) ? left : sizeof(zeros);
+                    if (file.write(zeros, n) != n) ok = false;
+                    left -= n;
+                }
+            }
+            if (is_sd && ++done % 8 == 0) {
                 sd_spi_release();
                 vTaskDelay(1);
                 sd_spi_take();
             }
         }
         file.close();
+        _path_hist_slot_dirty = 0;
+        if (!ok) SLog.println("[STORAGE] FAIL: path_hist.bin write incomplete");
+    } else {
+        SLog.printf("[STORAGE] FAIL: cannot open %s\n", path.c_str());
     }
 
     if (is_sd) sd_spi_release();
@@ -2833,12 +2936,20 @@ static bool paths_equal(uint16_t a_len, const uint8_t* a_path,
     return memcmp(a_path, b_path, byte_len) == 0;
 }
 
+// Every change to a slot goes through this function (recordPath,
+// recordPathSuccess, recordPathFailure), so the slot it returns is marked for
+// the next savePathHistory.
+static_assert(MAX_PATH_CONTACTS <= 32, "_path_hist_slot_dirty holds one bit per slot");
+
 ContactPathHistory* PunkMesh::findOrCreatePathHistory(const uint8_t* pub_key) {
     for (int i = 0; i < _path_history_count; i++) {
-        if (memcmp(_path_history[i].pub_key, pub_key, PUB_KEY_SIZE) == 0)
+        if (memcmp(_path_history[i].pub_key, pub_key, PUB_KEY_SIZE) == 0) {
+            _path_hist_slot_dirty |= (1u << i);
             return &_path_history[i];
+        }
     }
     if (_path_history_count < MAX_PATH_CONTACTS) {
+        _path_hist_slot_dirty |= (1u << _path_history_count);
         ContactPathHistory* h = &_path_history[_path_history_count++];
         memset(h, 0, sizeof(*h));
         memcpy(h->pub_key, pub_key, PUB_KEY_SIZE);
@@ -2855,6 +2966,7 @@ ContactPathHistory* PunkMesh::findOrCreatePathHistory(const uint8_t* pub_key) {
             }
         }
     }
+    _path_hist_slot_dirty |= (1u << oldest_idx);
     ContactPathHistory* h = &_path_history[oldest_idx];
     memset(h, 0, sizeof(*h));
     memcpy(h->pub_key, pub_key, PUB_KEY_SIZE);
@@ -4138,6 +4250,9 @@ void PunkMesh::loop()
         _path_hist_save_at = futureMillis(600000);  // ≥10 min between writes
         savePathHistory();
     }
+
+    // SD card wear protection: contact slots marked by saveOneContact.
+    if (_contact_dirty_any && millisHasNowPassed(_contact_save_at)) writeDirtyContacts();
 
     int len = strlen(command);
     while (Serial.available() && len < sizeof(command) - 1)

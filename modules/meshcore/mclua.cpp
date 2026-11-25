@@ -1764,6 +1764,12 @@ static int lua_map_nodes(lua_State *L) {
   int out = 0;
 
   if (strcmp(proto, "meshcore") == 0) {
+    // Contact slots waiting under SD card wear protection reach the file first.
+    if (the_mesh) {
+      MESH_LOCK();
+      the_mesh->writeDirtyContacts();
+      MESH_UNLOCK();
+    }
     // pubkey32 | name32 | type1 flags1 plen1 | path64 | advert u32 |
     // lat i32 | lon i32  (see serialize_contact in punkmesh.cpp)
     struct Rec { uint64_t k; char name[32]; int32_t lat; int32_t lon; uint32_t ts; };

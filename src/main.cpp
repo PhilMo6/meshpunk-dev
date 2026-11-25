@@ -315,6 +315,10 @@ static uint8_t display_orientation = 0;
 static uint16_t screen_timeout_secs  = 60;  // 0 = never, persisted
 static uint16_t kbd_timeout_secs     = 55;  // 0 = never, persisted
 static uint16_t msg_retain_days      = 30;  // days of message/routing history (0 = unlimited)
+// SD card wear protection (mesh_store.h wear_*): the saved choice, which the
+// store applies at boot, and the flush time for messages and contacts.
+static bool     sd_wear_pref         = false;
+static uint16_t sd_wear_mins         = 10;  // 1..60
 
 static uint32_t last_activity_ms     = 0;
 static bool     screen_timed_out     = false;
@@ -413,6 +417,8 @@ static void write_firmware_prefs(fs::FS& fs, const char* path) {
   f.printf("screen_timeout=%d\n", screen_timeout_secs);
   f.printf("kbd_timeout=%d\n", kbd_timeout_secs);
   f.printf("msg_retain_days=%d\n", msg_retain_days);
+  f.printf("sd_wear=%d\n", sd_wear_pref ? 1 : 0);
+  f.printf("sd_wear_mins=%d\n", sd_wear_mins);
   f.printf("standby_heartbeat=%d\n", standby_heartbeat ? 1 : 0);
   f.printf("standby_heartbeat_secs=%d\n", standby_heartbeat_secs);
   f.printf("auto_standby=%d\n", auto_standby ? 1 : 0);
@@ -981,6 +987,11 @@ static void firmware_prefs_load() {
     } else if (strcmp(key, "msg_retain_days") == 0) {
       int v = atoi(val);
       if (v >= 0 && v <= 3650) msg_retain_days = (uint16_t)v;
+    } else if (strcmp(key, "sd_wear") == 0) {
+      sd_wear_pref = (atoi(val) == 1);
+    } else if (strcmp(key, "sd_wear_mins") == 0) {
+      int v = atoi(val);
+      if (v >= 1 && v <= 60) sd_wear_mins = (uint16_t)v;
     } else if (strcmp(key, "kbd_timeout") == 0) {
       int v = atoi(val);
       if (v >= 0 && v <= 65535) kbd_timeout_secs = (uint16_t)v;
@@ -1206,21 +1217,41 @@ static String gps_last_path() {
   return mstore::prefix() + "/last_gps";
 }
 
+// The file always has GPS_LAST_FILE_BYTES: the key=value lines, then spaces
+// and a newline (gps_last_load skips lines without '='). A save overwrites it
+// in place ("r+"), which allocates and frees no cluster; "w" is used only
+// when the file is missing or has another size.
+#define GPS_LAST_FILE_BYTES 96
+
 static void gps_last_save(double lat, double lon, bool has_loc, uint32_t t) {
   if (t >= CLOCK_EPOCH_FLOOR) gps_last_saved_epoch = t;   // fresh reality lower bound
   if (!mstore::storage()) return;
+  char rec[GPS_LAST_FILE_BYTES];
+  int n = snprintf(rec, sizeof(rec), "time=%u\nhasloc=%d\n", (unsigned)t, has_loc ? 1 : 0);
+  if (has_loc && n > 0 && n < (int)sizeof(rec))
+    n += snprintf(rec + n, sizeof(rec) - n, "lat=%.6f\nlon=%.6f\n", lat, lon);
+  if (n <= 0 || n >= (int)sizeof(rec)) {
+    SLog.printf("[GPS] FAIL: last_gps record does not fit %d bytes, not saved\n", (int)sizeof(rec));
+    return;
+  }
+  memset(rec + n, ' ', sizeof(rec) - 1 - n);
+  rec[sizeof(rec) - 1] = '\n';
+
   bool is_sd = (mstore::storage() != &LittleFS);
   String path = gps_last_path();
   if (is_sd) sd_spi_take();
-  File f = mstore::storage()->open(path.c_str(), "w", true);
+  File f = mstore::storage()->open(path.c_str(), "r+");
+  if (!f || f.size() != sizeof(rec)) {
+    if (f) f.close();
+    f = mstore::storage()->open(path.c_str(), "w", true);
+  }
   if (f) {
-    f.printf("time=%u\n", (unsigned)t);
-    f.printf("hasloc=%d\n", has_loc ? 1 : 0);
-    if (has_loc) {
-      f.printf("lat=%.6f\n", lat);
-      f.printf("lon=%.6f\n", lon);
-    }
+    size_t w = f.write((const uint8_t*)rec, sizeof(rec));
     f.close();
+    if (w != sizeof(rec)) SLog.printf("[GPS] FAIL: last_gps write took %u of %u bytes\n",
+                                      (unsigned)w, (unsigned)sizeof(rec));
+  } else {
+    SLog.printf("[GPS] FAIL: cannot open %s\n", path.c_str());
   }
   if (is_sd) sd_spi_release();
 }
@@ -1266,7 +1297,10 @@ static void gps_last_load() {
     gps_last_saved_epoch = t;
     meshpunk_set_clock(CLOCK_TIER_SEED, t, "last_gps-seed");
   }
-  if (has_loc && (lat != 0.0 || lon != 0.0)) {
+  // Only coordinates a GPS can report: the next save writes this location
+  // back into the fixed-size record.
+  bool loc_ok = lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0;
+  if (has_loc && loc_ok && (lat != 0.0 || lon != 0.0)) {
     gps_lat_at_fix = lat;
     gps_lng_at_fix = lon;
     gps_location_valid_at_fix = true;
@@ -3112,8 +3146,47 @@ static int lua_mesh_set_max_messages(lua_State *L) {
 
 // ── Storage bridge: Lua → C++ ────────────────────────────────────
 
+// The protocol's contact saves follow the store's write queue: its flush
+// time in seconds while the queue runs, 0 when it does not (set_config key
+// "sd_wear"; protocols without the key ignore it).
+static void wear_forward_to_protocol() {
+  const LoraProtoOps* ops = lora_proto_ops();
+  if (!ops || !ops->set_config) return;
+  char b[12];
+  snprintf(b, sizeof(b), "%u", mstore::wear_active() ? (unsigned)mstore::wear_secs() : 0u);
+  MESH_LOCK(); ops->set_config("sd_wear", b); MESH_UNLOCK();
+}
+
+// Planned restart or power-off: the protocol's lazy saves, the BLE
+// protocol's state and the store's waiting records reach the card, the mesh
+// task stops and the card is unmounted. Callers: system_shutdown(), the OTA
+// handoff (ota_update.cpp), the _system_reboot binding and the BLE
+// protocol's reboot (ble_proto.cpp).
+void meshpunk_persist_and_quiesce(const char* why) {
+  MESH_LOCK();
+  lora_proto_flush();   // ops->flush: pending mesh writes hit disk first
+  MESH_UNLOCK();
+  mesh_task_paused = true;
+  delay(60);   // let an in-flight dispatcher tick finish
+  ble_proto_flush();
+  mstore::wear_flush_all();
+  if (sd_mounted) {
+    sd_spi_take();
+    sd_dev_unmount();
+    sd_mounted = false;
+    sd_spi_release();
+  }
+  SLog.printf("[POWER] saved and unmounted (%s)\n", why);
+}
+
 // Get storage info for the settings UI
-// Returns: { type="SD"|"LittleFS", sd_available=bool, use_sd=bool }
+// Returns: { type="SD"|"LittleFS", sd_available=bool, use_sd=bool,
+//            wear_protect=bool, wear_active=bool, wear_bytes=N,
+//            wear_msgs=N, wear_secs=N }
+// wear_protect = the saved SD card wear protection choice (it starts at
+// boot); wear_active = its block is allocated now; wear_bytes = the PSRAM
+// that block takes, measured at boot; wear_msgs = waiting messages that
+// start a write; wear_secs = the flush time.
 static int lua_storage_get_info(lua_State *L) {
   lua_newtable(L);
 
@@ -3136,6 +3209,41 @@ static int lua_storage_get_info(lua_State *L) {
   lua_pushboolean(L, is_sd ? 1 : 0);
   lua_setfield(L, -2, "use_sd");
 
+  lua_pushboolean(L, sd_wear_pref ? 1 : 0);
+  lua_setfield(L, -2, "wear_protect");
+  lua_pushboolean(L, mstore::wear_active() ? 1 : 0);
+  lua_setfield(L, -2, "wear_active");
+  lua_pushinteger(L, (lua_Integer)mstore::wear_bytes());
+  lua_setfield(L, -2, "wear_bytes");
+  lua_pushinteger(L, MSTORE_WEAR_MSGS);
+  lua_setfield(L, -2, "wear_msgs");
+  lua_pushinteger(L, (lua_Integer)sd_wear_mins * 60);
+  lua_setfield(L, -2, "wear_secs");
+
+  return 1;
+}
+
+// _storage_set_wear_protect(on [, minutes]) -> true
+// on = the SD card wear protection choice, saved. Off writes everything
+// waiting and frees the block at once; on starts at the next boot.
+// minutes (1..60) = the flush time for messages and contacts, saved and
+// applied at once.
+static int lua_storage_set_wear_protect(lua_State *L) {
+  bool on = lua_toboolean(L, 1);
+  bool has_mins = !lua_isnoneornil(L, 2);
+  int mins = has_mins ? (int)luaL_checkinteger(L, 2) : (int)sd_wear_mins;
+  luaL_argcheck(L, mins >= 1 && mins <= 60, 2, "minutes must be 1..60");
+  sd_wear_pref = on;
+  sd_wear_mins = (uint16_t)mins;
+  SLog.printf("[STORAGE] SD wear protection: saved %s, %d min\n", on ? "on" : "off", mins);
+  if (!on) {
+    mstore::wear_off();
+  } else if (has_mins) {
+    mstore::wear_set_secs((uint32_t)mins * 60);
+  }
+  wear_forward_to_protocol();
+  firmware_prefs_save();
+  lua_pushboolean(L, 1);
   return 1;
 }
 
@@ -3771,10 +3879,12 @@ static int lua_storage_set_use_sd(lua_State *L) {
   }
 
   // Switch the shared store. The active protocol's own data home (set at
-  // select_and_load) does not move until the next boot.
+  // select_and_load) does not move until the next boot. Leaving the SD card
+  // writes the wear-protection queue's records and stops it (set_storage).
   MESH_LOCK();
   mstore::set_storage(newFS, newPrefix.c_str());
   MESH_UNLOCK();
+  wear_forward_to_protocol();
 
   use_sd_pref = want_sd;
   firmware_prefs_save();
@@ -5582,6 +5692,7 @@ void setupLuaVGL() {
   // Register Storage bridge functions
   lua_register(L, "_storage_get_info", lua_storage_get_info);
   lua_register(L, "_storage_set_use_sd", lua_storage_set_use_sd);
+  lua_register(L, "_storage_set_wear_protect", lua_storage_set_wear_protect);
 
   // Message / routing history retention, in days (0 = unlimited). Drives the
   // routing-log prune and (Phase 4) the text-log age prune.
@@ -5874,9 +5985,13 @@ void setupLuaVGL() {
   lua_net_register_lua(L);
 
   // System
+  // Returns false (refused) while a USB drive session or a link session (mesh
+  // paused) owns the hardware, as _system_poweroff does; otherwise restarts.
   lua_register(L, "_system_reboot", [](lua_State *L) -> int {
+    if (usbdrive_active() || mesh_task_paused) { lua_pushboolean(L, false); return 1; }
     SLog.println("[SYSTEM] Reboot requested from Lua");
     delay(100);
+    meshpunk_persist_and_quiesce("restart");
     // Panel off first, as power-off and standby do: a restart that cuts the
     // T-Display P4's DSI stream mid-frame leaves its panel showing a solid
     // colour until the next boot initialises it.
@@ -7798,6 +7913,8 @@ void setup() {
   // The shared store's backend must be decided BEFORE protocol selection: the
   // protocol's data home (peers/config/identity) lives on this storage — the
   // MeshCore contacts rule, so it survives reflashes when the user runs on SD.
+  // SD card wear protection starts in this first set_storage when it is on.
+  mstore::wear_configure(sd_wear_pref, (uint32_t)sd_wear_mins * 60);
   if (sd_mounted && use_sd_pref) {
     mstore::set_storage(&sd_dev_fs(), "/meshpunk");
     SLog.println("[SD] Mesh storage: SD:/meshpunk/");
@@ -7915,6 +8032,8 @@ void setup() {
   if (const char* bn = ble_proto_boot_notice()) notify_post(bn);
   // Crash report from the boot block above (stashed — notify was down then).
   if (crash_notice[0]) notify_post(crash_notice);
+  // SD card wear protection that could not start (set_storage ran earlier).
+  if (const char* wn = mstore::wear_boot_notice()) notify_post(wn);
   // Boot watermark: every sound id below this is C-owned (the notify melody)
   // and survives every sweep; everything at/above it is Lua-created and gets
   // swept by luaTearDown on ELF launch (Lua handles die with lua_close anyway).
@@ -7982,6 +8101,7 @@ void setup() {
       MESH_LOCK(); ops->set_config("hw_model", b); MESH_UNLOCK();
     }
   }
+  wear_forward_to_protocol();
 
   // Seed the clock + own-position from the last saved GPS fix until live GPS
   // syncs (or the user manually sets the time). Storage is configured above.
@@ -8240,24 +8360,15 @@ static void dispatch_emoji_popup() {
 // binding.
 static void system_shutdown() {
   SLog.println("[POWER] shutting down");
-  MESH_LOCK();
-  lora_proto_flush();   // ops->flush: pending mesh writes hit disk first
-  MESH_UNLOCK();
-  mesh_task_paused = true;
-  delay(60);   // let an in-flight dispatcher tick finish before the radio sleeps
-  ble_proto_flush();
+  // Saves, mesh task paused (no dispatcher tick runs when the radio sleeps
+  // below), card unmounted.
+  meshpunk_persist_and_quiesce("power off");
   if (ble_proto_running()) ble_proto_stop();
   WiFi.mode(WIFI_OFF);
   ethernet_end();   // PHY in reset; GPIO35 is the BOOT button again for the off-wake arm
   MESH_LOCK();
   radio_driver.powerOff();   // SX1262 -> sleep (SPI-locked inside)
   MESH_UNLOCK();
-  if (sd_mounted) {
-    sd_spi_take();
-    sd_dev_unmount();
-    sd_mounted = false;
-    sd_spi_release();
-  }
   input_dev_shutdown_prepare();   // kbd backlight off; T-Deck: GT911 sleep
   gps_dev_power_down();           // T-Deck: CFG-SLEEP (always-on rail); Heltec: no-op
   display_dev_fill_black();
@@ -8292,6 +8403,9 @@ static bool standby_no_radio() {
 
 static void standby_run() {
   SLog.printf("[POWER] standby: wake on notification or GPIO%d\n", (int)PIN_BOOT_BTN);
+  // Messages waiting in the SD wear-protection queue are written now; the
+  // mesh task keeps writing on its own schedule during standby.
+  mstore::wear_flush_all();
   // Breadcrumb for the next boot: a crash anywhere in standby is invisible
   // (USB-CDC is dead in light sleep) — this file surviving into the next boot
   // says "died during standby", paired with that boot's reset-reason line.
@@ -8551,6 +8665,7 @@ void loop() {
   // contiguous PSRAM block, run the module to completion (this blocks the loop),
   // then recreate Lua + the launcher. The user lands on the launcher home.
   if (elf_host_pending_take()) {
+    mstore::wear_flush_all();   // waiting messages are on the card before the module runs
     luaTearDown();              // frees Lua + its arena (logs [lua_arena] freed)
     elf_host_run_pending();     // runs the module to completion (elf_host logs PSRAM)
     luaBringUp();               // recreate Lua + arena + launcher (logs [lua_arena])

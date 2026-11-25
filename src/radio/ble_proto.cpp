@@ -15,6 +15,7 @@
 #include <helpers/ArduinoHelpers.h>   // VolatileRTCClock
 
 extern VolatileRTCClock* host_rtc;
+extern void meshpunk_persist_and_quiesce(const char* why);   // main.cpp
 
 // ── Installed BLE-protocol modules (.bleproto.elf) ──────────────────────────
 // ONE mechanism for every BLE protocol: its own elf in
@@ -130,6 +131,7 @@ static void bh_log(const char* fmt, ...) {
 static void bh_device_reboot(void) {
     SLog.println("[BLEPROTO] device reboot (user request via BLE protocol)");
     delay(500);
+    meshpunk_persist_and_quiesce("restart via BLE protocol");
     ESP.restart();
 }
 

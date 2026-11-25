@@ -47,6 +47,7 @@
 #include "usb_core_int.h"          // restore_serial_jtag_phy()
 #include "meshpunk_sync.h"         // SLog, sd_spi_take/SPI lock, mesh_task_paused
 #include "emoji_font.h"            // emoji_font_reload(close_only)
+#include "mesh_store.h"            // mstore::wear_flush_all
 
 #include <Arduino.h>
 #include "../storage/sd_dev.h"
@@ -331,6 +332,7 @@ bool usbdrive_start(void) {
     emoji_font_reload(true);                    // close-only: drop the SD blob handle
     mesh_task_paused = true;
     vTaskDelay(pdMS_TO_TICKS(100));             // let an in-flight dispatcher pass finish
+    mstore::wear_flush_all();                   // messages waiting in RAM reach the card
     sd_mounted = false;
 
     s_ejected = false;

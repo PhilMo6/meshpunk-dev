@@ -431,6 +431,14 @@ void BleMsgSync::loadSidecar() {
   SLog.printf("[BLE SYNC] ledger loaded: %d entries\n", _ledger_count);
 }
 
+// The file is created at the largest size a ledger can have (every entry at
+// the longest name, BLE_SYNC_NAME_LEN - 1 bytes) and afterwards overwritten
+// from offset 0 with "r+": the header and the entries. loadSidecar reads
+// `count` entries and nothing after them, so the older bytes behind the last
+// entry are never read, and a save frees and allocates no cluster.
+static const uint32_t SIDECAR_FILE_BYTES =
+    4 + BLE_SYNC_MAX_FILES * (1 + (BLE_SYNC_NAME_LEN - 1) + 4 + 4 + 1);
+
 void BleMsgSync::persistSidecar() {
   if (!_mesh->_storage) return;
 
@@ -438,22 +446,41 @@ void BleMsgSync::persistSidecar() {
   UsbFlashGuardIf _g(!is_sd);   // LittleFS backend: internal-flash write
   if (is_sd) sd_spi_take();
 
-  File f = _mesh->_storage->open(sidecarPath().c_str(), "w", true);
+  String path = sidecarPath();
+  File f = _mesh->_storage->open(path.c_str(), "r+");
+  bool in_place = f && (uint32_t)f.size() == SIDECAR_FILE_BYTES;
+  if (!in_place) {
+    if (f) f.close();
+    f = _mesh->_storage->open(path.c_str(), "w", true);
+  }
   if (f) {
+    uint32_t n = 0;
     uint8_t hdr[4] = { SIDECAR_MAGIC0, SIDECAR_MAGIC1, SIDECAR_VER, (uint8_t)_ledger_count };
-    f.write(hdr, 4);
+    n += f.write(hdr, 4);
     for (int i = 0; i < _ledger_count; i++) {
       LedgerEntry* e = &_ledger[i];
       uint8_t  nlen = (uint8_t)strlen(e->name);
       uint32_t unused32 = 0;
       uint8_t  unused8 = 0;
-      f.write(&nlen, 1);
-      f.write((const uint8_t*)e->name, nlen);
-      f.write((const uint8_t*)&e->offset, 4);
-      f.write((const uint8_t*)&unused32, 4);
-      f.write(&unused8, 1);
+      n += f.write(&nlen, 1);
+      n += f.write((const uint8_t*)e->name, nlen);
+      n += f.write((const uint8_t*)&e->offset, 4);
+      n += f.write((const uint8_t*)&unused32, 4);
+      n += f.write(&unused8, 1);
+    }
+    if (!in_place) {
+      static const uint8_t zeros[64] = {0};
+      while (n < SIDECAR_FILE_BYTES) {
+        uint32_t k = SIDECAR_FILE_BYTES - n;
+        if (k > sizeof(zeros)) k = sizeof(zeros);
+        size_t w = f.write(zeros, k);
+        if (w == 0) break;
+        n += w;
+      }
     }
     f.close();
+  } else {
+    SLog.printf("[BLE SYNC] FAIL: cannot open %s\n", path.c_str());
   }
   if (is_sd) sd_spi_release();
 
