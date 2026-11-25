@@ -1146,6 +1146,13 @@ void BLEDevice::deinit(bool release_memory) {
     m_pServer = nullptr;
   }
 
+  // MESHPUNK: the device name's heap buffer goes with the stack; init() sets
+  // the name again. A kept buffer is the one made at the first start, behind
+  // the stack's own blocks, and splits the free block they leave. A String
+  // frees its buffer only in invalidate(), which assigning nullptr reaches
+  // (assigning "" keeps the buffer).
+  m_deviceName = (const char *)nullptr;
+
   // Only release memory if requested (this prevents reinitialization)
   if (release_memory) {
 #ifdef ARDUINO_ARCH_ESP32

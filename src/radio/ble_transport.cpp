@@ -19,6 +19,9 @@
 #if defined(CONFIG_BLUEDROID_ENABLED)
 #include <esp_bt_main.h>        // esp_bluedroid_*
 #endif
+#if defined(CONFIG_NIMBLE_ENABLED) && defined(CONFIG_BT_CONTROLLER_ENABLED)
+#include <esp_bt.h>             // esp_bt_controller_*
+#endif
 
 static PunkBLEInterface* s_bt = nullptr;
 
@@ -35,6 +38,43 @@ bool ble_transport_stack_up(void) {
 bool ble_transport_stack_running(void) {
     return BLEDevice::getInitialized();
 }
+
+#if defined(CONFIG_BT_CONTROLLER_ENABLED)
+
+// ESP-IDF's interrupt allocator gives each CPU interrupt it hands out a
+// 16-byte descriptor the first time and never frees it (intr_alloc.c,
+// get_desc_for_int). The controller allocates its interrupt as it starts,
+// after its own blocks, so a descriptor made at the first Bluetooth start of
+// a session sits behind them and splits the free block they leave when
+// Bluetooth stops. One controller start and stop here, early in setup()
+// while the internal heap is one large block, makes the descriptor now: the
+// long-lived boot allocations that follow fill the space in front of it, and
+// every later start finds it made. The sequence is the one NimBLE's port
+// runs for a start and a stop (init, enable, disable, deinit).
+void ble_transport_boot_controller_cycle(void) {
+    const uint32_t t0 = millis();
+    esp_bt_controller_config_t cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+    esp_err_t err = esp_bt_controller_init(&cfg);
+    if (err != ESP_OK) {
+        SLog.printf("[BLE] FAIL: boot controller init: %s\n", esp_err_to_name(err));
+        return;
+    }
+    err = esp_bt_controller_enable(ESP_BT_MODE_BLE);
+    if (err == ESP_OK) err = esp_bt_controller_disable();
+    const esp_err_t derr = esp_bt_controller_deinit();
+    if (err == ESP_OK) err = derr;
+    if (err != ESP_OK) {
+        SLog.printf("[BLE] FAIL: boot controller cycle: %s\n", esp_err_to_name(err));
+        return;
+    }
+    SLog.printf("[BLE] boot controller cycle: %u ms\n", (unsigned)(millis() - t0));
+}
+
+#else
+
+void ble_transport_boot_controller_cycle(void) {}
+
+#endif  // CONFIG_BT_CONTROLLER_ENABLED
 
 #else
 
@@ -63,6 +103,9 @@ bool ble_transport_stack_up(void) {
 bool ble_transport_stack_running(void) {
     return btStarted();
 }
+
+// The Bluedroid builds (the S3 boards' Arduino 2 firmware): nothing.
+void ble_transport_boot_controller_cycle(void) {}
 
 #endif  // backend
 
@@ -118,6 +161,7 @@ int ble_transport_read(uint8_t* buf) {
 
 bool ble_transport_stack_up(void) { return false; }
 bool ble_transport_stack_running(void) { return false; }
+void ble_transport_boot_controller_cycle(void) {}
 bool ble_transport_open(const char*, const char*, uint32_t) { return false; }
 void ble_transport_close(void) {}
 void ble_transport_enable(void) {}

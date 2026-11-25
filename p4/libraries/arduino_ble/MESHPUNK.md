@@ -55,3 +55,14 @@ Not changed, noted: on NimBLE, `BLEServer::removeService()` erases the
 service from the map and marks it for deletion, and `resetGATT()` deletes
 only the marked services it finds in the map, so a removed service is never
 deleted. Meshpunk does not call `removeService()`.
+
+## MESHPUNK patch: the device name is released with the stack
+
+`BLEDevice::init()` keeps the name in the static `String m_deviceName`,
+whose heap buffer upstream never frees. The first start of a session makes
+that buffer behind the stack's own blocks, so after `deinit()` it splits the
+free block those blocks leave (T-Deck heap trace: a 44-byte block inside the
+largest internal free block). `deinit()` now assigns `nullptr` to it, after
+the server is deleted: a `String` frees its buffer only in `invalidate()`,
+which `copy(nullptr, 0)` reaches; assigning `""` keeps the buffer. The next
+`init()` sets the name again.

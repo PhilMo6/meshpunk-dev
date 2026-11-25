@@ -204,13 +204,17 @@ static void ensure_messages_dir(fs::FS* fs, const String& prefix) {
     // Cache by FS pointer AND resolved dir so the common path (every message
     // append) skips the exists() stat. setStorage() flips the pointer,
     // set_namespace() changes the dir — either re-creates on first use.
+    // The dir is a char array, not a String: a String's buffer would be a
+    // heap block made at the first stored message, wherever the heap had room
+    // then, and kept for good. A dir longer than the array is stored cut
+    // short, never matches, and is checked every time.
     static fs::FS* ready_for = nullptr;
-    static String  ready_dir;
+    static char    ready_dir[96];
     String dir = messages_dir(prefix);
-    if (fs == ready_for && dir == ready_dir) return;
+    if (fs == ready_for && strcmp(dir.c_str(), ready_dir) == 0) return;
     if (!fs->exists(dir.c_str())) fs->mkdir(dir.c_str());
     ready_for = fs;
-    ready_dir = dir;
+    strlcpy(ready_dir, dir.c_str(), sizeof(ready_dir));
 }
 
 static void fill_stored_msg(StoredMsg& m, int channel_idx, const char* from,

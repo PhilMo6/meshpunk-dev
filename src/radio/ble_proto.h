@@ -49,6 +49,11 @@ bool ble_transport_stack_up(void);
 // the controller is started (btStarted); NimBLE builds: BLEDevice is
 // initialized (controller and host come up together).
 bool ble_transport_stack_running(void);
+// NimBLE builds with the chip's own controller (the S3 boards' ESP-IDF 5
+// firmware): the controller started and stopped once, for setup() while the
+// internal heap is still one large block (ble_transport.cpp says why). Other
+// builds: nothing.
+void ble_transport_boot_controller_cycle(void);
 bool ble_transport_open(const char* name_prefix, const char* dev_name,
                         uint32_t pin);
 void ble_transport_close(void);

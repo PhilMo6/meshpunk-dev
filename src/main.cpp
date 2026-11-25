@@ -7830,6 +7830,10 @@ void setup() {
   // ble_proto_start()); the protocol's start() opens the GATT service in
   // ble_proto_start() below.
   ble_proto_select_and_init();
+  // The S3's NimBLE builds: one Bluetooth controller start and stop here,
+  // while the internal heap is still one large block, so the controller's
+  // permanent interrupt descriptor is made now (ble_transport.cpp).
+  ble_transport_boot_controller_cycle();
   log_boot_mem("after BLE early");
 
   // The Core 1 task stacks join the other long-lived internal-RAM residents
