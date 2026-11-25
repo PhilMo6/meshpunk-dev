@@ -80,6 +80,19 @@ CONFIG_ESP_HOSTED_MEMPOOL_PREFER_SPIRAM=y
 CONFIG_AUTOSTART_ARDUINO=y
 CONFIG_ARDUINO_RUN_CORE0=y
 CONFIG_ARDUINO_LOOP_STACK_SIZE=16384
+# Arduino's BLE library stays out of the component's build: the build has
+# libraries/arduino_ble (3.3.12's library with the MESHPUNK destructor
+# fixes, its MESHPUNK.md) in its place, and with BLE off the component also
+# drops libraries/BLE/src from its include path (its CMakeLists.txt), so
+# BLEDevice.h is that copy's. Turning one library off takes selective
+# compilation, which builds only the libraries whose option is on: one
+# without an option of its own (ESP_I2S, ESP_NOW, ESP_HostedOTA, USB,
+# Console, HTTPUpdate, HTTPUpdateServer) is never built (ARDUINO_ALL_LIBRARIES
+# there), and nothing in the firmware or the updater includes them. ESP_SR
+# includes ESP_I2S.h, so it is off too.
+CONFIG_ARDUINO_SELECTIVE_COMPILATION=y
+CONFIG_ARDUINO_SELECTIVE_BLE=n
+CONFIG_ARDUINO_SELECTIVE_ESP_SR=n
 
 # Arduino's NetworkClientSecure (the TLS behind HTTPClient's https:// and
 # WiFiClientSecure) compiles its whole ssl_client.cpp only when mbedTLS has
@@ -139,8 +152,8 @@ CONFIG_SPIRAM_PRE_CONFIGURE_MEMORY_PROTECTION=n
 # (libraries/esp_hosted/host/drivers/bt/vhci_drv.c), so IDF's UART
 # transport, the default once the controller is disabled, is off. The
 # Arduino BLE library builds on the P4 only with ESP_HOSTED_ENABLE_BT_NIMBLE
-# (libraries/BLE/src/BLEDevice.h); the firmware's class for this backend is
-# src/radio/punk_serial_ble.cpp. Peripheral + broadcaster only (the
+# (libraries/arduino_ble/src/BLEDevice.h); the firmware's class for this
+# backend is src/radio/punk_serial_ble.cpp. Peripheral + broadcaster only (the
 # companion is an advertising GATT server), one connection, bonded
 # secure-connections or legacy pairing with the bonds kept in NVS, host
 # memory in PSRAM.

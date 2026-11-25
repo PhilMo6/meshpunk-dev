@@ -18,6 +18,12 @@ if(MESHPUNK_UPDATER)
     endif()
 endif()
 
+# Arduino 3.3.12's BLE library with the MESHPUNK destructor fixes, built in
+# place of the Arduino component's copy (sdkconfig.defaults,
+# CONFIG_ARDUINO_SELECTIVE_BLE; libraries/arduino_ble/MESHPUNK.md). The
+# updater's components do not require it.
+list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/libraries/arduino_ble")
+
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(meshpunk_p4)
 

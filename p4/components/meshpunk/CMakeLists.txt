@@ -44,6 +44,9 @@ set(MESHPUNK_REQUIRES
     # the vendored libraries (p4/components/<name> -> ../../../lib/<lib>)
     arduino-esp32 lvgl luavgl lua meshcore ed25519 elf_loader radiolib
     tinygpsplus audioi2s crypto rtclib busio
+    # Arduino's BLE library with the MESHPUNK destructor fixes
+    # (p4/libraries/arduino_ble; the projects add its directory)
+    arduino_ble
     # ESP-IDF components src/ includes directly
     esp_mm esp_partition app_update mbedtls esp_wifi lwip esp_netif
     driver esp_driver_gpio esp_hw_support esp_system esp_timer heap

@@ -14,6 +14,10 @@ endif()
 # the others point at lib/); this project's components/ holds the wrappers of
 # the libraries only the S3 boards build.
 list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/../p4/components")
+# Arduino 3.3.12's BLE library with the MESHPUNK destructor fixes, built in
+# place of the Arduino component's copy (sdkconfig.defaults,
+# CONFIG_ARDUINO_SELECTIVE_BLE; ../p4/libraries/arduino_ble/MESHPUNK.md).
+list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/../p4/libraries/arduino_ble")
 
 # The settings of every S3 board, then the board's own. ESP-IDF reads them
 # when it creates sdkconfig.<env>, so that file has to be deleted for a

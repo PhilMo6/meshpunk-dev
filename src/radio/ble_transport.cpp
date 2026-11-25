@@ -88,9 +88,13 @@ bool ble_transport_open(const char* name_prefix, const char* dev_name,
 void ble_transport_close(void) {
     if (!s_bt) return;
     s_bt->disable();
+    // s_bt is the server's, the RX characteristic's and the security
+    // callbacks, which the stack calls until it is down (NimBLE's
+    // nimble_port_stop() ends open connections and delivers their
+    // disconnect events): it is deleted after deinit().
+    BLEDevice::deinit(false);
     delete s_bt;
     s_bt = nullptr;
-    BLEDevice::deinit(false);
     SLog.println("[BLEPROTO] transport closed, BLE resources freed");
 }
 

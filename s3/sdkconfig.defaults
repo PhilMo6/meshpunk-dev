@@ -61,6 +61,10 @@ CONFIG_ARDUINO_LOOP_STACK_SIZE=16384
 # is lib/SD's.
 CONFIG_ARDUINO_SELECTIVE_COMPILATION=y
 CONFIG_ARDUINO_SELECTIVE_SD=n
+# The same for Arduino's BLE library: the build has
+# ../p4/libraries/arduino_ble (3.3.12's library with the MESHPUNK destructor
+# fixes, its MESHPUNK.md) in its place, so BLEDevice.h is that copy's.
+CONFIG_ARDUINO_SELECTIVE_BLE=n
 # Selective compilation builds only the libraries whose option is on, and a
 # library without an option of its own (ESP_I2S, ESP_NOW, USB, Console,
 # HTTPUpdate, ...) is never built (the component's CMakeLists.txt,
