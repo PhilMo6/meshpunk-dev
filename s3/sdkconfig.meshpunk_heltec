@@ -4790,8 +4790,18 @@ CONFIG_USB_HOST_RESET_RECOVERY_MS=30
 CONFIG_USB_HOST_SET_ADDR_RECOVERY_MS=10
 # end of Root Port configuration
 
+CONFIG_USB_HOST_HUBS_SUPPORTED=y
 # default:
-# CONFIG_USB_HOST_HUBS_SUPPORTED is not set
+CONFIG_USB_HOST_HUB_MULTI_LEVEL=y
+
+#
+# Downstream Port configuration
+#
+# default:
+CONFIG_USB_HOST_EXT_PORT_RESET_RECOVERY_DELAY_MS=30
+# default:
+# CONFIG_USB_HOST_EXT_PORT_CUSTOM_POWER_ON_DELAY_ENABLE is not set
+# end of Downstream Port configuration
 # end of Hub Driver Configuration
 
 # default:
@@ -4862,19 +4872,6 @@ CONFIG_WIFI_PROV_STA_ALL_CHANNEL_SCAN=y
 # default:
 # CONFIG_WIFI_PROV_STA_FAST_SCAN is not set
 # end of Wi-Fi Provisioning Manager
-
-#
-# USB HOST UVC
-#
-# default:
-# CONFIG_UVC_PRINTF_CONFIGURATION_DESCRIPTOR is not set
-# default:
-CONFIG_UVC_INTERVAL_ARRAY_SIZE=3
-# default:
-CONFIG_UVC_CHECK_PAYLOAD_HEADER_EOH=y
-# default:
-CONFIG_UVC_CHECK_PAYLOAD_HEADER_ERR=y
-# end of USB HOST UVC
 
 #
 # TinyUSB Stack
