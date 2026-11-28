@@ -558,7 +558,13 @@ private:
             // Reset Config
             reset();
 
-            this->setGpioMode(__irq, INPUT);
+            // MESHPUNK: only with an INT pin. Without one __irq is
+            // SENSOR_PIN_NONE (-1), which reaches pinMode() as 255 (Arduino
+            // 3 logs "Invalid IO 255 selected"); upstream's autoProbe()
+            // tests irqPin != -1 here (SensorLib 0.5.2, touch/TouchDrvGT911.cpp).
+            if (__irq != SENSOR_PIN_NONE) {
+                this->setGpioMode(__irq, INPUT);
+            }
 
         } else if (__addr == GT911_SLAVE_ADDRESS_H  &&
                    __rst != SENSOR_PIN_NONE &&
