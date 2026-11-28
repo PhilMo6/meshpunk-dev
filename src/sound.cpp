@@ -136,21 +136,17 @@ static volatile bool     s_sound_suspended = false;  // I2S halted for native mo
 extern void sd_spi_release();   // sd_spi_take() is inline in meshpunk_sync.h
 
 // ── Playback diagnostics (permanent) ─────────────────────────────────────────
-// Lock-free counters bumped on the hot paths; read by the _sound_debug Lua
-// binding (the Tools/USB app shows a live line — the only window into the
-// pump when USB host mode has serial disabled) and by the pump's stall
-// detector, which prints the hidden decoder state to SLog when isRunning is
-// true but nothing has moved for 2s. Earned their keep in the 2026-07-08
-// every-3rd-track wedge hunt (see the MESHPUNK patch in vendored Audio.cpp:
-// the lib's setDefaults() closed fd 0 every track via a core ssl bug, and SD
-// songs inheriting fd 0 were closed out from under the decoder — the STALL
-// line's fpos=-1 + libsize-intact signature identifies exactly that class).
+// Lock-free counters bumped on the hot paths; read by the pump's stall
+// detector, which prints them with the decoder state to SLog when isRunning
+// is true but neither the play position nor the staged-chunk count has moved
+// for 2 s, at most once per 5 s. A STALL line with fpos=-1 and an intact
+// libsize is the signature of the decoder's file closed out from under it
+// (the class the MESHPUNK patch in vendored Audio.cpp's setDefaults() fixes).
 static volatile uint32_t s_dbg_pass_decode = 0;  // decode-branch passes
 static volatile uint32_t s_dbg_pass_mixer  = 0;  // mixer-branch passes
 static volatile uint32_t s_dbg_staged      = 0;  // chunks staged by the hook
 static volatile uint32_t s_dbg_played      = 0;  // chunks played by play_staged
 static volatile uint32_t s_dbg_i2s_short   = 0;  // short/timed-out I2S writes
-static volatile uint32_t s_dbg_eof         = 0;  // audio_eof_mp3 fires
 static volatile uint32_t s_dbg_inbuff      = 0;  // lib InBuff fill (bytes)
 static volatile uint32_t s_dbg_filepos     = 0;  // decoder file position
 static volatile uint32_t s_dbg_fsize       = 0;  // lib's audiofile.size() (0 = invalid)
@@ -165,7 +161,6 @@ void audio_info(const char* s) { SLog.printf("[AUDIO] %s\n", s); }
 // when the current file finishes; the Lua player polls _sound_file_ended().
 void audio_eof_mp3(const char* name) {
     s_file_eof = true;
-    s_dbg_eof++;
     SLog.printf("[SOUND] EOF %s\n", name ? name : "?");
 }
 
@@ -1645,25 +1640,6 @@ void sound_register_lua(lua_State* L) {
         lua_pushinteger(L, (lua_Integer)s_snap_br); lua_setfield(L, -2, "bitrate");
         lua_pushinteger(L, (lua_Integer)s_snap_sr); lua_setfield(L, -2, "samplerate");
         lua_pushinteger(L, (lua_Integer)s_snap_ch); lua_setfield(L, -2, "channels");
-        return 1;
-    });
-    // Wedge-hunt instrumentation (see the s_dbg_* block). Lock-free reads; the
-    // Tools/USB app shows a compact line so the pump state is visible even
-    // when USB host mode has serial disabled.
-    lua_register(L, "_sound_debug", [](lua_State* L) -> int {
-        lua_newtable(L);
-        lua_pushboolean(L, s_audio && s_audio->isRunning() ? 1 : 0); lua_setfield(L, -2, "running");
-        lua_pushinteger(L, (lua_Integer)s_dbg_pass_decode); lua_setfield(L, -2, "dec");
-        lua_pushinteger(L, (lua_Integer)s_dbg_pass_mixer);  lua_setfield(L, -2, "mix");
-        lua_pushinteger(L, (lua_Integer)s_dbg_staged);      lua_setfield(L, -2, "staged");
-        lua_pushinteger(L, (lua_Integer)s_dbg_played);      lua_setfield(L, -2, "played");
-        lua_pushinteger(L, (lua_Integer)s_dbg_i2s_short);   lua_setfield(L, -2, "short");
-        lua_pushinteger(L, (lua_Integer)s_dbg_eof);         lua_setfield(L, -2, "eof");
-        lua_pushinteger(L, (lua_Integer)s_dbg_inbuff);      lua_setfield(L, -2, "inbuff");
-        lua_pushinteger(L, (lua_Integer)s_dbg_filepos);     lua_setfield(L, -2, "fpos");
-        lua_pushinteger(L, (lua_Integer)s_snap_pos);        lua_setfield(L, -2, "pos");
-        lua_pushinteger(L, (lua_Integer)s_snap_dur);        lua_setfield(L, -2, "dur");
-        lua_pushinteger(L, (lua_Integer)sound_obj_count);   lua_setfield(L, -2, "objs");
         return 1;
     });
 

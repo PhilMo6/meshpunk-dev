@@ -4,7 +4,7 @@
 // sink; ISO packet descriptors + the cached-descriptor MPS patch need raw
 // host access), so unlike the HID/MSC drivers this file uses usb_core_int.h
 // internals directly. It still attaches through the same UsbDriverDesc
-// lifecycle as every other driver — probe/want/start/stop/busy/resume/tick —
+// lifecycle as every other driver — probe/want/start/stop/busy/resume/status —
 // so the registry loop treats it uniformly.
 //
 // Hardware-validated quirks preserved verbatim from the monolith:
@@ -20,7 +20,6 @@
 #include "usb_core_int.h"
 
 #include <Arduino.h>
-#include <math.h>
 #include <esp_heap_caps.h>
 #include "../sound.h"               // system volume/mute applied at playout
 
@@ -76,7 +75,6 @@ static int      s_rs_src = 0;                // current source rate
 static volatile bool s_stream_on   = false;  // ISO transfers in flight
 static volatile bool s_route_pref  = true;   // usb_audio pref
 static volatile bool s_speaker_pref = false; // usb_speaker pref (keep speaker on)
-static volatile bool s_tone_want   = false;  // debug tone
 
 // ── ISO transfer pool ───────────────────────────────────────────────────────
 
@@ -86,11 +84,6 @@ static volatile bool s_tone_want   = false;  // debug tone
 static usb_transfer_t* s_xf[ISO_XFERS];
 static volatile int    s_xf_busy = 0;
 static uint32_t        s_iso_frac = 0;       // fractional samples/ms accumulator
-
-// Debug tone generator (dongle-rate sine into the same sink).
-#define TONE_HZ  440.0f
-#define TONE_AMP 5000.0f
-static float s_tone_phase = 0;
 
 // ── Sink primitives ──────────────────────────────────────────────────────────
 
@@ -136,10 +129,7 @@ static int sink_read(int16_t* out, int nframes) {
 // ── Public sink API (called from sound.cpp) ─────────────────────────────────
 
 bool usb_audio_active() {
-    // Not while the debug tone is running: tone_feed() owns the ring then, and
-    // letting the mixer also push (silence/audio) would interleave two
-    // producers into the same ring and click. The tone is an exclusive test.
-    return s_stream_on && s_route_pref && s_prof.valid && !s_tone_want;
+    return s_stream_on && s_route_pref && s_prof.valid;
 }
 
 bool usb_audio_push(const int16_t* pcm, int frames, int src_rate, int channels) {
@@ -340,23 +330,6 @@ static bool audio_stream_start() {
     return true;
 }
 
-// Top the ring up with 440Hz sine while the debug tone is on (dongle rate).
-static void tone_feed() {
-    int target = (int)s_prof.rate / 20;         // ~50 ms
-    while (sink_fill() < target) {
-        int16_t batch[128 * 2];
-        int n = target - sink_fill();
-        if (n > 128) n = 128;
-        for (int k = 0; k < n; k++) {
-            int16_t v = (int16_t)(sinf(s_tone_phase) * TONE_AMP);
-            s_tone_phase += 2.0f * (float)M_PI * TONE_HZ / (float)s_prof.rate;
-            if (s_tone_phase > 2.0f * (float)M_PI) s_tone_phase -= 2.0f * (float)M_PI;
-            batch[k * 2] = batch[k * 2 + 1] = v;
-        }
-        sink_write(batch, n);
-    }
-}
-
 // ── Probe (usb_task; walks the cached config descriptor) ────────────────────
 // Classify the audio function, pick the best ISO-OUT alt (fits-192B-FIFO +2,
 // 16-bit +1), choose the rate (44.1k preferred, capped 48k), and patch the
@@ -501,7 +474,7 @@ static bool aud_probe(const UsbHostApi* api) {
 // ── Descriptor hooks ─────────────────────────────────────────────────────────
 
 static bool aud_want(void) {
-    return s_prof.valid && (s_route_pref || s_tone_want);
+    return s_prof.valid && s_route_pref;
 }
 
 static bool aud_start(const UsbHostApi*)               { return audio_stream_start(); }
@@ -510,10 +483,6 @@ static int  aud_busy(void)                             { return s_xf_busy; }
 
 static void aud_resume(void) {
     if (s_stream_on) resume_iso();
-}
-
-static void aud_tick(const UsbHostApi*) {
-    if (s_tone_want && s_stream_on) tone_feed();
 }
 
 static void aud_status(char* out, uint32_t n) {
@@ -530,7 +499,7 @@ static const UsbDriverDesc s_aud_desc = {
     &aud_busy,
     NULL,           // park: ISO drains by declining resubmit in iso_xfer_cb
     &aud_resume,
-    &aud_tick,
+    NULL,           // tick
     &aud_status,
 };
 
@@ -544,13 +513,7 @@ bool usbaud_session_reset(void) {
         if (!s_ring) return false;
     }
     s_ring_head = s_ring_tail = 0;
-    s_tone_want = false;
     return true;
-}
-
-bool usbaud_tone_toggle(void) {
-    s_tone_want = !s_tone_want;
-    return s_tone_want;
 }
 
 int usbaud_iso_busy(void) { return s_xf_busy; }

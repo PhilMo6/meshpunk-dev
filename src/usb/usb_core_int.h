@@ -42,9 +42,8 @@ const UsbDriverDesc* usbkbd_desc(void);              // usb_drv_hid.cpp
 const UsbDriverDesc* usbmsc_desc(void);              // usb_drv_msc.cpp
 
 // ── Audio internals the core lifecycle/bridge needs (usb_drv_audio.cpp) ─────
-bool usbaud_session_reset(void);   // alloc/reset the PSRAM sink ring + clear
-                                   // the tone flag; false = PSRAM alloc failed
-bool usbaud_tone_toggle(void);     // Lua debug-tone toggle; returns new state
+bool usbaud_session_reset(void);   // alloc/reset the PSRAM sink ring;
+                                   // false = PSRAM alloc failed
 int  usbaud_iso_busy(void);        // in-flight ISO count (guard-begin fallback)
 
 // ── MSC internals the core bridge needs (usb_drv_msc.cpp) ───────────────────

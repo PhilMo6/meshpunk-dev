@@ -288,7 +288,7 @@ typedef struct {
 
     // Optional: when non-NULL, the core starts the driver only while
     // want() is true and stops it (dev_present=true) when it goes false —
-    // e.g. audio's routing/tone prefs. NULL = want whenever probed.
+    // e.g. audio's routing pref. NULL = want whenever probed.
     bool (*want)(void);
 
     bool (*start)(const UsbHostApi* api);     // claim + arm; false = failed

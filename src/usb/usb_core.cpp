@@ -2378,7 +2378,7 @@ static void usb_task(void*) {
 #endif
 
         // Per-driver want/start/stop + tick. want() folds in driver prefs
-        // (audio routing/tone) and driver give-up (a start failure that
+        // (audio routing) and driver give-up (a start failure that
         // invalidates the driver's own profile drops want to false — the
         // monolith's no-retry-spin semantics). Don't START mid-guard.
         for (int i = 0; i < s_ndrv; i++) {
@@ -2654,12 +2654,6 @@ void usb_manager_register_lua(lua_State* L) {
         usb_speaker_pref_set(lua_toboolean(L, 1));
         if (s_prefs_save) s_prefs_save();
         lua_pushboolean(L, usb_speaker_pref_get());
-        return 1;
-    });
-
-    // Debug tone toggle.
-    lua_register(L, "_usb_tone", [](lua_State* L) -> int {
-        lua_pushboolean(L, usbaud_tone_toggle());
         return 1;
     });
 

@@ -745,6 +745,8 @@
 //                  The firmware has no QR decoder: `_cam_qr_scan` and
 //                  `_cam_qr_poll` of level 16 are gone, and the QR Scanner
 //                  app decodes with its own plugin (`qr.plugin.elf`).
+//                  `_usb_tone` (the USB audio adapter's test tone) and
+//                  `_sound_debug` (the sound pump's counters) are gone.
 #define MESHPUNK_FW_API 17
 
 // BLE companion protocol identity (reported in the DEVICE_INFO frame — see
