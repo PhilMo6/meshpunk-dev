@@ -165,7 +165,8 @@ static void board_backlight_on(void) {
 #define HELTEC_BL_LEDC_CH 1
 
 // The SD slot shares the panel's HSPI bus (SCK 16 / MISO 45 / MOSI 15); the
-// SD backend (storage/sd_spi.cpp) mounts the card on the bus returned here.
+// SD backend (storage/sd_spi.cpp) mounts the card on the bus returned here,
+// and on the ESP-IDF 5 build the panel uses it too (ui_init()).
 SPIClass& board_sd_spi(void) {
   static SPIClass hspi(HSPI);
   static bool begun = false;
@@ -334,6 +335,11 @@ static void ui_row(int row, const char* text) {
 #else
 
 static void ui_init(void) {
+#if defined(BOARD_HELTEC_V4) && ESP_IDF_VERSION_MAJOR >= 5
+  // The panel's SPI3 is the card's bus, begun in board_init(): LovyanGFX
+  // uses that SPIClass's bus instead of starting SPI3 a second time.
+  lgfx::spi::setArduinoSPI(SPI3_HOST, &board_sd_spi());
+#endif
   tft.begin();
   tft.setRotation(kLandscape);
   tft.fillScreen(TFT_BLACK);

@@ -40,18 +40,18 @@
 #include "../boards/board_pins.h"
 #include "../meshpunk_sync.h"  // SPI_LOCK/SPI_UNLOCK, SLog
 
-// The SD slot's bus: HSPI, shared with the panel. Lazily begun because the
-// SD mount runs earlier in setup() than display_dev_init(); the panel
-// driver's own attach to HSPI later coexists with this (same pattern as the
-// T-Deck's shared FSPI global).
+// The SD slot's bus: HSPI (SPI3), shared with the panel. On the ESP-IDF 5
+// build this SPIClass is the only one that starts it: panel_begin() hands it
+// to LovyanGFX (lgfx::spi::setArduinoSPI), whose init begins it with the
+// same pins and uses its bus, and setup() starts the panel before it mounts
+// the card. begin() returns at once on a begun SPIClass. On the Arduino 2
+// build TFT_eSPI (USE_HSPI_PORT, platformio.ini) starts HSPI with an
+// SPIClass of its own.
+static SPIClass s_sd_hspi(HSPI);
+
 SPIClass& board_sd_spi(void) {
-  static SPIClass hspi(HSPI);
-  static bool begun = false;
-  if (!begun) {
-    hspi.begin(16, 45, 15, -1);
-    begun = true;
-  }
-  return hspi;
+  s_sd_hspi.begin(16, 45, 15, -1);
+  return s_sd_hspi;
 }
 
 // R8-EX kit: backlight (LCD_LEDK) = GPIO44, NOT the base-V4 kit's GPIO21 —
@@ -76,6 +76,7 @@ static void lcd_init_job(void* ok) { *(bool*)ok = lcd.init(); }
 // (board_run_on_core1, boards/core1_job.h).
 static bool panel_begin(void) {
   bool ok = false;
+  lgfx::spi::setArduinoSPI(SPI3_HOST, &s_sd_hspi);   // the card's SPIClass
   board_run_on_core1(lcd_init_job, &ok);
   return ok;
 }

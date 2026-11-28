@@ -349,6 +349,16 @@ protected:
     cpp::result<void, error_t> initQuad(int spi_host, int spi_sclk, int spi_io0, int spi_io1, int spi_io2, int spi_io3, int dma_channel);
 #endif
     void beginTransaction(int spi_host);
+#if defined ( ARDUINO ) && __has_include (<SPI.h>)
+    // MESHPUNK: the application's SPIClass for a host other than the default
+    // one (default_spi_host in common.cpp; that host always uses Arduino's
+    // SPI). init() calls its begin() with the bus pins, which starts the bus
+    // unless the object is begun already, and uses the object's bus; release()
+    // leaves the bus to the object. Without one, init() starts the bus itself
+    // with spiStartBus(), and another SPIClass on that host starts it again
+    // (a second start resets the SPI peripheral). Set before the panel's init().
+    void setArduinoSPI(int spi_host, SPIClass* spi);
+#endif
   }
 
 //----------------------------------------------------------------------------

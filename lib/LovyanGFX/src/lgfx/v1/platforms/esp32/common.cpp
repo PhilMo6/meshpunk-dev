@@ -627,6 +627,21 @@ namespace lgfx
 #endif
     static spi_device_handle_t _spi_dev_handle[spi_periph_num] = {nullptr};
 
+#if defined (ARDUINO) && __has_include (<SPI.h>)
+    // MESHPUNK: setArduinoSPI()'s objects (common.hpp), by host.
+    static SPIClass* _arduino_spi[spi_periph_num] = {nullptr};
+
+    void setArduinoSPI(int spi_host, SPIClass* spi)
+    {
+      if (spi_host < 0 || spi_host >= spi_periph_num)
+      {
+        ESP_LOGE("LGFX", "setArduinoSPI: no SPI host %d", spi_host);
+        return;
+      }
+      _arduino_spi[spi_host] = spi;
+    }
+#endif
+
 // ------------------------------------------------------------------------
 // Software SPI ( soft_spi.inl ), reached through the negative host numbers.
 
@@ -679,6 +694,17 @@ namespace lgfx
         SPI.end();
         SPI.begin(spi_sclk, spi_miso, spi_mosi);
         _spi_handle[spi_host] = SPI.bus();
+      }
+      // MESHPUNK: the application's SPIClass for this host (setArduinoSPI).
+      else if (_arduino_spi[spi_host] != nullptr)
+      {
+        _arduino_spi[spi_host]->begin(spi_sclk, spi_miso, spi_mosi);
+        _spi_handle[spi_host] = _arduino_spi[spi_host]->bus();
+        if (_spi_handle[spi_host] == nullptr)
+        {
+          ESP_LOGE("LGFX", "spi::init: the SPIClass of host %d has no bus", spi_host);
+          return cpp::fail(error_t::periph_device_err);
+        }
       }
       if (_spi_handle[spi_host] == nullptr)
       {
@@ -846,7 +872,9 @@ namespace lgfx
         {
           SPI.end();
         }
-        else
+        // MESHPUNK: the bus of an application's SPIClass (setArduinoSPI)
+        // stays up: the object ends it.
+        else if (_arduino_spi[spi_host] == nullptr)
         {
           spiStopBus(_spi_handle[spi_host]);
         }
