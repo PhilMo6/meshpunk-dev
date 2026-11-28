@@ -22,7 +22,9 @@
   requires (optional: device-requirement tokens that must ALL hold on this
   device - the "Device requirements" section below), files_xtensa /
   files_rv32 (optional: files only that build target downloads, on top of
-  files; this device's list is device_files()).
+  files; this device's list is device_files()), replaces (drivers only,
+  optional: ids of retired drivers this one replaces; after it installs,
+  run_install removes their folders from both drives).
   NOTE: never write double-square-bracket TOML names inside this header —
   it is a Lua long comment and two adjacent closing square brackets in the
   text terminate it early (that exact bug has now happened twice).
@@ -243,6 +245,19 @@ local function sanitize_list(list)
                 e.requires = (#toks > 0) and toks or nil
             else
                 e.requires = nil
+            end
+            -- Optional retired-driver list (drivers entries): ids of the
+            -- drivers this one replaces. Kept: ids that are one safe path
+            -- segment and not the entry's own. run_install removes their
+            -- folders after this driver installs.
+            if type(e.replaces) == "table" then
+                local rs = {}
+                for _, id in ipairs(e.replaces) do
+                    if safe_segment(id) and id ~= e.id then rs[#rs + 1] = id end
+                end
+                e.replaces = (#rs > 0) and rs or nil
+            else
+                e.replaces = nil
             end
             kept[#kept + 1] = e
         end
@@ -570,6 +585,9 @@ end
 
 -- ── Install / update runner ──────────────────────────────────────────────────
 
+-- The two folders installed USB drivers live in (the firmware scans both).
+local DRIVER_BASES = { "L:/usb_drivers", "S:/meshpunk/usb_drivers" }
+
 -- Download + install a catalog entry. opts:
 --   entry     catalog entry ({id, name, version, files, category?, ...})
 --   kind      "apps" | "themes" | "drivers" | "protocols" — the repo subdir
@@ -592,6 +610,13 @@ end
 -- file: label renders only after the callback returns, so label and download
 -- alternate). Cancel works during download; once the update starts applying,
 -- it runs to completion (a half-applied app is worse than a short wait).
+--
+-- A driver entry with `replaces` ends in one more phase: the folders of the
+-- drivers it replaces are removed from both drives. A removal that fails
+-- stays in the progress box ("<name> is installed." / "Could not remove old
+-- driver <id>: <reason>") until its button, now Close, is pressed; the
+-- install then ends as one that worked (on_done(nil)): the new driver is in
+-- place.
 function M.run_install(root, opts)
     local entry, kind, loc = opts.entry, opts.kind, opts.loc
     local final_dir, old_dir, on_done = opts.final_dir, opts.old_dir, opts.on_done
@@ -653,7 +678,7 @@ function M.run_install(root, opts)
     local cnt_lbl = box:Label { text = "", w = lvgl.PCT(100), h = 16 }
     local cancelled = false
     local cancel_btn = box:Button { w = lvgl.PCT(100), h = 26 }
-    cancel_btn:Label { text = "Cancel", align = lvgl.ALIGN.CENTER }
+    local cancel_lbl = cancel_btn:Label { text = "Cancel", align = lvgl.ALIGN.CENTER }
     cancel_btn:onevent(lvgl.EVENT.RELEASED, function()
         cancelled = true
     end)
@@ -675,6 +700,7 @@ function M.run_install(root, opts)
     -- Phases: clear (old staging) -> download -> then either
     --   fresh install: finish (atomic same-drive rename), or
     --   update:        apply (copy staged files over the live dir) -> cleanup
+    -- and, for a driver that replaces others, replaced (their folders go).
     local phase = "clear"
     local clear_checked = false
     local clear_task = nil
@@ -683,6 +709,33 @@ function M.run_install(root, opts)
     local labeled = false   -- label tick / download tick alternation
     local apply_list = nil  -- files + .version, built when an update applies
     local apply_idx = 0
+    local replaced = nil    -- { { id, dir }, ... }: folders the replaced phase removes
+    local replaced_idx = 0
+    local replaced_task = nil
+
+    -- The end of an install that worked. A driver with `replaces` goes on to
+    -- the replaced phase when a folder of a driver it replaces exists.
+    local function succeed(t)
+        if kind == "drivers" and type(entry.replaces) == "table" then
+            replaced = {}
+            for _, id in ipairs(entry.replaces) do
+                if safe_segment(id) and id ~= entry.id then
+                    for _, base in ipairs(DRIVER_BASES) do
+                        local dir = base .. "/" .. id
+                        if fileman.exists(dir) then
+                            replaced[#replaced + 1] = { id = id, dir = dir }
+                        end
+                    end
+                end
+            end
+            if #replaced > 0 then
+                phase = "replaced"
+                return
+            end
+        end
+        t:delete()
+        close(nil)
+    end
 
     apps.add_timer { period = 30, cb = function(t)
         -- Cancel is only honored before anything touches the live dir.
@@ -808,8 +861,52 @@ function M.run_install(root, opts)
             -- Removes staging after an in-place update, or the OLD location
             -- after a category migration. Leftovers are non-fatal either way
             -- (staging: the startup sweep; an old dir: retried next update).
-            t:delete()
-            close(nil)
+            succeed(t)
+            return
+        end
+
+        if phase == "replaced" then
+            -- One folder of a replaced driver at a time, one task_remove
+            -- step per tick. The first failure goes to the notice phase;
+            -- the folders not yet reached stay.
+            if not replaced_task then
+                replaced_idx = replaced_idx + 1
+                local r = replaced[replaced_idx]
+                if not r then
+                    t:delete()
+                    close(nil)
+                    return
+                end
+                cur_lbl.text = r.id
+                cnt_lbl.text = "removing old driver"
+                replaced_task = fileman.task_remove(r.dir)
+                return
+            end
+            local done, err = replaced_task.step()
+            if not done then return end
+            replaced_task = nil
+            if err then
+                -- The new driver is installed; the box says what could not
+                -- be removed and waits for its button.
+                local msg = "Could not remove old driver "
+                    .. replaced[replaced_idx].id .. ": " .. tostring(err)
+                print("[DL] " .. entry.name .. " is installed. " .. msg)
+                cur_lbl.text = entry.name .. " is installed."
+                cnt_lbl:set { h = lvgl.SIZE_CONTENT }
+                cnt_lbl.text = msg
+                cancel_lbl.text = "Close"
+                cancelled = false
+                phase = "notice"
+            end
+            return
+        end
+
+        if phase == "notice" then
+            -- The button (Close here) sets `cancelled`.
+            if cancelled then
+                t:delete()
+                close(nil)
+            end
             return
         end
 
@@ -829,8 +926,7 @@ function M.run_install(root, opts)
             cleanup_task = fileman.task_remove(old_dir)
             return
         end
-        t:delete()
-        close(nil)
+        succeed(t)
     end }
 end
 
