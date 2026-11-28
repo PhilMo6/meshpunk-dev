@@ -53,3 +53,16 @@ bulk/control split; TT bandwidth budgeting.
 The firmware (`src/usb/usb_core.cpp`) starts each host session without split
 mode and installs the library again with it when `usb_host_lib_split_wanted()`
 reports a refused device.
+
+## MESHPUNK edit: a hub's interrupt URB enqueued once
+
+- `ext_hub.c`, `device_enable_int_ep()`: returns ESP_OK without enqueueing
+  when the hub's interrupt IN URB is still enqueued (`in_urb->usb_host_inflight`,
+  set here on a successful enqueue and cleared by `handle_ep1_dequeue()`).
+  ESP-IDF 5.5.6 enqueues it again whenever ext_port's `handle_complete()`
+  reports every port of the hub handled; for a port handled outside a
+  status-change cycle (`hub_port_disable()` while the hub is idle, the
+  firmware's `_usb_port_off`) the URB is still waiting for the hub's next
+  report, `hcd_urb_enqueue()` refuses it (ESP_ERR_INVALID_STATE) and
+  `handle_complete()` aborts (ESP_ERROR_CHECK). The same edit is in
+  `s3/libraries/usb`.

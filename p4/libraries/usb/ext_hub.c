@@ -325,11 +325,24 @@ static esp_err_t device_enable_int_ep(ext_hub_dev_t *ext_hub_dev)
     EXT_HUB_EXIT_CRITICAL();
 
     if (is_active) {
+        // MESHPUNK: the interrupt URB can still be enqueued here. A port
+        // handled outside a status-change cycle (hub_port_disable() while the
+        // hub is idle) ends in ext_port's handle_complete with the URB waiting
+        // for the hub's next report; enqueueing it again fails
+        // (hcd_urb_enqueue: ESP_ERR_INVALID_STATE) and handle_complete aborts
+        // on that error (ESP_ERROR_CHECK). usb_host_inflight marks the URB
+        // enqueued from the enqueue below until handle_ep1_dequeue takes it
+        // back.
+        if (ext_hub_dev->constant.in_urb->usb_host_inflight) {
+            return ESP_OK;
+        }
         ESP_LOGD(EXT_HUB_TAG, "[%d] Enable IN EP", ext_hub_dev->constant.dev_addr);
         esp_err_t ret = usbh_ep_enqueue_urb(ext_hub_dev->constant.ep_in_hdl, ext_hub_dev->constant.in_urb);
         if (ret != ESP_OK) {
             ESP_LOGE(EXT_HUB_TAG, "[%d] Failed to submit in urb: %s", ext_hub_dev->constant.dev_addr, esp_err_to_name(ret));
             device_error(ext_hub_dev);
+        } else {
+            ext_hub_dev->constant.in_urb->usb_host_inflight = true;
         }
         return ret;
     }

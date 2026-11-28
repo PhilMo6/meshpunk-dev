@@ -22,8 +22,8 @@ list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/../p4/libraries/ardu
 # a failed transfer, built in place of IDF's components/sdmmc
 # (../p4/libraries/sdmmc/MESHPUNK.md).
 list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/../p4/libraries/sdmmc")
-# ESP-IDF 5.5.6's USB host library, built in place of IDF's components/usb
-# (libraries/usb/MESHPUNK.md).
+# ESP-IDF 5.5.6's USB host library with the MESHPUNK hub interrupt-URB fix,
+# built in place of IDF's components/usb (libraries/usb/MESHPUNK.md).
 list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/libraries/usb")
 
 # Settings: the S3 chip and board settings (sdkconfig.chip, which the updater
