@@ -10,6 +10,8 @@
 -- serial (logs + PC file transfer) is DEAD while it runs; Stop restores it
 -- (a boot-time self-heal covers resets mid-session). The P4's console is a
 -- separate UART bridge and stays up.
+-- USB devices (firmware with _usb_port_off) lists the attached devices and
+-- switches off the hub port of one behind a hub, which frees its USB slots.
 local lvgl  = require("lvgl")
 local apps  = require("lib/apps")
 local nav   = require("lib/nav")
@@ -261,6 +263,18 @@ local drv_btn = content:Button { w = lvgl.PCT(100), h = 26 }
 drv_btn:Label { text = "USB drivers...", align = lvgl.ALIGN.CENTER }
 drv_btn:onClicked(function() if show_drivers then show_drivers() end end)
 
+-- The devices page (own view; defined near the bottom): firmware with
+-- _usb_port_off only. dev_msg = its note, dev_sig = what it shows (the
+-- device timer builds it again when that changes).
+local show_devices
+local dev_view
+local dev_msg, dev_sig
+if _usb_port_off then
+    local devs_btn = content:Button { w = lvgl.PCT(100), h = 26 }
+    devs_btn:Label { text = "USB devices...", align = lvgl.ALIGN.CENTER }
+    devs_btn:onClicked(function() if show_devices then show_devices() end end)
+end
+
 -- Log panel: newest lines PREPENDED so results are visible without scrolling.
 local log_panel = content:Object {
     w = lvgl.PCT(100), h = 74,
@@ -337,7 +351,7 @@ local function set_offer(o)
         else
             status.text = "The App Library has a driver for " .. what .. ":\n" .. name .. ". Install it below."
         end
-        if not drv_view then nav.set_focused(offer_btn) end
+        if not drv_view and not dev_view then nav.set_focused(offer_btn) end
     end
 end
 
@@ -396,17 +410,33 @@ local function device_line(e, d)
     return s
 end
 
+-- What the devices page shows, as one string: the attached devices and their
+-- drivers, and how many are switched off (d = _usb_device()).
+local function devices_sig(d)
+    if not (d and d.devices) then return _usb_running() and "empty" or "off" end
+    local s = {}
+    for _, e in ipairs(d.devices) do s[#s + 1] = string.format("%d:%s", e.addr or 0, e.drivers or "") end
+    return table.concat(s, " ") .. "|off " .. #(d.off or {})
+end
+
 -- Device status. d.devices: firmware that serves several devices at once
--- (FW_API 17); one line per device. Without it, the one device's line.
+-- (FW_API 17); one line per device, then one per device switched off
+-- (d.off). Without it, the one device's line. The devices page, while it is
+-- open, is built again when what it shows changes.
 apps.add_timer { period = 1000, cb = function()
     local d = _usb_device()
+    if dev_view and devices_sig(d) ~= dev_sig then show_devices() end
     if d and d.devices then
         local out, sig = {}, {}
         for _, e in ipairs(d.devices) do
             out[#out + 1] = device_line(e, d)
             sig[#sig + 1] = string.format("%d:%04x:%04x:%s", e.addr or 0, e.vid or 0, e.pid or 0, e.drivers or "")
         end
-        dev_lbl.text = table.concat(out, "\n")
+        for _, o in ipairs(d.off or {}) do
+            out[#out + 1] = string.format("%s: switched off (hub port %d)",
+                                          (o.product ~= "" and o.product) or "device", o.port)
+        end
+        dev_lbl.text = #out > 0 and table.concat(out, "\n") or "Host on. Waiting for device..."
         -- The offer is worked out when the attached devices or their drivers
         -- change, not every second.
         sig = table.concat(sig, " ")
@@ -616,6 +646,106 @@ show_drivers = function(msg)
             text = string.format("Driver memory free: %d KB", math.floor(pool / 1024)),
             w = lvgl.PCT(100),
         }
+    end
+end
+
+-- ── Devices page ─────────────────────────────────────────────────────────────
+-- The attached devices, one block each, with Switch off for a device behind
+-- a hub (_usb_port_off, FW_API 17): the firmware switches off that hub port,
+-- the device goes as on an unplug and the USB slots it took are free again.
+-- It comes back when it is plugged in again, or when host mode starts again
+-- (Switch them back on). `msg` replaces the note under the title until what
+-- the page shows changes.
+
+local function devices_close()
+    -- Pop-before-delete: re-point nav at the main page, THEN drop the view.
+    content:clear_flag(lvgl.FLAG.HIDDEN)
+    nav.replace(content, { flags = nav.ROLLOVER + nav.SCROLL_FIRST })
+    if dev_view then dev_view:delete(); dev_view = nil end
+    dev_msg, dev_sig = nil, nil
+end
+
+-- Host mode stops, and starts again once it has stopped: every device that
+-- was switched off comes back (the hub's ports start over).
+local restarting = false
+local function host_restart()
+    if restarting then return end
+    restarting = true
+    _usb_stop()
+    status.text = "Host restarting..."
+    local t
+    t = apps.add_timer { period = 250, cb = function()
+        if _usb_running() then return end
+        t:delete()
+        restarting = false
+        local ok = _usb_start()
+        status.text = ok and "Host started again." or "Start FAILED - see log."
+        if dev_view then
+            show_devices(ok and "Host mode started again: the devices that were switched off come back."
+                            or "Host mode did not start again: see the log on the main page.")
+        end
+    end }
+end
+
+show_devices = function(msg)
+    dev_msg = msg
+    content:add_flag(lvgl.FLAG.HIDDEN)
+    local old_view = dev_view
+    dev_view = root:Object {
+        flex = { flex_direction = "row", flex_wrap = "wrap" },
+        w = W, h = H,
+        border_width = 0, pad_all = 6, pad_row = 6, bg_opa = 0,
+    }
+    -- Re-point nav BEFORE deleting the old view (pop-before-delete rule).
+    nav.replace(dev_view, { flags = nav.ROLLOVER + nav.SCROLL_FIRST })
+    if old_view then old_view:delete() end
+
+    dev_view:Label { text = "USB devices", w = lvgl.PCT(70), h = 26 }
+    local back = dev_view:Button { w = 60, h = 28 }
+    back:Label { text = "Back", align = lvgl.ALIGN.CENTER }
+    back:onClicked(devices_close)
+
+    dev_view:Label {
+        text = msg or "Switch off frees the USB slots of a device behind a hub. It comes back when it is plugged in again, or with Switch them back on.",
+        w = lvgl.PCT(100),
+    }
+    local d = _usb_device()
+    dev_sig = devices_sig(d)
+    if not _usb_running() then
+        dev_view:Label { text = "Host mode is off: Start it on the main page.", w = lvgl.PCT(100) }
+        return
+    end
+    local devs = (d and d.devices) or {}
+    for _, e in ipairs(devs) do
+        local port = e.port or 0
+        dev_view:Label {
+            text = device_line(e, d) .. "\n" .. (port > 0 and ("Hub port " .. port) or "On the board's own port"),
+            w = lvgl.PCT(100),
+        }
+        if port > 0 then
+            local name = (e.product ~= "" and e.product) or "The device"
+            local b = dev_view:Button { w = lvgl.PCT(100), h = 28 }
+            b:Label { text = "Switch off", align = lvgl.ALIGN.CENTER }
+            b:onClicked(function()
+                local ok, err = _usb_port_off(e.addr)
+                show_devices(ok and (name .. " is being switched off.")
+                                or ("Not switched off: " .. tostring(err) .. "."))
+            end)
+        end
+    end
+    if #devs == 0 then
+        dev_view:Label { text = "No device is attached.", w = lvgl.PCT(100) }
+    end
+    local off = (d and d.off) or {}
+    if #off > 0 then
+        local names = {}
+        for _, o in ipairs(off) do
+            names[#names + 1] = string.format("%s (hub port %d)", (o.product ~= "" and o.product) or "device", o.port)
+        end
+        dev_view:Label { text = "Switched off:\n" .. table.concat(names, "\n"), w = lvgl.PCT(100) }
+        local on = dev_view:Button { w = lvgl.PCT(100), h = 28 }
+        on:Label { text = "Switch them back on", align = lvgl.ALIGN.CENTER }
+        on:onClicked(host_restart)
     end
 end
 

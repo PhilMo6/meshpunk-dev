@@ -719,6 +719,17 @@
 //                  is "camera" for a video device. `_usb_rescan() -> bool`
 //                  has an installed driver loaded for the devices that are
 //                  already attached (false: host mode is off).
+//                  `_usb_port_off(addr) -> true | nil, err` (ESP-IDF 5
+//                  builds) switches off the hub port the device at addr is
+//                  on: the device goes as on an unplug and its host channels
+//                  are freed; it comes back when it is plugged in again or
+//                  host mode starts again. A device on the board's own port
+//                  is refused. `_usb_device().devices[i].port` is the hub
+//                  port a device is on (0 = the board's own port), and
+//                  `_usb_device().off` lists the devices switched off since
+//                  host mode started ({vid, pid, product, port});
+//                  `_usb_device()` is nil only when no device is attached
+//                  and none is switched off.
 //                  ALSO this level, plugins: level 16's audio plugin loader
 //                  is the plugin loader (src/plugin/plugin_abi.h, ABI 3). A
 //                  plugin is "<id>.plugin.elf" (Xtensa) or

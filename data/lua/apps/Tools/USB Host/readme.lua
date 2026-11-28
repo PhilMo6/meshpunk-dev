@@ -44,7 +44,7 @@ if fw17 then
 HUBS
 Several accessories work at once through a USB hub, and the list shows one line per device with the driver serving it. Use a hub with its own power supply: a hub that loses power drops every device on it.
 
-Each driver serves one device at a time, so a second keyboard or a second gamepad gets no driver. Some accessories carry more than one kind, such as a gamepad dongle with a keyboard part: plug the keyboard in first, or the dongle may take the keyboard driver.
+Each driver serves one device at a time, so a second keyboard or a second gamepad gets no driver. The thumb drive driver passes over a card reader with no card in it, such as one built into a hub. Some accessories carry more than one kind, such as a gamepad dongle with a keyboard part: plug the keyboard in first, or the dongle may take the keyboard driver.
 ]]
     if p4 then
         body = body .. [[
@@ -59,6 +59,10 @@ This chip's USB has 8 channels and every device takes two or three, so a hub wit
 Plugging in a webcam restarts host mode once to make room for its pictures, and the other accessories connect again. A webcam and an audio adapter do not work at the same time.
 ]]
     end
+    body = body .. [[
+
+USB devices lists every attached device. Switch off, on a device behind a hub, frees the USB channels it takes: some hubs bring devices of their own, such as a card reader or a network chip, and those take channels too. A switched-off device comes back when it is plugged in again, or with Switch them back on, which restarts host mode.
+]]
 elseif p4 then
     body = body .. [[
 

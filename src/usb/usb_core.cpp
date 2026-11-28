@@ -51,6 +51,17 @@
 
 extern void sd_spi_release();       // main.cpp (take is inline in meshpunk_sync.h)
 
+#if ESP_IDF_VERSION_MAJOR >= 5
+// The host library's port switch-off, declared in its private header
+// (private_include/hub.h), not in usb_host.h. It is to be called from the task
+// that runs usb_host_lib_handle_events: usb_task. The S3 and the T-Display P4
+// build the vendored copies s3/libraries/usb and p4/libraries/usb (ESP-IDF
+// 5.5.6), whose ext_hub.c leaves a hub's interrupt URB alone while it is
+// enqueued: with ESP-IDF's own copy this call on an idle host aborts
+// (their MESHPUNK.md).
+extern "C" esp_err_t hub_port_disable(usb_device_handle_t parent_dev_hdl, uint8_t parent_port_num);
+#endif
+
 extern "C" {
 #include <lua.h>
 #include <lauxlib.h>
@@ -223,6 +234,7 @@ struct UsbIface {
 struct UsbDev {
     usb_device_handle_t      dev;    // NULL = a free entry
     uint8_t                  addr;
+    uint8_t                  port;   // the hub port it is on (usb_device_info_t.parent); 0 = the board's own port
     bool                     gone;   // DEV_GONE arrived for it
     const usb_device_desc_t* dd;     // cached descriptors, valid open..close;
     const usb_config_desc_t* cfg;    //   drivers read them through the api
@@ -237,6 +249,20 @@ struct UsbDev {
     uint8_t                  ndeclined;
 };
 static UsbDev s_devs[USB_MAX_DEVICES];
+
+// The devices switched off since host mode started (_usb_port_off: their hub
+// ports disabled, port_off), for _usb_device().off. A switched-off device
+// comes back when it is plugged in again or when host mode starts again,
+// which clears the list. usb_task writes an entry before it counts it.
+#define USB_MAX_OFF 4
+struct UsbOffDev {
+    uint16_t vid, pid;
+    char     product[32];
+    uint8_t  port;
+};
+static UsbOffDev    s_off[USB_MAX_OFF];
+static volatile int s_noff    = 0;
+static volatile int s_off_req = -1;     // the address _usb_port_off asked for; -1 = none
 
 // The device and the registry slot of the driver call in progress
 // (usb_task): set around every driver hook and pipe callback (CallCtx,
@@ -1904,6 +1930,9 @@ static void describe_device(UsbDev* ud, uint8_t addr) {
         char mfg[32];
         str_desc_ascii(info.str_desc_manufacturer, mfg, sizeof(mfg));
         str_desc_ascii(info.str_desc_product, ud->info.product, sizeof(ud->info.product));
+#if ESP_IDF_VERSION_MAJOR >= 5
+        ud->port = info.parent.dev_hdl ? info.parent.port_num : 0;
+#endif
 #if CONFIG_IDF_TARGET_ESP32P4
         // Split transactions serve a full/low-speed device behind a hub.
         needs_split = info.speed != USB_SPEED_HIGH && info.parent.dev_hdl != NULL;
@@ -2211,6 +2240,53 @@ static void driver_gave_up(const int8_t* gave, int n) {
     }
 }
 
+#if ESP_IDF_VERSION_MAJOR >= 5
+// Switches off the hub port of the device at addr (_usb_port_off), in
+// usb_task. The host library disables the port (hub_port_disable: no more
+// resets of it, ClearPortFeature PORT_ENABLE to the hub) and reports the
+// device gone, so its DEV_GONE releases it here as an unplug does and its
+// channels go back; the device stays plugged in and powered. The port stays
+// disabled until the device is plugged in again or host mode starts again.
+// A device on the board's own port is refused.
+static void port_off(uint8_t addr) {
+    UsbDev* ud = NULL;
+    for (int k = 0; k < USB_MAX_DEVICES; k++)
+        if (s_devs[k].dev && !s_devs[k].gone && s_devs[k].addr == addr) ud = &s_devs[k];
+    if (!ud) {
+        ulog("Switch off: no device at addr %u", addr);
+        return;
+    }
+    usb_device_info_t info;
+    esp_err_t err = usb_host_device_info(ud->dev, &info);
+    if (err != ESP_OK) {
+        ulog("Switch off: addr %u: %s", addr, esp_err_to_name(err));
+        return;
+    }
+    if (!info.parent.dev_hdl || info.parent.port_num == 0) {
+        ulog("Switch off: addr %u is on the board's own port", addr);
+        return;
+    }
+    if (s_noff >= USB_MAX_OFF) {
+        ulog("Switch off: %d devices are switched off already", USB_MAX_OFF);
+        return;
+    }
+    err = hub_port_disable(info.parent.dev_hdl, info.parent.port_num);
+    if (err != ESP_OK) {
+        ulog("Switch off: hub port %u: %s", info.parent.port_num, esp_err_to_name(err));
+        return;
+    }
+    UsbOffDev* o = &s_off[s_noff];
+    o->vid = ud->info.vid;
+    o->pid = ud->info.pid;
+    memcpy(o->product, ud->info.product, sizeof(o->product));
+    o->product[sizeof(o->product) - 1] = 0;
+    o->port = info.parent.port_num;
+    s_noff = s_noff + 1;
+    ulog("Switched off: %s, hub port %u (back after a replug or a host restart)",
+         o->product[0] ? o->product : "device", o->port);
+}
+#endif
+
 // ── Host task ────────────────────────────────────────────────────────────────
 
 // Installs the host library (the S3: with the split s_split names) and
@@ -2432,6 +2508,13 @@ static void usb_task(void*) {
             for (int k = 0; k < USB_MAX_DEVICES; k++)
                 if (s_devs[k].dev && !s_devs[k].gone) rescan_device(&s_devs[k]);
         }
+#if ESP_IDF_VERSION_MAJOR >= 5
+        if (s_off_req >= 0) {
+            const int addr = s_off_req;
+            s_off_req = -1;
+            port_off((uint8_t)addr);
+        }
+#endif
 #if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
         // The device just described needs the other FIFO split: reinstall
         // before any driver starts (host_release clears the probes).
@@ -2556,6 +2639,8 @@ bool usb_manager_start() {
     drv_cmd_clear_all();
     s_stop_req = false;
     memset(s_devs, 0, sizeof(s_devs));
+    s_noff    = 0;                          // the switched-off ports come back with this session
+    s_off_req = -1;
     s_new_count   = 0;
     s_wait_logged = false;
     s_cur      = NULL;
@@ -2638,15 +2723,20 @@ void usb_flash_guard_end() {
 
 // ── Lua bridge ───────────────────────────────────────────────────────────────
 
-// _usb_device() -> nil, or the first attached device's table (the fields
-// below; kbd/msc/msc_mb/streaming are the keyboard, drive and audio drivers'
-// state, whichever device they serve), with devices = every attached device
-// in entry order: {addr, vid, pid, product, kind, rate, bits (the audio
-// adapter's stream; 0 otherwise), drivers = "name,name", ifaces = its
-// interfaces: {num, cls, sub, proto, usage_page, usage} (UsbIface)}.
+// _usb_device() -> nil when no device is attached and none is switched off;
+// else a table: the first attached device's fields below (none of them when
+// every device is switched off; kbd/msc/msc_mb/streaming are the keyboard,
+// drive and audio drivers' state, whichever device they serve), devices =
+// every attached device in entry order: {addr, vid, pid, product, kind,
+// rate, bits (the audio adapter's stream; 0 otherwise), drivers =
+// "name,name", port = the hub port it is on (0 = the board's own port),
+// ifaces = its interfaces: {num, cls, sub, proto, usage_page, usage}
+// (UsbIface)}, and off = the devices switched off since host mode started:
+// {vid, pid, product, port} (UsbOffDev; empty while host mode is off).
 static int lua_usb_device(lua_State* L) {
     UsbDeviceInfo infos[USB_MAX_DEVICES];
     uint8_t       addrs[USB_MAX_DEVICES];
+    uint8_t       ports[USB_MAX_DEVICES];
     char          drivers[USB_MAX_DEVICES][48];
     UsbIface      ifs[USB_MAX_DEVICES][USB_DEV_IFACES];
     uint8_t       nifs[USB_MAX_DEVICES];
@@ -2656,6 +2746,7 @@ static int lua_usb_device(lua_State* L) {
         infos[n] = s_devs[k].info;
         infos[n].product[sizeof(infos[n].product) - 1] = 0;
         addrs[n] = s_devs[k].addr;
+        ports[n] = s_devs[k].port;
         nifs[n]  = s_devs[k].nifs <= USB_DEV_IFACES ? s_devs[k].nifs : 0;
         memcpy(ifs[n], s_devs[k].ifs, sizeof(ifs[n]));
         drivers[n][0] = 0;
@@ -2668,18 +2759,37 @@ static int lua_usb_device(lua_State* L) {
         portEXIT_CRITICAL(&s_reg_mux);
         n++;
     }
-    if (n == 0) { lua_pushnil(L); return 1; }
+    UsbOffDev off[USB_MAX_OFF];
+    int noff = s_running ? s_noff : 0;
+    if (noff < 0 || noff > USB_MAX_OFF) noff = 0;
+    for (int k = 0; k < noff; k++) {
+        off[k] = s_off[k];
+        off[k].product[sizeof(off[k].product) - 1] = 0;
+    }
+    if (n == 0 && noff == 0) { lua_pushnil(L); return 1; }
     lua_newtable(L);
-    lua_pushinteger(L, infos[0].vid);             lua_setfield(L, -2, "vid");
-    lua_pushinteger(L, infos[0].pid);             lua_setfield(L, -2, "pid");
-    lua_pushstring(L, infos[0].product);          lua_setfield(L, -2, "product");
-    lua_pushstring(L, kind_name(infos[0].kind));  lua_setfield(L, -2, "kind");
-    lua_pushboolean(L, usb_registry_probed("kbd")); lua_setfield(L, -2, "kbd");
-    lua_pushboolean(L, usb_fs_mounted());         lua_setfield(L, -2, "msc");
-    lua_pushnumber(L, usbmsc_capacity_mb());      lua_setfield(L, -2, "msc_mb");
-    lua_pushinteger(L, infos[0].rate);            lua_setfield(L, -2, "rate");
-    lua_pushinteger(L, infos[0].bits);            lua_setfield(L, -2, "bits");
-    lua_pushboolean(L, usb_audio_active());       lua_setfield(L, -2, "streaming");
+    if (n > 0) {
+        lua_pushinteger(L, infos[0].vid);             lua_setfield(L, -2, "vid");
+        lua_pushinteger(L, infos[0].pid);             lua_setfield(L, -2, "pid");
+        lua_pushstring(L, infos[0].product);          lua_setfield(L, -2, "product");
+        lua_pushstring(L, kind_name(infos[0].kind));  lua_setfield(L, -2, "kind");
+        lua_pushboolean(L, usb_registry_probed("kbd")); lua_setfield(L, -2, "kbd");
+        lua_pushboolean(L, usb_fs_mounted());         lua_setfield(L, -2, "msc");
+        lua_pushnumber(L, usbmsc_capacity_mb());      lua_setfield(L, -2, "msc_mb");
+        lua_pushinteger(L, infos[0].rate);            lua_setfield(L, -2, "rate");
+        lua_pushinteger(L, infos[0].bits);            lua_setfield(L, -2, "bits");
+        lua_pushboolean(L, usb_audio_active());       lua_setfield(L, -2, "streaming");
+    }
+    lua_newtable(L);
+    for (int k = 0; k < noff; k++) {
+        lua_newtable(L);
+        lua_pushinteger(L, off[k].vid);     lua_setfield(L, -2, "vid");
+        lua_pushinteger(L, off[k].pid);     lua_setfield(L, -2, "pid");
+        lua_pushstring(L, off[k].product);  lua_setfield(L, -2, "product");
+        lua_pushinteger(L, off[k].port);    lua_setfield(L, -2, "port");
+        lua_rawseti(L, -2, k + 1);
+    }
+    lua_setfield(L, -2, "off");
     lua_newtable(L);
     for (int k = 0; k < n; k++) {
         lua_newtable(L);
@@ -2691,6 +2801,7 @@ static int lua_usb_device(lua_State* L) {
         lua_pushinteger(L, infos[k].rate);           lua_setfield(L, -2, "rate");
         lua_pushinteger(L, infos[k].bits);           lua_setfield(L, -2, "bits");
         lua_pushstring(L, drivers[k]);               lua_setfield(L, -2, "drivers");
+        lua_pushinteger(L, ports[k]);                lua_setfield(L, -2, "port");
         lua_newtable(L);
         for (int j = 0; j < nifs[k]; j++) {
             lua_newtable(L);
@@ -2729,6 +2840,39 @@ void usb_manager_register_lua(lua_State* L) {
         lua_pushboolean(L, s_running);
         return 1;
     });
+
+#if ESP_IDF_VERSION_MAJOR >= 5
+    // _usb_port_off(addr) -> true | nil, err: has the usb task switch off the
+    // hub port the device at addr is on (port_off). The device goes as on an
+    // unplug, is listed in _usb_device().off, and comes back when it is
+    // plugged in again or host mode starts again. Refused: host mode off, a
+    // switch-off still waiting, no device at addr, a device on the board's
+    // own port.
+    lua_register(L, "_usb_port_off", [](lua_State* L) -> int {
+        const lua_Integer addr = luaL_checkinteger(L, 1);
+        const char* why = NULL;
+        if (!s_running) {
+            why = "host mode is off";
+        } else if (s_off_req >= 0) {
+            why = "a switch-off is still waiting";
+        } else {
+            const UsbDev* ud = NULL;
+            for (int k = 0; k < USB_MAX_DEVICES; k++)
+                if (s_devs[k].dev && !s_devs[k].gone && s_devs[k].addr == addr) ud = &s_devs[k];
+            if (!ud)                why = "no device at that address";
+            else if (ud->port == 0) why = "the device is on the board's own port";
+        }
+        if (why) {
+            lua_pushnil(L);
+            lua_pushstring(L, why);
+            return 2;
+        }
+        s_off_req = (int)addr;
+        if (s_client) usb_host_client_unblock(s_client);   // wake the usb_task now
+        lua_pushboolean(L, 1);
+        return 1;
+    });
+#endif
 
     lua_register(L, "_usb_audio_get", [](lua_State* L) -> int { lua_pushboolean(L, usb_audio_pref_get()); return 1; });
     lua_register(L, "_usb_audio_set", [](lua_State* L) -> int {
