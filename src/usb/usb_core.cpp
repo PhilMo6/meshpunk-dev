@@ -208,6 +208,7 @@ struct UsbDeviceInfo {
 
 #define USB_MAX_DEVICES 4
 #define USB_DEV_IFACES  12           // interfaces kept of one device
+#define USB_DEV_DECLINES 4           // drivers that gave up on one device, kept by name
 
 // One interface of a device, from its alternate setting 0. A HID interface
 // also carries the first usage page and usage of its report descriptor (what
@@ -229,6 +230,11 @@ struct UsbDev {
     UsbIface                 ifs[USB_DEV_IFACES];
     uint8_t                  nifs;
     uint32_t                 video_in_max;   // largest isochronous IN packet of a video interface
+    // The drivers that gave up on this device (driver_gave_up), by the first
+    // 11 characters of their names: none of them is offered it again while
+    // it stays attached.
+    char                     declined[USB_DEV_DECLINES][12];
+    uint8_t                  ndeclined;
 };
 static UsbDev s_devs[USB_MAX_DEVICES];
 
@@ -380,6 +386,13 @@ static UsbDev* slot_dev(int i) { return s_drv[i].dev >= 0 ? &s_devs[s_drv[i].dev
 static bool drv_bound(const char* name, const UsbDev* ud) {
     DrvSlot* s = slot_by_name(name);
     return s && s->probed && s->dev == (int)(ud - s_devs);
+}
+
+// A driver named `name` gave up on device ud (UsbDev.declined).
+static bool drv_declined(const UsbDev* ud, const char* name) {
+    for (int k = 0; k < ud->ndeclined; k++)
+        if (strncmp(ud->declined[k], name, sizeof(ud->declined[k]) - 1) == 0) return true;
+    return false;
 }
 
 static int slot_index_by_desc(const UsbDriverDesc* d) {
@@ -2109,6 +2122,7 @@ static void rescan_device(UsbDev* ud) {
         for (int j = 0; j < s_ndrv && !twin; j++)
             twin = s_drv[j].builtin && s_drv[j].probed && strcmp(s_drv[j].d->name, s_drv[i].d->name) == 0;
         if (twin) continue;
+        if (drv_declined(ud, s_drv[i].d->name)) continue;
         bool ok;
         {
             CallCtx c(i, ud);
@@ -2127,6 +2141,74 @@ static void rescan_device(UsbDev* ud) {
 #if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
     fifo_note(ud, bound);
 #endif
+}
+
+// Built-in driver i, unbound by driver_gave_up, is offered to the attached
+// devices in table order and serves the first whose probe takes it. None is
+// asked while a module of the same name serves a device (the attach rule),
+// and a device the driver gave up on is not asked.
+static void offer_builtin(int i) {
+    for (int j = 0; j < s_ndrv; j++)
+        if (!s_drv[j].builtin && s_drv[j].probed && strcmp(s_drv[j].d->name, s_drv[i].d->name) == 0) return;
+    for (int k = 0; k < USB_MAX_DEVICES; k++) {
+        UsbDev* ud = &s_devs[k];
+        if (!ud->dev || ud->gone || !ud->cfg || ud->nifs == 0) continue;
+        if (drv_declined(ud, s_drv[i].d->name)) continue;
+        bool ok;
+        {
+            CallCtx c(i, ud);
+            ok = s_drv[i].d->probe && s_drv[i].d->probe(&s_api);
+        }
+        if (!ok) continue;
+        s_drv[i].probed  = true;
+        s_drv[i].dev     = (int8_t)k;
+        s_drv[i].running = false;
+        ulog("drv: %s now serves the device at addr %u", s_drv[i].d->name, ud->addr);
+#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+        fifo_note(ud, true);
+#endif
+        return;
+    }
+}
+
+// Drivers gave[0..n) gave up on their devices in this pass of the usb_task
+// loop: a start that failed and left want() false (the driver dropped its
+// own profile, the no-retry-spin rule; the storage driver does it for a
+// card reader with no card, whose unit never becomes ready). Each is
+// unbound, its name kept on that device, and offered to the other attached
+// devices: a built-in by offer_builtin, a module by rescan_device on each
+// device (which loads the modules a device's interfaces match and unloads
+// the ones no device takes). A device whose declined list is full keeps the
+// driver bound and unstarted: without its name on the list the device would
+// be offered the driver again at once.
+static void driver_gave_up(const int8_t* gave, int n) {
+    int  freed_builtin[USB_MAX_DRIVERS];
+    int  nfreed    = 0;
+    bool dyn_freed = false;
+    for (int g = 0; g < n; g++) {
+        DrvSlot* st = &s_drv[gave[g]];
+        UsbDev*  ud = slot_dev(gave[g]);
+        if (!ud) continue;
+        if (ud->ndeclined >= USB_DEV_DECLINES) {
+            ulog("drv: %s gave up on the device at addr %u; it stays bound (%d declines kept already)",
+                 st->d->name, ud->addr, USB_DEV_DECLINES);
+            continue;
+        }
+        strncpy(ud->declined[ud->ndeclined], st->d->name, sizeof(ud->declined[0]) - 1);
+        ud->declined[ud->ndeclined][sizeof(ud->declined[0]) - 1] = '\0';
+        ud->ndeclined++;
+        ulog("drv: %s gave up on the device at addr %u; offered to the others", st->d->name, ud->addr);
+        st->probed = false;
+        st->dev    = -1;
+        if (st->builtin) freed_builtin[nfreed++] = gave[g];
+        else             dyn_freed = true;
+    }
+    for (int f = 0; f < nfreed; f++) offer_builtin(freed_builtin[f]);
+    if (dyn_freed) {
+        for (int k = 0; k < USB_MAX_DEVICES; k++)
+            if (s_devs[k].dev && !s_devs[k].gone) rescan_device(&s_devs[k]);
+        dyn_unload_unprobed();
+    }
 }
 
 // ── Host task ────────────────────────────────────────────────────────────────
@@ -2380,21 +2462,27 @@ static void usb_task(void*) {
         // Per-driver want/start/stop + tick. want() folds in driver prefs
         // (audio routing) and driver give-up (a start failure that
         // invalidates the driver's own profile drops want to false — the
-        // monolith's no-retry-spin semantics). Don't START mid-guard.
+        // monolith's no-retry-spin semantics). Don't START mid-guard. The
+        // drivers that give up are handled after the pass (driver_gave_up
+        // can unload modules, which moves the slots).
+        int8_t gave[USB_MAX_DRIVERS];
+        int    ngave = 0;
         for (int i = 0; i < s_ndrv; i++) {
             DrvSlot* st = &s_drv[i];
             const UsbDriverDesc* d = st->d;
             if (!st->probed) continue;
             CallCtx c(i, slot_dev(i));
             bool w = d->want ? d->want() : true;
-            if (w && !st->running && !flash_guard_holds())
+            if (w && !st->running && !flash_guard_holds()) {
                 st->running = d->start(&s_api);
-            else if (!w && st->running) {
+                if (!st->running && d->want && !d->want()) gave[ngave++] = (int8_t)i;
+            } else if (!w && st->running) {
                 d->stop(&s_api, true);
                 st->running = false;
             }
             if (st->running && d->tick) d->tick(&s_api);
         }
+        if (ngave) driver_gave_up(gave, ngave);
 
 #if ESP_IDF_VERSION_MAJOR >= 5
         cam_service();
