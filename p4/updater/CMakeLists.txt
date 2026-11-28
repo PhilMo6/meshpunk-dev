@@ -11,6 +11,11 @@ cmake_minimum_required(VERSION 3.16)
 set(SDKCONFIG_DEFAULTS "${CMAKE_CURRENT_LIST_DIR}/../sdkconfig.board"
                        "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults")
 
+# ESP-IDF 5.5.6's SD/MMC protocol layer with the MESHPUNK stop command after
+# a failed transfer, built in place of IDF's components/sdmmc
+# (../libraries/sdmmc/MESHPUNK.md), as in the firmware.
+list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/../libraries/sdmmc")
+
 # The build is main, the components it requires, and every component the
 # component manager installs for this project. PlatformIO's builder takes the
 # build flags of generic files from the __pio_env component it adds to the IDF

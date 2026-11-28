@@ -18,6 +18,11 @@ list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/libraries/arduino_bl
 # IDF's components/usb (libraries/usb/MESHPUNK.md).
 list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/libraries/usb")
 
+# ESP-IDF 5.5.6's SD/MMC protocol layer with the MESHPUNK stop command after
+# a failed transfer, built in place of IDF's components/sdmmc
+# (libraries/sdmmc/MESHPUNK.md).
+list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/libraries/sdmmc")
+
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(meshpunk_p4)
 

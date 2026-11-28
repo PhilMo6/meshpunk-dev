@@ -18,6 +18,10 @@ list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/../p4/components")
 # place of the Arduino component's copy (sdkconfig.defaults,
 # CONFIG_ARDUINO_SELECTIVE_BLE; ../p4/libraries/arduino_ble/MESHPUNK.md).
 list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/../p4/libraries/arduino_ble")
+# ESP-IDF 5.5.6's SD/MMC protocol layer with the MESHPUNK stop command after
+# a failed transfer, built in place of IDF's components/sdmmc
+# (../p4/libraries/sdmmc/MESHPUNK.md).
+list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/../p4/libraries/sdmmc")
 
 # Settings: the S3 chip and board settings (sdkconfig.chip, which the updater
 # project in updater/ reads too), the firmware's (sdkconfig.defaults), then
