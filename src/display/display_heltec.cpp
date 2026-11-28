@@ -204,11 +204,20 @@ void display_dev_fill_black(void) {
 // Arduino 3 (the ESP-IDF 5 build) attaches LEDC by pin and picks the channel
 // and a timer of its own (esp32-hal-ledc.c: a timer already running this
 // frequency and resolution, else a free one), so the backlight's 44 kHz
-// timer is not the buzzer's (audio_heltec.cpp). Arduino 2 takes the channel
-// number; channel 1's timer is not channel 2's, the buzzer's.
+// timer is not the buzzer's (audio_heltec.cpp). Its ledcAttach() refuses a
+// pin that is already attached, and setup() calls this more than once
+// (main.cpp), so the pin is attached by the first call; nothing detaches it.
+// Arduino 2 takes the channel number; channel 1's timer is not channel 2's,
+// the buzzer's, and ledcSetup + ledcAttachPin may run again.
+#if ESP_IDF_VERSION_MAJOR >= 5
+static bool s_bl_attached = false;
+#endif
+
 void display_dev_backlight_init(void) {
 #if ESP_IDF_VERSION_MAJOR >= 5
-  if (!ledcAttach(HELTEC_TFT_BL_PIN, HELTEC_BL_FREQ, HELTEC_BL_RES_BITS))
+  if (s_bl_attached) return;
+  s_bl_attached = ledcAttach(HELTEC_TFT_BL_PIN, HELTEC_BL_FREQ, HELTEC_BL_RES_BITS);
+  if (!s_bl_attached)
     SLog.println("[DISPLAY] FAIL: LEDC attach for the backlight (GPIO44)");
 #else
   ledcSetup(HELTEC_BL_LEDC_CH, HELTEC_BL_FREQ, HELTEC_BL_RES_BITS);
