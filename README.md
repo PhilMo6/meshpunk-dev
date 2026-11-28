@@ -59,7 +59,7 @@ your hardware.
 - DOS emulator! A full 386 PC with VGA, Adlib, Sound Blaster and a PS/2 mouse, running real DOS from .img disk images — or point it at a folder of games on your SD card and it becomes a writable C: drive. No disks yet? The app's **Download DOS** button fetches ready-made FreeDOS boot disks straight to the device over WiFi. The trackball works as a mouse (with a DOS mouse driver loaded) or as arrow keys.
 - MP3 music player with a tag-based library, playlists, and auto-organizing by artist/album
 - Background apps — music keeps playing while you use the rest of the device
-- USB host support (Tools > USB Host): plug devices in — a USB-C audio adapter (routes all device audio), a gamepad (map it to controls for any game via the Games > Gamepad app), a mouse (moves focus, click selects), a keyboard, or a thumb drive (browsable as the `U:` drive). Gamepad, mouse and link-cable drivers download automatically from the App Library. **The device supplies no USB power — see [USB accessories](#usb-accessories) for what adapter you need.**
+- USB host support (Tools > USB Host): plug devices in — a USB-C audio adapter (routes all device audio), a gamepad (map it to controls for any game via the Games > Gamepad app), a mouse (moves focus, click selects), a keyboard, a thumb drive (browsable as the `U:` drive) or a webcam (photos with the Camera app, QR codes with the QR Scanner app) — several at once through a USB hub. Gamepad, mouse, link-cable and webcam drivers are downloads from the App Library: an app that needs one brings it, and Tools > USB Host offers the driver of an accessory that has none. **Whether the device powers the accessory depends on the board — see [USB accessories](#usb-accessories).**
 - Themes! make Meshpunk look the way you want. 15 themes are included!
 - File manager (Tools > Files) for both internal flash and SD
 - App Library — browse and install apps and themes straight from GitHub over WiFi, and update the ones you already have, no reflash needed
@@ -368,9 +368,15 @@ For full function, the keyboard MCU can be reflashed with [LilyGo's keyboard fir
 
 ### USB accessories
 
-The device can act as a USB host (Tools → USB Host → **Start**), so you can attach an audio adapter, keyboard, mouse, gamepad or thumb drive. Press **Stop** when finished — host mode runs background tasks the whole time it is on.
+The device can act as a USB host (Tools → USB Host → **Start**), so you can attach an audio adapter, keyboard, mouse, gamepad, thumb drive or webcam, several at once through a USB hub. Press **Stop** when finished — host mode runs background tasks the whole time it is on.
 
-**The device supplies no power over USB.** If nothing happens when you plug something in, that is almost always why. Two kinds of adapter cover everything, and any generic one of either kind works:
+Power depends on the board:
+
+- **Wio Tracker L2** powers the accessory from its USB-C port while host mode is on: 5 V turns on when an accessory is plugged in. A USB-A accessory needs a plain USB-C OTG adapter. While host mode is on, a charger plugged into the port does not charge the device — press **Stop** to charge.
+- **T-Display P4**: plug accessories into the USB-A socket. It supplies 5 V whenever the board is powered through either USB-C port; on battery alone it is unpowered.
+- **T-Deck and Heltec V4** supply no power over USB, as below.
+
+**On the T-Deck and the Heltec V4 the device supplies no power over USB.** If nothing happens when you plug something in, that is almost always why. Two kinds of adapter cover everything, and any generic one of either kind works:
 
 | You want to attach | Use | Notes |
 | --- | --- | --- |
@@ -379,13 +385,18 @@ The device can act as a USB host (Tools → USB Host → **Start**), so you can 
 
 An accessory with its own power supply or battery works without any adapter.
 
-**USB hubs are not supported.** The firmware recognises a hub and refuses it (`usb_core.cpp` — single device only until IDF5), so it is one accessory at a time.
+**USB hubs** work: several accessories at once, one line each in Tools → USB Host with the driver serving it. Use a hub with its own power supply — a hub that loses power drops every device on it. Each driver serves one device at a time, so a second keyboard or gamepad gets no driver; if an accessory carries more than one kind, such as a gamepad dongle with a keyboard part, plug the keyboard in first.
 
-Drivers for the gamepad, mouse and link cable download automatically from the App Library the first time they are needed.
+- On the ESP32-S3 boards (T-Deck, Heltec V4, Wio Tracker L2) the USB port runs at full speed and has 8 channels; every device takes two or three, so a hub with two accessories fits and a third may get no driver.
+- On the T-Display P4 the port runs at high speed. A keyboard, mouse or gamepad behind a high-speed hub is reached through the hub: the first one restarts host mode once, and while one of them is attached, webcams and USB audio adapters do not work. Once every accessory is unplugged, a webcam or audio adapter that is plugged in restarts host mode once more and works.
+
+**Webcams** work with the Camera app (photos) and the QR Scanner app (QR codes), through the webcam driver. The T-Display P4, which has a camera of its own, comes with the two apps and the driver installed. The ESP32-S3 boards have no camera, so there all three are downloads: installing either app from the App Library (Tools) brings the driver with it. A webcam needs the MJPEG format, which nearly every webcam has. On the ESP32-S3 boards a webcam offers only its smaller picture sizes (for example up to 800x600), some webcams send only uncompressed pictures there and cannot be used, plugging one in restarts host mode once, and a webcam and an audio adapter do not work at the same time.
+
+**Drivers.** The keyboard, audio adapter and thumb drive drivers are part of the firmware. The gamepad, mouse, link cable and webcam drivers are downloads from the App Library: an app that needs one installs it along with the app, and when an accessory is plugged in whose driver is missing, Tools → USB Host shows an **Install driver** button (WiFi must be on); after the install the accessory works without being plugged in again.
 
 ### USB drive mode
 
-Tools → USB Drive shares the SD card with a PC: plug the device into the PC, press **Start sharing**, and it appears as a removable USB drive (~1 MB/s — the chip's USB is full-speed). While sharing, the PC owns the card exclusively: apps lose the SD drive and the mesh radio pauses. Eject the drive on the PC, then press **Stop** (or just leave the app) — the card remounts and the mesh resumes. Internal files can be shared by copying them to SD in Tools → Files first. After a drive session, USB **host** mode (Tools → USB Host) needs a reboot.
+Tools → USB Drive shares the SD card with a PC: plug the device into the PC, press **Start sharing**, and it appears as a removable USB drive (~1 MB/s on the ESP32-S3 boards, whose USB is full-speed; the T-Display P4 shares over high-speed USB from its OTG USB-C port, not the serial one). While sharing, the PC owns the card exclusively: apps lose the SD drive and the mesh radio pauses. Eject the drive on the PC, then press **Stop** (or just leave the app) — the card remounts and the mesh resumes. Internal files can be shared by copying them to SD in Tools → Files first. On the ESP32-S3 boards, USB **host** mode (Tools → USB Host) needs a reboot after a drive session; on the T-Display P4 the two modes take turns — stop one before starting the other.
 
 ### SD card wear protection
 

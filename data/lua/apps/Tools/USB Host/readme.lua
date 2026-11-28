@@ -1,10 +1,16 @@
 local caps, dev = ...
+local p4 = dev.name == "tdisplay_p4"
+-- Firmware level 17: several devices at once and hubs on every board, USB
+-- cameras on the ESP32-S3 boards, the T-Display P4's driver downloads, the
+-- webcam driver as a download (on the T-Display P4 it comes with the
+-- device) and this app's driver offer.
+local fw17 = (dev.fw_api or 0) >= 17
 
 local body = [[
 Runs the device as a USB host so you can plug accessories into it.
 ]]
 
-if dev.name == "tdisplay_p4" then
+if p4 then
     body = body .. [[
 
 POWER
@@ -32,7 +38,28 @@ Any generic adapter of either kind works. The USB accessories page in the guide 
 ]]
 end
 
-if dev.name == "tdisplay_p4" then
+if fw17 then
+    body = body .. [[
+
+HUBS
+Several accessories work at once through a USB hub, and the list shows one line per device with the driver serving it. Use a hub with its own power supply: a hub that loses power drops every device on it.
+
+Each driver serves one device at a time, so a second keyboard or a second gamepad gets no driver. Some accessories carry more than one kind, such as a gamepad dongle with a keyboard part: plug the keyboard in first, or the dongle may take the keyboard driver.
+]]
+    if p4 then
+        body = body .. [[
+
+A keyboard, mouse or gamepad behind a high-speed hub is reached through the hub: the first one restarts host mode once (the list empties and fills again), and while one of them is attached, webcams and audio adapters do not work. Once every accessory is unplugged, a webcam or audio adapter that is plugged in restarts host mode once more and works. With no such device behind the hub, everything works as usual.
+]]
+    else
+        body = body .. [[
+
+This chip's USB has 8 channels and every device takes two or three, so a hub with two accessories fits; a third one may get no driver.
+
+Plugging in a webcam restarts host mode once to make room for its pictures, and the other accessories connect again. A webcam and an audio adapter do not work at the same time.
+]]
+    end
+elseif p4 then
     body = body .. [[
 
 One accessory at a time; a USB hub between the device and the accessory is accepted.
@@ -57,10 +84,26 @@ WHAT WORKS
 - Thumb drive: browsable as the U: drive in Tools > Files.
 ]]
 
-if dev.name == "tdisplay_p4" then
+if fw17 and p4 then
+    body = body .. [[- Webcam: photos with Tools > Camera, QR codes with Tools > QR Scanner. Both apps and the webcam driver come with this device.
+]]
+elseif fw17 then
+    body = body .. [[- Webcam: photos with the Camera app, QR codes with the QR Scanner app. Both are in the App Library, which installs the webcam driver with them.
+]]
+elseif p4 then
+    body = body .. [[- Webcam: photos with Tools > Camera, from the App Library.
+]]
+end
+
+if p4 and not fw17 then
     body = body .. [[
 
 The keyboard, audio adapter and thumb drive drivers are built in. The gamepad, mouse and link cable need drivers from the App Library, which has no builds for this board yet.]]
+elseif fw17 then
+    body = body .. [[
+
+DRIVERS
+The keyboard, audio adapter and thumb drive drivers are part of the firmware. The gamepad, mouse, link cable and webcam drivers are downloads from the App Library. An app that needs one installs it along with the app. When an accessory is plugged in whose driver is missing, an "Install driver" button appears under the device list (WiFi must be on): press it, and the accessory works without being plugged in again. When its driver is installed in an older version that no longer serves it, the button offers the update ("Update driver") instead. USB drivers lists the installed drivers and the ones in the App Library; a driver removed or disabled there stops serving at the next plug.]]
 else
     body = body .. [[
 
@@ -79,7 +122,7 @@ body = body .. [[
 
 Tools > USB Drive is the opposite arrangement - the device plugs into a PC and the PC supplies the power.]]
 
-if dev.name == "tdisplay_p4" then
+if p4 then
     body = body .. [[ Use the OTG USB-C port for it, not the serial one. The two modes take turns on the port: stop one before starting the other.]]
 else
     body = body .. [[ Only one of the two can own the USB port, so after a USB Drive session the device needs a reboot before host mode will work again.]]

@@ -15,29 +15,46 @@
 # unchanged; -Arch s3idf5 = idf5/espserial.drv.elf for the S3 boards'
 # ESP-IDF 5 firmware (s3/): the IDF 5 Xtensa toolchain (GCC 14.2.0), ABI
 # version 5 in e_ident[EI_ABIVERSION] (../module_abi.ps1), and the UND list
-# checked against driver_exports[] (a miss fails the build).
+# checked against driver_exports[] (a miss fails the build); -Arch rv32 =
+# espserial.drv.rv32.elf for the T-Display P4 (the mtlite / meshcore
+# modules' pattern): the riscv32-esp toolchain, the P4 firmware's ISA and
+# float ABI (rv32imafc, ilp32f), -mno-relax, and no -lgcc (the toolchain's
+# libgcc.a is not position-independent: every builtin comes from
+# driver_exports[]).
 param(
-    [ValidateSet("s3", "s3idf5")]
+    [ValidateSet("s3", "s3idf5", "rv32")]
     [string]$Arch = "s3"
 )
 
 . (Join-Path $PSScriptRoot "..\module_abi.ps1")
 
-if ($Arch -eq "s3idf5") {
-    $toolchain = $XTENSA_IDF5_BIN
-    $OUT = "idf5\espserial.drv.elf"
-    if (-not (Test-Path "idf5")) { New-Item -ItemType Directory "idf5" | Out-Null }
+$ARCH_CFLAGS = @("-mlongcalls")
+$LIBS = @("-lgcc")
+if ($Arch -eq "rv32") {
+    $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-riscv32-esp\bin"
+    $CXX     = "$toolchain\riscv32-esp-elf-g++.exe"
+    $READELF = "$toolchain\riscv32-esp-elf-readelf.exe"
+    $OUT = "espserial.drv.rv32.elf"
+    $ARCH_CFLAGS = @("-march=rv32imafc_zicsr_zifencei", "-mabi=ilp32f", "-mno-relax")
+    $LIBS = @()
 } else {
-    $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp32s3\bin"
-    $OUT = "espserial.drv.elf"
+    if ($Arch -eq "s3idf5") {
+        $toolchain = $XTENSA_IDF5_BIN
+        $OUT = "idf5\espserial.drv.elf"
+        if (-not (Test-Path "idf5")) { New-Item -ItemType Directory "idf5" | Out-Null }
+    } else {
+        $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp32s3\bin"
+        $OUT = "espserial.drv.elf"
+    }
+    $CXX     = "$toolchain\xtensa-esp32s3-elf-g++.exe"
+    $READELF = "$toolchain\xtensa-esp32s3-elf-readelf.exe"
 }
-$CXX     = "$toolchain\xtensa-esp32s3-elf-g++.exe"
-$READELF = "$toolchain\xtensa-esp32s3-elf-readelf.exe"
 
 $SRC = "main.cpp"
 
 $FLAGS = @(
-    "-shared", "-fPIC", "-fno-common", "-Os", "-mlongcalls",
+    "-shared", "-fPIC", "-fno-common", "-Os"
+) + $ARCH_CFLAGS + @(
     "-ffunction-sections", "-fdata-sections",
     "-fno-rtti", "-fno-exceptions", "-std=gnu++17",
     "-fno-builtin-snprintf",
@@ -50,7 +67,7 @@ $FLAGS = @(
 )
 
 Write-Host "  CXX  $SRC -> $OUT"
-& $CXX @FLAGS -o $OUT $SRC "-lgcc"
+& $CXX @FLAGS -o $OUT $SRC @LIBS
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Compilation failed!"
     exit 1
@@ -62,7 +79,7 @@ Write-Host "Success: $OUT ($([math]::Round($size / 1KB)) KB)"
 
 Write-Host ""
 Write-Host "Undefined symbols (each must be in driver_exports[], src/elf_host.cpp):"
-$exported = if ($Arch -eq "s3idf5") { Get-ExportNames "driver_exports" $Arch } else { $null }
+$exported = if ($Arch -ne "s3") { Get-ExportNames "driver_exports" $Arch } else { $null }
 $missing = @()
 & $READELF -W --dyn-syms $OUT | Select-String "\bUND\b" | ForEach-Object {
     $parts = ($_ -replace '\s+', ' ').Trim().Split(' ')

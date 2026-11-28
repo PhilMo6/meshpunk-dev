@@ -1,0 +1,20 @@
+qr.plugin.elf - Meshpunk's QR decoder plugin
+
+Meshpunk's own files: plugin.c, build.ps1, quirc/MESHPUNK.md.
+
+Third-party code:
+
+1. quirc - https://github.com/dlbeer/quirc, commit
+   f2e4271ae43a15d9263704e07bc86cba5697d74d
+   Copyright (C) 2010-2012 Daniel Beer <dlbeer@gmail.com>. ISC License
+   (quirc/LICENSE). quirc/ holds that repository's lib/ folder with the
+   edits quirc/MESHPUNK.md lists; each edit is marked MESHPUNK in the file.
+
+2. ZXing - https://github.com/zxing/zxing
+   Copyright 2009 ZXing authors. Apache License 2.0 (LICENSE-APACHE-2.0 in
+   this folder). None of that project's files is in this folder. binarize()
+   in plugin.c is written in C after the local-threshold method of its
+   core/src/main/java/com/google/zxing/common/HybridBinarizer.java: 8 x 8
+   pixel blocks, the 24-level contrast limit with the value taken from the
+   neighbouring blocks, and the mean of 5 x 5 blocks as each pixel's
+   threshold.

@@ -10,18 +10,29 @@ Highlights:
 - Background apps - music keeps playing while you do other things
 ]]
 
+-- Firmware level 17: several USB devices at once through a hub on every
+-- board, USB cameras on the ESP32-S3 boards (the Camera app and the webcam
+-- driver are downloads there; the T-Display P4 comes with both).
+local fw17 = (dev.fw_api or 0) >= 17
+
 if dev.name == "tdisplay_p4" then
-    body = body .. [[
-- USB accessories: keyboard, mouse, gamepad, thumb drive - plugged into the USB-A socket, powered while the device is on USB power (see the USB accessories page)
-]]
+    body = body .. (fw17 and [[
+- USB accessories: keyboard, mouse, gamepad, thumb drive, webcam, several at once through a USB hub - plugged into the USB-A socket, powered while the device is on USB power (see the USB accessories page)
+]] or [[
+- USB accessories: keyboard, mouse, gamepad, thumb drive, webcam - plugged into the USB-A socket, powered while the device is on USB power (see the USB accessories page)
+]])
 elseif dev.usb_power then
-    body = body .. [[
+    body = body .. (fw17 and [[
+- USB accessories: keyboard, mouse, gamepad, audio adapter, thumb drive, webcam (with the Camera app from the App Library), several at once through a USB hub - powered by the device itself (see the USB accessories page)
+]] or [[
 - USB accessories: keyboard, mouse, gamepad, audio adapter, thumb drive - powered by the device itself (see the USB accessories page)
-]]
+]])
 else
-    body = body .. [[
+    body = body .. (fw17 and [[
+- USB accessories: keyboard, mouse, gamepad, audio adapter, thumb drive, webcam (with the Camera app from the App Library), several at once through a USB hub (they need external power - see the USB accessories page)
+]] or [[
 - USB accessories: keyboard, mouse, gamepad, audio adapter, thumb drive (they need external power - see the USB accessories page)
-]]
+]])
 end
 
 -- What this particular device gives you to work with. Everything else in the

@@ -54,7 +54,7 @@ void mic_lua_close_session(const char* reason);
 // Drop every _mic_hold (Lua teardown: no app is left to release its own).
 void mic_lua_release_holds(const char* reason);
 
-// A session is open (audio/audio_plugin.cpp: a plugin's mic reads).
+// A session is open (plugin/plugin.cpp: a plugin's mic reads).
 bool mic_lua_owner_active(void);
 
 // Push-to-talk is armed or a session is open: the mic key is push-to-talk,

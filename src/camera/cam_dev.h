@@ -4,7 +4,9 @@
 // the P4's MIPI-CSI port, powered by an SGM38121 regulator), cam_usb_p4.cpp
 // (a USB camera on the P4's host port), cam_pictures_p4.cpp (the P4's JPEG
 // encoder and scaler, for frames of either camera), cam_none.cpp (T-Deck,
-// Heltec, Wio L2: no camera of any kind).
+// Heltec, Wio L2: no sensor; on their Arduino 2 builds no USB camera either),
+// cam_usb_s3.cpp (those boards' ESP-IDF 5 builds: a USB camera, decoded and
+// scaled in software, and the pictures).
 
 #pragma once
 
@@ -105,7 +107,8 @@ bool cam_usb_supported(void);
 bool cam_usb_present(void);
 // The attached camera's MJPEG modes in the order of its descriptors (its
 // default mode first), without the ones whose width is no multiple of 16
-// (the decoder writes rows of 16-pixel blocks). 0 without a camera.
+// (the P4's decoder writes rows of 16-pixel blocks; the S3 boards offer the
+// same list). 0 without a camera.
 int  cam_usb_modes(CamMode* out, int max);
 bool cam_usb_start(int mode);
 void cam_usb_stop(void);

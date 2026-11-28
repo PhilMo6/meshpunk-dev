@@ -14,8 +14,8 @@ $XTENSA_ABI_IDF5 = 5
 $XTENSA_IDF5_BIN = "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp-elf\bin"
 
 # The names a module can import from one export table (host_exports,
-# proto_exports, driver_exports in src/elf_host.cpp; audioplug_exports in
-# src/audio/audio_plugin.cpp: -Source, relative to the repo root) as the
+# proto_exports, driver_exports in src/elf_host.cpp; plugin_exports in
+# src/plugin/plugin.cpp: -Source, relative to the repo root) as the
 # firmware of -Arch links them: the plain { "name", ... } entries and, of
 # each U32_MANGLED("j", "m") entry, the spelling that firmware's toolchain
 # gives uint32_t ('j' with the Arduino 2 toolchain GCC 8.4.0 for Xtensa =

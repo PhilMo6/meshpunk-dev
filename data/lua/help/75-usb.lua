@@ -1,10 +1,18 @@
 local caps, dev = ...
+local p4 = dev.name == "tdisplay_p4"
+-- Firmware level 17: several devices at once and hubs on every board, USB
+-- cameras on the ESP32-S3 boards, the T-Display P4's driver downloads, the
+-- webcam driver as a download (on the T-Display P4 it comes with the
+-- device) and the driver offer in Tools > USB Host.
+local fw17 = (dev.fw_api or 0) >= 17
 
-local body = [[
+local body = (p4 or fw17) and [[
+The device can act as a USB host, so you can plug accessories into it: an audio adapter, a keyboard, a mouse, a gamepad, a thumb drive or a webcam.
+]] or [[
 The device can act as a USB host, so you can plug accessories into it: an audio adapter, a keyboard, a mouse, a gamepad, or a thumb drive.
 ]]
 
-if dev.name == "tdisplay_p4" then
+if p4 then
     body = body .. [[
 
 POWER
@@ -47,7 +55,26 @@ An accessory with its own power supply or battery works without any adapter.
 ]]
 end
 
-if dev.name == "tdisplay_p4" then
+if fw17 then
+    body = body .. [[
+
+HUBS
+Several accessories work at once through a USB hub; Tools > USB Host lists each device with the driver serving it. Use a hub with its own power supply: a hub that loses power drops every device on it.
+
+Each driver serves one device at a time, so a second keyboard or a second gamepad gets no driver. Some accessories carry more than one kind, such as a gamepad dongle with a keyboard part: plug the keyboard in first, or the dongle may take the keyboard driver.
+]]
+    if p4 then
+        body = body .. [[
+
+A keyboard, mouse or gamepad behind a high-speed hub is reached through the hub: the first one restarts host mode once, and while one of them is attached, webcams and audio adapters do not work. Once every accessory is unplugged, a webcam or audio adapter that is plugged in restarts host mode once more and works. With no such device behind the hub, everything works as usual.
+]]
+    else
+        body = body .. [[
+
+This chip's USB has 8 channels and every device takes two or three, so a hub with two accessories fits; a third one may get no driver.
+]]
+    end
+elseif p4 then
     body = body .. [[
 
 One accessory at a time; a USB hub between the device and the accessory is accepted.
@@ -72,10 +99,33 @@ WHAT WORKS
 - Thumb drive: browsable as the U: drive in Tools > Files.
 ]]
 
-if dev.name == "tdisplay_p4" then
+if fw17 and p4 then
+    body = body .. [[- Webcam: photos with Tools > Camera, QR codes with Tools > QR Scanner. Both apps and the webcam driver come with this device. A webcam needs the MJPEG format, which nearly every webcam has.
+]]
+elseif fw17 then
+    body = body .. [[- Webcam: photos with the Camera app, QR codes with the QR Scanner app. Both are in the App Library, which installs the webcam driver with them. A webcam needs the MJPEG format, which nearly every webcam has.
+]]
+elseif p4 then
+    body = body .. [[- Webcam: photos with Tools > Camera, from the App Library. It needs the MJPEG format, which nearly every webcam has.
+]]
+end
+if fw17 and not p4 then
+    body = body .. [[
+
+This chip's USB runs at full speed, so a webcam offers only its smaller picture sizes, and some webcams send only uncompressed pictures at that speed, which the Camera app cannot use. Plugging a webcam in restarts host mode once, and the other accessories connect again; a webcam and an audio adapter do not work at the same time.
+]]
+end
+
+if p4 and not fw17 then
     body = body .. [[
 
 The keyboard, audio adapter and thumb drive drivers are built in. The gamepad, mouse and link cable need drivers from the App Library, which has no builds for this board yet.
+]]
+elseif fw17 then
+    body = body .. [[
+
+DRIVERS
+The keyboard, audio adapter and thumb drive drivers are part of the firmware. The gamepad, mouse, link cable and webcam drivers are downloads from the App Library: an app that needs one installs it along with the app, and when an accessory is plugged in whose driver is missing, Tools > USB Host offers to install it (WiFi must be on); the accessory then works without being plugged in again. It offers the update the same way when the installed driver is an older version that no longer serves the accessory. USB drivers in that app lists the installed drivers and the ones in the App Library.
 ]]
 else
     body = body .. [[
@@ -99,7 +149,7 @@ body = body .. [[
 NOT THE SAME AS USB DRIVE
 Tools > USB Drive is the opposite arrangement: the device plugs into a PC and appears as a removable drive, and the PC supplies the power.]]
 
-if dev.name == "tdisplay_p4" then
+if p4 then
     body = body .. [[ Use the OTG USB-C port for it, not the serial one. The two modes take turns on the port: stop one before starting the other.]]
 else
     body = body .. [[ Only one of the two can own the USB port, so after a USB Drive session the device needs a reboot before host mode will work again.]]

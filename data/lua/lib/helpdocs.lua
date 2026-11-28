@@ -72,7 +72,9 @@ end
 
 -- Board identity, audio kind and USB port power, so a page can name this
 -- device's release build, say where sound comes out, and say whether a USB
--- accessory needs its own power. Fresh table per page, same as caps.
+-- accessory needs its own power; the firmware's API level and the camera, so
+-- a page can say what this firmware does (a page's own environment has no
+-- _FW_API and no bindings). Fresh table per page, same as caps.
 local function dev_snapshot()
     local ok, d = pcall(_device_caps)
     if not ok or type(d) ~= "table" then d = {} end
@@ -82,6 +84,11 @@ local function dev_snapshot()
         screen_w  = d.screen_w or 0,
         screen_h  = d.screen_h or 0,
         usb_power = d.usb_power or false, -- host mode powers the accessory (FW_API 15)
+        mic       = d.mic ~= nil,         -- the board has a microphone (FW_API 16)
+        plugin    = d.plugin ~= nil,      -- the firmware loads plugins (FW_API 17)
+        camera    = d.camera,             -- nil = no camera, "usb" = USB cameras only, else the
+                                          --   built-in sensor's name (FW_API 16)
+        fw_api    = tonumber(_FW_API) or 0, -- the firmware's API level
     }
 end
 

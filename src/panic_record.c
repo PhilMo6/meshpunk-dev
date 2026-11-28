@@ -1,0 +1,135 @@
+// panic_record.c — see panic_record.h.
+#include "panic_record.h"
+
+#include <esp_idf_version.h>
+#include <sdkconfig.h>
+
+#if ESP_IDF_VERSION_MAJOR >= 5 && CONFIG_IDF_TARGET_ESP32S3
+
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "esp_attr.h"
+#include "esp32-hal.h"                    // set_arduino_panic_handler, arduino_panic_info_t
+#include "esp_private/panic_internal.h"   // g_exc_frames, g_panic_abort, g_panic_abort_details
+#include "xtensa_context.h"               // XtExcFrame
+
+#define PANIC_RECORD_MAGIC  0x434E4150u   // "PANC"
+#define PANIC_RECORD_DEPTH  24            // backtrace entries kept
+#define PANIC_RECORD_REASON 32            // the longest IDF reason, "Interrupt wdt timeout on CPU0", fits
+#define PANIC_RECORD_TEXT   64            // bytes of an abort's message kept
+
+typedef struct {
+    uint32_t magic;
+    uint32_t aborted;                    // 1: esp_system_abort() (abort(), a failed assert)
+    uint32_t core;
+    uint32_t pc;                         // the instruction that raised the panic
+    uint32_t have_frame;                 // 1: cause and vaddr are the exception frame's
+    uint32_t cause;                      // EXCCAUSE (IDF's PANIC_RSN_* for its pseudo causes)
+    uint32_t vaddr;                      // EXCVADDR
+    uint32_t depth;                      // entries in bt
+    uint32_t bt_corrupt;                 // the walk met an insane frame
+    uint32_t bt_more;                    // the walk went on past bt
+    uint32_t bt[PANIC_RECORD_DEPTH];     // the backtrace's PCs, oldest last
+    char     reason[PANIC_RECORD_REASON];// IDF's exception name for the port's panic
+    char     text[PANIC_RECORD_TEXT];    // the abort's message (g_panic_abort_details)
+    uint32_t check;
+} panic_record_t;
+
+// RTC memory: a panic restart leaves it as it is, power-on leaves garbage
+// (the magic and the check word tell the two apart).
+static RTC_NOINIT_ATTR panic_record_t s_rec;
+// Set by the first panic of a boot (zeroed .bss at every boot): when both
+// cores panic, the first record stays.
+static bool s_recorded;
+
+// Over every word between the magic and the check word: the magic is
+// written after the check.
+static uint32_t record_check(const panic_record_t* r) {
+    const uint32_t* w = (const uint32_t*)r;
+    uint32_t c = 0x5EED1234u;
+    for (size_t i = 1; i < offsetof(panic_record_t, check) / sizeof(uint32_t); i++)
+        c = ((c << 5) | (c >> 27)) ^ w[i];
+    return c;
+}
+
+static void copy_str(char* dst, size_t len, const char* src) {
+    size_t i = 0;
+    if (src)
+        for (; i < len - 1 && src[i]; i++) dst[i] = src[i];
+    dst[i] = 0;
+}
+
+// Arduino's __wrap_esp_panic_handler (cores/esp32/esp32-hal-misc.c) calls
+// this with the backtrace it walked, before IDF's own handler prints and
+// restarts. IDF's port handler has re-enabled the flash cache by then
+// (port/panic_handler.c panic_enable_cache) and set g_exc_frames[core]
+// (panic_handler). An abort reaches it as the IllegalInstruction of
+// panic_abort()'s "ill"; g_panic_abort tells it apart, as
+// esp_panic_handler does.
+static void record_store(arduino_panic_info_t* info, void* arg) {
+    (void)arg;
+    if (s_recorded) return;
+    s_recorded = true;
+    s_rec.magic      = 0;
+    s_rec.aborted    = g_panic_abort ? 1u : 0u;
+    s_rec.core       = (uint32_t)info->core;
+    s_rec.pc         = (uint32_t)info->pc;
+    s_rec.have_frame = 0;
+    s_rec.cause      = 0;
+    s_rec.vaddr      = 0;
+    if (info->core >= 0 && info->core < SOC_CPU_CORES_NUM && g_exc_frames[info->core]) {
+        const XtExcFrame* xf = (const XtExcFrame*)g_exc_frames[info->core];
+        s_rec.have_frame = 1;
+        s_rec.cause      = (uint32_t)xf->exccause;
+        s_rec.vaddr      = (uint32_t)xf->excvaddr;
+    }
+    const unsigned n = info->backtrace_len < PANIC_RECORD_DEPTH ? info->backtrace_len : PANIC_RECORD_DEPTH;
+    for (unsigned i = 0; i < n; i++) s_rec.bt[i] = info->backtrace[i];
+    s_rec.depth      = n;
+    s_rec.bt_corrupt = info->backtrace_corrupt ? 1u : 0u;
+    s_rec.bt_more    = (info->backtrace_continues || info->backtrace_len > PANIC_RECORD_DEPTH) ? 1u : 0u;
+    copy_str(s_rec.reason, sizeof(s_rec.reason), info->reason);
+    copy_str(s_rec.text, sizeof(s_rec.text), g_panic_abort ? g_panic_abort_details : NULL);
+    s_rec.check = record_check(&s_rec);
+    s_rec.magic = PANIC_RECORD_MAGIC;
+}
+
+void panic_record_arm(void) {
+    set_arduino_panic_handler(record_store, NULL);
+}
+
+bool panic_record_take(char* line, size_t line_len, char* brief, size_t brief_len) {
+    const bool valid = s_rec.magic == PANIC_RECORD_MAGIC && s_rec.depth <= PANIC_RECORD_DEPTH &&
+                       s_rec.check == record_check(&s_rec);
+    s_rec.magic = 0;
+    if (!valid) return false;
+    s_rec.reason[PANIC_RECORD_REASON - 1] = 0;
+    s_rec.text[PANIC_RECORD_TEXT - 1] = 0;
+    const char* what = s_rec.aborted ? "abort" : (s_rec.reason[0] ? s_rec.reason : "panic");
+    int n = snprintf(line, line_len, "pc=0x%08" PRIx32 " %s core=%" PRIu32, s_rec.pc, what, s_rec.core);
+    if (s_rec.have_frame && n > 0 && (size_t)n < line_len)
+        n += snprintf(line + n, line_len - n, " cause=%" PRIu32 " vaddr=0x%08" PRIx32, s_rec.cause, s_rec.vaddr);
+    if (n > 0 && (size_t)n < line_len) n += snprintf(line + n, line_len - n, " bt=");
+    for (uint32_t i = 0; i < s_rec.depth && n > 0 && (size_t)n < line_len; i++)
+        n += snprintf(line + n, line_len - n, " 0x%08" PRIx32, s_rec.bt[i]);
+    if (n > 0 && (size_t)n < line_len)
+        n += snprintf(line + n, line_len - n, "%s%s", s_rec.bt_corrupt ? " |<-CORRUPTED" : "",
+                      s_rec.bt_more ? " |<-CONTINUES" : "");
+    if (s_rec.text[0] && n > 0 && (size_t)n < line_len)
+        snprintf(line + n, line_len - n, " msg=\"%s\"", s_rec.text);
+    snprintf(brief, brief_len, "%s at 0x%08" PRIx32, what, s_rec.pc);
+    return true;
+}
+
+#else
+
+void panic_record_arm(void) {}
+
+bool panic_record_take(char* line, size_t line_len, char* brief, size_t brief_len) {
+    (void)line; (void)line_len; (void)brief; (void)brief_len;
+    return false;
+}
+
+#endif

@@ -2,8 +2,6 @@
 
 #include "cam_lua.h"
 #include "cam_capture.h"
-#include "cam_qr.h"
-#include "../img_bridge.h"
 
 #include <Arduino.h>
 extern "C" {
@@ -30,11 +28,8 @@ static void session_close(const char* reason) {
   s_owner[0] = 0;
 }
 
-// A scan of an image runs without a session, so the scanner is ended here
-// and by _cam_close as well as by the session's close.
 void cam_lua_close_all(const char* reason) {
   session_close(reason);
-  cam_qr_end();
 }
 
 void cam_lua_standby(bool asleep) {
@@ -136,7 +131,6 @@ static int l_cam_open(lua_State* L) {
 static int l_cam_close(lua_State* L) {
   (void)L;
   session_close("closed by its owner");
-  cam_qr_end();
   return 0;
 }
 
@@ -310,82 +304,7 @@ static int l_cam_get(lua_State* L) {
   return 1;
 }
 
-static int l_cam_qr_scan(lua_State* L) {
-  int scale = 0;
-  bool has_image = false;
-  const void* image = NULL;
-  if (lua_istable(L, 1)) {
-    lua_getfield(L, 1, "scale");
-    if (!lua_isnil(L, -1)) scale = (int)luaL_checkinteger(L, -1);
-    lua_pop(L, 1);
-    lua_getfield(L, 1, "image");
-    if (!lua_isnil(L, -1)) {
-      has_image = true;
-      image = lua_touserdata(L, -1);
-    }
-    lua_pop(L, 1);
-  }
-  char err[64];
-  err[0] = 0;
-  if (has_image) {
-    const uint16_t* px = NULL;
-    uint32_t w = 0, h = 0;
-    if (!image || !img_bridge_rgb565(image, &px, &w, &h)) return push_err(L, "not an open image");
-    if (w > 0xFFFFu || h > 0xFFFFu) return push_err(L, "the image is too big");
-    CamFrame f;
-    memset(&f, 0, sizeof(f));
-    f.data = (const uint8_t*)px;
-    f.len  = (size_t)w * h * 2;
-    f.w    = (uint16_t)w;
-    f.h    = (uint16_t)h;
-    if (!cam_qr_scan(&f, scale, err, sizeof(err))) return push_err(L, err);
-    lua_pushboolean(L, 1);
-    return 1;
-  }
-  if (!s_owner[0]) return push_err(L, "no session");
-  const CamFrame* f = cam_capture_frame();
-  if (!f) return push_err(L, "no frame (call _cam_grab first)");
-  if (!cam_qr_scan(f, scale, err, sizeof(err))) return push_err(L, err);
-  lua_pushboolean(L, 1);
-  return 1;
-}
-
-static const char* qr_type_name(int t) {
-  switch (t) {
-    case 1:  return "numeric";
-    case 2:  return "alphanumeric";
-    case 4:  return "byte";
-    case 8:  return "kanji";
-    default: return "unknown";
-  }
-}
-
-static int l_cam_qr_poll(lua_State* L) {
-  CamQrResult r;
-  if (!cam_qr_poll(&r)) { lua_pushnil(L); return 1; }
-  lua_newtable(L);
-  lua_pushinteger(L, r.codes);   lua_setfield(L, -2, "codes");
-  if (r.text) {
-    const char ecc[2] = { r.ecc, 0 };
-    lua_pushlstring(L, (const char*)r.text, r.len); lua_setfield(L, -2, "text");
-    lua_pushinteger(L, r.version);                  lua_setfield(L, -2, "version");
-    lua_pushstring(L, ecc);                         lua_setfield(L, -2, "ecc");
-    lua_pushstring(L, qr_type_name(r.data_type));   lua_setfield(L, -2, "type");
-    if (r.eci) { lua_pushinteger(L, (lua_Integer)r.eci); lua_setfield(L, -2, "eci"); }
-  } else if (r.error) {
-    lua_pushstring(L, r.error); lua_setfield(L, -2, "error");
-  }
-  lua_pushinteger(L, r.w);                        lua_setfield(L, -2, "w");
-  lua_pushinteger(L, r.h);                        lua_setfield(L, -2, "h");
-  lua_pushboolean(L, r.bright);                   lua_setfield(L, -2, "bright");
-  lua_pushinteger(L, (lua_Integer)r.grey_ms);     lua_setfield(L, -2, "grey_ms");
-  lua_pushinteger(L, (lua_Integer)r.scan_ms);     lua_setfield(L, -2, "scan_ms");
-  return 1;
-}
-
 void cam_register_lua(lua_State* L) {
-  lua_register(L, "_cam_qr_scan",     l_cam_qr_scan);
-  lua_register(L, "_cam_qr_poll",     l_cam_qr_poll);
   lua_register(L, "_cam_info",        l_cam_info);
   lua_register(L, "_cam_open",        l_cam_open);
   lua_register(L, "_cam_close",       l_cam_close);

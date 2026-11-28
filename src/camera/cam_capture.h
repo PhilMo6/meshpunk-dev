@@ -28,8 +28,8 @@ int cam_capture_modes(const char* id, CamMode* out, int max);
 // mode = an index into cam_capture_modes(id). False = no such camera or
 // mode, the start failed ([CAM] FAIL line in the log), or a session is open.
 bool cam_capture_open(const char* id, int mode);
-// Ends the QR scanner (cam_qr.h), frees the viewfinder pictures, releases
-// the latched frame, stops the hardware. No-op without a session.
+// Frees the viewfinder pictures, releases the latched frame, stops the
+// hardware. No-op without a session.
 void cam_capture_close(void);
 bool cam_capture_is_open(void);
 // The session's camera id, NULL without a session.
@@ -87,9 +87,10 @@ typedef enum { CAM_FILE_JPEG = 0, CAM_FILE_BMP } CamFileKind;
 // folders are created. BMP is the frame's 16-bit pixels. JPEG: a frame that
 // came as a JPEG image (a USB camera's) is written as the camera sent it,
 // with the standard Huffman tables added when it has none, and quality does
-// not apply; any other frame goes through the hardware encoder at quality
-// 1..100. turn_cw (0, 90, 180, 270) turns the picture clockwise first, and a
-// turned picture always goes through the encoder. *bytes = the file's size.
+// not apply; any other frame goes through the board's encoder
+// (cam_hw_encode_jpeg) at quality 1..100. turn_cw (0, 90, 180, 270) turns the
+// picture clockwise first, and a turned picture always goes through the
+// encoder. *bytes = the file's size.
 // False with the reason in err.
 bool cam_capture_save(const char* path, CamFileKind kind, int quality, int turn_cw,
                       size_t* bytes, char* err, size_t err_n);
@@ -105,3 +106,14 @@ const void* cam_capture_view_new(int max_w, int max_h, int turn_cw, bool mirror,
 // Scales the latched frame into it. False = not a view of this session, no
 // latched frame, or the scaler failed ([CAM] FAIL line).
 bool cam_capture_view_update(const void* dsc);
+
+// ── JPEG helpers, shared with the hardware layers ────────────────────────────
+// The JPEG standard's Huffman tables (ISO/IEC 10918-1, Annex K.3.3) as the
+// four DHT segments of a file (cam_jpeg_dht.inc), for MJPEG frames, which
+// leave them out.
+extern const uint8_t cam_jpeg_std_dht[];
+extern const size_t  cam_jpeg_std_dht_len;
+// Walks a JPEG image's segments from its start to its first scan. Returns
+// the offset of that scan's SOS marker, 0 when the bytes are not a JPEG
+// image that far; *has_dht = a Huffman table segment stands before it.
+size_t cam_jpeg_first_scan(const uint8_t* d, size_t n, bool* has_dht);

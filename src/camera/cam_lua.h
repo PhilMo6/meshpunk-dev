@@ -22,9 +22,7 @@
 //                                       an index into that camera's modes (default 1). Powers the
 //                                       camera and starts the stream
 //   _cam_close()                        ends the session: every viewfinder picture of it is freed (stop
-//                                       the widgets drawing from them first), the camera is stopped.
-//                                       Also ends the QR scanner (below), with or without a session:
-//                                       waits for a scan that runs, frees the scanner's memory
+//                                       the widgets drawing from them first), the camera is stopped
 //   _cam_owner() -> name | nil
 //   _cam_grab([timeout_ms]) -> seq, w, h | nil, err
 //                                       latches the newest frame for the calls below and drops the one
@@ -58,30 +56,13 @@
 //                                       "test_pattern" (boolean: the sensor's colour bars in place of
 //                                       the scene). They last for the session; _cam_get answers nil
 //                                       for one not set in it
-//   _cam_qr_scan([opts]) -> true | nil, err
-//                                       starts a QR-code scan of the latched frame and returns at once:
-//                                       the grey picture is made now (the frame may be grabbed again
-//                                       right after), finding and decoding run in the background.
-//                                       opts.scale = 1..4 reduces the picture by that factor first
-//                                       (default: 2 for frames over a million pixels, else 1).
-//                                       opts.image = an image handle of _img_open / _img_scale: that
-//                                       picture is scanned instead, no session needed (it may be
-//                                       closed once the call returns). Every second scan stretches
-//                                       the top of the grey range first (bright = true in the
-//                                       result). err: a scan is running, no frame, not an open
-//                                       image, no decoder on this device
-//   _cam_qr_poll() -> table | nil       nil while a scan runs or when none finished since the last
-//                                       call; else codes = QR codes seen, and either text (the data of
-//                                       the first that decoded, any bytes), version, ecc ("L" | "M" |
-//                                       "Q" | "H"), type ("numeric" | "alphanumeric" | "byte" |
-//                                       "kanji"), eci (when the code names one; 26 = UTF-8), or error
-//                                       (why the first code seen did not decode); and w, h (the grey
-//                                       picture), bright, grey_ms, scan_ms
+//
+// The latched frame is also what `_plugin_picture` (plugin/plugin.cpp) hands
+// to a loaded plugin as a grey picture.
 //
 // Standby stops the hardware and the wake starts it again, in the same mode
 // with the controls set again; the session and its viewfinder pictures stay,
-// a latched frame is dropped. Lua teardown ends the session and the QR
-// scanner.
+// a latched frame is dropped. Lua teardown ends the session.
 
 #pragma once
 
@@ -91,9 +72,8 @@ extern "C" {
 
 void cam_register_lua(lua_State* L);
 
-// End the session and the QR scanner from the C side (Lua teardown, after
-// lua_close has deleted the widgets that draw from its viewfinder pictures);
-// no-op without either.
+// End the session from the C side (Lua teardown, after lua_close has deleted
+// the widgets that draw from its viewfinder pictures); no-op without one.
 void cam_lua_close_all(const char* reason);
 
 // Standby and wake (see above); no-op without a session.

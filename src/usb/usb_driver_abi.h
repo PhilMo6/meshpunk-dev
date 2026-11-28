@@ -32,6 +32,13 @@
 //    table deliberately has no malloc.
 //  - Stack budget: <= 2KB per driver call (everything runs on usb_task's
 //    8KB stack).
+//  - Several devices can be attached at once (behind a hub). A driver serves
+//    one device at a time: the one it probed true for. The calls below that
+//    name no device (device_desc, config_desc, claim_interface,
+//    release_interface, control, pipe_open) act on that device; a pipe's
+//    calls act on the device it was opened for. control() from outside
+//    usb_task works only while one device is attached: pipe_control() names
+//    the device through a pipe.
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -72,6 +79,26 @@ typedef struct {
     bool (*send)(const uint8_t* d, uint32_t n);
 } UsbLinkOps;
 
+// Camera socket: a camera driver registers its modes and these operations;
+// the firmware's camera code (src/usb_cam.h) opens one stream at a time
+// through them. One binding at a time. open() negotiates `mode` with the
+// camera and starts its stream, close() stops it; the core calls both in
+// usb_task. While a stream is open the driver hands every frame over
+// through cam_frame_begin / cam_frame_end.
+#define USB_CAM_FMT_MJPEG 1          // each frame is one JPEG image
+#define USB_CAM_MODES_MAX 64         // modes a driver can register
+
+typedef struct {
+    uint8_t  format;                 // USB_CAM_FMT_*
+    uint16_t w, h;
+    uint16_t fps;                    // the mode's default frame rate, rounded
+} UsbCamMode;
+
+typedef struct {
+    bool (*open)(const UsbCamMode* mode);
+    void (*close)(void);
+} UsbCamOps;
+
 // Host services passed to every driver call. All function pointers valid
 // for the lifetime of the USB session; descriptor pointers valid from
 // probe until the stop(dev_present=false)/detach that follows DEV_GONE.
@@ -81,7 +108,7 @@ typedef struct UsbHostApi {
     // Logging → the Tools/USB ring (serial is dead in host mode).
     void (*log)(const char* fmt, ...);
 
-    // Cached descriptors of the attached device (read-only; the audio
+    // Cached descriptors of the driver's device (read-only; the audio
     // driver's MPS patch is a core-internal privilege, not an ABI feature).
     const void* (*device_desc)(void);        // const usb_device_desc_t*
     const void* (*config_desc)(void);        // const usb_config_desc_t*
@@ -139,6 +166,8 @@ typedef struct UsbHostApi {
     // Misc.
     uint32_t (*ticks_ms)(void);
     void     (*delay_ms)(uint32_t ms);
+    // True from the request for a guarded internal-flash write until the
+    // core ends the pause it made for it (the drivers' resume() follows).
     bool     (*flash_guard_pending)(void);
     // Pump the host event handlers once (blocking up to ms). usb_task
     // context ONLY (no-op elsewhere) — for stop() paths that must keep
@@ -194,6 +223,53 @@ typedef struct UsbHostApi {
     void     (*file_close)(const void* self);
     bool     (*file_create)(const void* self, const char* path);
     int32_t  (*file_write)(const void* self, const uint8_t* buf, uint32_t len);
+
+    // ── Control request through a pipe's device ─────────────────────────────
+    // control(), sent to the device pipe p was opened for. DUAL-CONTEXT (any
+    // task), for requests made outside usb_task while several devices are
+    // attached. Present from FW_API 17.
+    bool (*pipe_control)(UsbPipe* p, uint8_t bmReqType, uint8_t bReq, uint16_t wValue,
+                         uint16_t wIndex, uint8_t* data, uint16_t wLength);
+
+    // ── Isochronous IN pipes ────────────────────────────────────────────────
+    // Present from FW_API 17, on the ESP-IDF 5 firmwares (on the S3 boards'
+    // Arduino 2 firmware in_packet_max returns 0 and iso_open NULL).
+    //
+    // in_packet_max(): the largest packet an IN endpoint may carry on this
+    // host controller as it is installed now; an interface claim or a pipe
+    // with a larger one is refused.
+    uint32_t (*in_packet_max)(void);
+    // iso_open(): a pipe on an isochronous IN endpoint of the driver's
+    // device. Each of its transfers is `packets` packets of `packet_bytes`
+    // bytes: the endpoint's wMaxPacketSize times its transactions per
+    // microframe. Packet i's data starts at pipe_buf(p) + i * packet_bytes.
+    // pipe_close closes it and waits for a transfer in flight to end by
+    // itself; pipe_xfer, pipe_submit and pipe_cancel are not for this pipe.
+    UsbPipe* (*iso_open)(uint8_t ep_addr, uint16_t packet_bytes, uint8_t packets);
+    // iso_submit(): one transfer. cb fires in usb_task once the last packet's
+    // (micro)frame has passed, with the transfer's own result: OK, NO_DEVICE
+    // or CANCELED. Resubmitting from inside the callback keeps the stream
+    // going; a driver with such a loop provides busy/park/resume.
+    bool (*iso_submit)(UsbPipe* p, void (*cb)(UsbPipe* p, UsbXferResult res, void* ctx),
+                       void* ctx);
+    // iso_packet(): after a completion, the bytes packet i received and, in
+    // *res, how it ended: OK; TIMEOUT = no packet in that (micro)frame;
+    // ERROR = a damaged or oversized one.
+    uint32_t (*iso_packet)(UsbPipe* p, uint8_t i, UsbXferResult* res);
+
+    // ── Camera socket ───────────────────────────────────────────────────────
+    // Present from FW_API 17, on the ESP-IDF 5 firmwares (elsewhere
+    // cam_register returns false). cam_register in start() with the
+    // camera's modes (at most USB_CAM_MODES_MAX, copied), cam_unregister in
+    // stop(). cam_frame_begin(): the buffer the next frame goes into and, in
+    // *cap, its size; NULL while no stream is open. cam_frame_end(): that
+    // frame is complete with len bytes (ok), or lost (a transfer error, more
+    // than cap bytes): a lost frame is counted and never handed on. All four
+    // in usb_task.
+    bool     (*cam_register)(const UsbCamOps* ops, const UsbCamMode* modes, int nmodes);
+    void     (*cam_unregister)(void);
+    uint8_t* (*cam_frame_begin)(uint32_t* cap);
+    void     (*cam_frame_end)(uint32_t len, bool ok);
 } UsbHostApi;
 
 // A class driver. Built-ins register this via the core; modules export it

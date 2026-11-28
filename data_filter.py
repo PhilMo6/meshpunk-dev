@@ -24,8 +24,10 @@
 # The markers in data/ carry no target line: one tree serves every board.
 #
 # Arch comes from the board's MCU (board_build / board JSON "build.mcu"):
-# esp32s3 -> "xtensa", esp32p4 -> "rv32". Board-specific skips go into
-# BOARD_SKIP (board name = platformio.ini `board`), empty today.
+# esp32s3 -> "xtensa", esp32p4 -> "rv32". Software for hardware that only
+# some boards have ships on those boards alone (BOARD_ONLY; board name =
+# platformio.ini `board`): every other board gets it from the App Library.
+# Board-specific skips go into BOARD_SKIP, empty today.
 #
 # Two firmware generations run on the Xtensa boards: the root envs' Arduino 2
 # firmware (ESP-IDF 4.4) and the s3/ project's ESP-IDF 5 firmware (framework
@@ -51,11 +53,23 @@ ARCH_RULES = [
     ("*.loraproto.elf", {"xtensa"}),
     ("*.bleproto.elf",  {"xtensa"}),
     ("*.drv.elf",       {"xtensa"}),
-    ("*.audioplug.elf", {"xtensa"}),
+    ("*.plugin.elf",    {"xtensa"}),
+    ("*.camcodec.elf",  {"xtensa"}),
+]
+
+# Files that only the named boards ship (same matching; a file takes the
+# first rule whose pattern fits, and ARCH_RULES still applies to it). The
+# T-Display P4 (board "esp32-p4") has a camera: its image carries the Camera
+# and QR Scanner apps and the webcam driver. The other boards have none and
+# install the three from the App Library.
+BOARD_ONLY = [
+    ("/lua/apps/Tools/Camera/*",     {"esp32-p4"}),
+    ("/lua/apps/Tools/QR Scanner/*", {"esp32-p4"}),
+    ("/usb_drivers/uvc/*",           {"esp32-p4"}),
 ]
 
 # Per-board skips: board name -> list of patterns (same matching) that board
-# never ships. Empty: nothing is board-specific beyond the architecture yet.
+# never ships. Empty.
 BOARD_SKIP = {}
 
 MCU_ARCH = {
@@ -149,6 +163,11 @@ def ships(rel_path, arch, board=None):
     for pattern in BOARD_SKIP.get(board or "", []):
         if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(name, pattern):
             return False
+    for pattern, boards in BOARD_ONLY:
+        if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(name, pattern):
+            if (board or "") not in boards:
+                return False
+            break
     for pattern, archs in ARCH_RULES:
         if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(name, pattern):
             return arch in archs

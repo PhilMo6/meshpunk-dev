@@ -9,7 +9,7 @@ The device has a microphone. Tools > Recorder records it into WAV files (16 kHz,
 While a recording runs, sound is muted: notification melodies and music wait until it stops. A recording keeps going when you leave the app; the home screen shows it with an X that stops and saves it.
 ]]
 
-if dev.audioplug then
+if dev.plugin then
     body = body .. [[
 
 Voice to Text, from the App Library (Tools), turns speech into text: hold ]] ..

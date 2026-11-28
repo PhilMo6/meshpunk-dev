@@ -178,9 +178,18 @@ CONFIG_BT_NIMBLE_50_FEATURE_SUPPORT=n
 CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y
 
 # ── USB: the OTG full-speed controller ──────────────────────────────────────
-# Host mode (src/usb/usb_core.cpp) uses IDF's host library; the largest
-# control transfer (and configuration descriptor) is the S3 SDK's 256 bytes.
-CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=256
+# Host mode (src/usb/usb_core.cpp) uses IDF's host library. The largest
+# control transfer is also the largest configuration descriptor a device may
+# have (components/usb/enum.c refuses a longer one); a webcam's is several
+# KB, so 4096 as on the P4. Its enumeration buffer (setup packet + this) is
+# internal DMA RAM on the S3 (usb_private.c) while the host library is
+# installed.
+CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=4096
+# Hubs: the host library's external-hub driver runs a hub, and the devices
+# behind it (src/usb/usb_core.cpp serves up to four at once) enumerate as
+# devices of their own. The driver has no transaction translator
+# (components/usb/ext_hub.c).
+CONFIG_USB_HOST_HUBS_SUPPORTED=y
 # Drive mode (src/usb/usb_msc_dev.cpp) uses esp_tinyusb's MSC class over the
 # MESHPUNK application medium (p4/libraries/esp_tinyusb/MESHPUNK.md), with
 # the S3 SDK's 4096-byte MSC buffer; the product strings are in

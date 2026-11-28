@@ -16,7 +16,11 @@
 //   - flash-write guard: internal-flash writes stall both cores' caches; the
 //     flash-resident host stack must have no deadline-bearing transfers in
 //     flight across the stall (per-driver busy/park/resume hooks; pure-bulk
-//     drivers are exempt — completions just latch).
+//     drivers are exempt — completions just latch);
+//   - several devices at once (behind a hub, s_devs): each driver serves the
+//     one device it probed true for; the driver call context (s_cur,
+//     s_cur_slot: CallCtx) is set around every hook and pipe callback, and
+//     the api calls that name no device act on it.
 //
 // Task/locking model: all driver lifecycle hooks and transfer completions
 // run in usb_task (core 1). api->control and api->pipe_xfer are dual-context
@@ -26,6 +30,7 @@
 #include "usb_manager.h"
 #include "usb_driver_abi.h"
 #include "usb_core_int.h"
+#include "../usb_cam.h"             // the camera socket's consumer side
 
 #include <Arduino.h>
 #include <usb/usb_host.h>
@@ -114,19 +119,76 @@ static bool ulog_pop(char* out) {
 static volatile bool            s_running    = false;
 static volatile bool            s_stop_req   = false;
 static usb_host_client_handle_t s_client     = NULL;
-static usb_device_handle_t      s_dev        = NULL;
-static volatile uint8_t         s_new_addr   = 0;
-static volatile bool            s_dev_gone   = false;
 static TaskHandle_t             s_usb_task_handle = nullptr;
+static bool                     s_installed  = false;   // usb_host_install succeeded, not uninstalled
+
+#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+// The S3's host FIFO: 200 lines of 4 bytes, split between receive (every IN
+// packet), non-periodic transmit (control and bulk OUT) and periodic
+// transmit (interrupt and isochronous OUT). The split is fixed when the host
+// library is installed (usb_host_config_t.fifo_settings_custom); a pipe
+// whose packets do not fit is refused (IDF components/usb/hcd_dwc.c, "EP MPS
+// exceeds supported limit"). Limits (components/hal/usb_dwc_hal.c): IN
+// packets up to (receive - 2) x 4 bytes, OUT up to lines x 4. Two splits,
+// chosen by the attached devices:
+//  - devices: receive 104, non-periodic 48, periodic 48 = IN 408, OUT 192.
+//    IDF 4.4.7's balanced split (components/usb/hcd_dwc.c v4.4.7,
+//    fifo_config_default); the USB audio driver sends 192-byte packets
+//    (usb_drv_audio.cpp), and IDF 5.5.6's balanced split gives periodic OUT
+//    128 only.
+//  - camera: IDF 5.5.6's bias-IN split (hcd_dwc.c, _calculate_fifo_from_bias):
+//    receive 152, non-periodic 16, periodic 32 = IN 600, control and bulk
+//    OUT 64, periodic OUT 128.
+// The last line of the receive FIFO is the controller's own: with the camera
+// split, packets over 596 bytes fail (Espressif's usb_host_uvc 2.6.0,
+// private_include/uvc_idf_version_priv.h). fifo_in_limit() is that bound,
+// (receive - 3) x 4 bytes, and what api->in_packet_max tells a driver.
+// A device with a video interface whose isochronous IN packets are larger
+// than the devices split carries, and with a driver bound, needs the camera
+// split; an audio dongle needs the devices split; every other device runs
+// under either. A device that needs the other split than the installed one
+// gets the host library installed again with it (host_reinstall), and every
+// attached device enumerates again; so the split changes at most once until
+// every device has gone (a camera and an audio dongle at once: the second
+// one's driver fails at its pipe). The split stays installed for the next
+// host session.
+enum FifoSplit : uint8_t { SPLIT_DEVICES, SPLIT_CAMERA, SPLIT_EITHER };   // EITHER: a need, never installed
+static FifoSplit s_split         = SPLIT_DEVICES;   // the installed split
+static FifoSplit s_split_next    = SPLIT_DEVICES;   // describe_device: install this one
+static bool      s_split_change  = false;           // describe_device asked for a reinstall
+static bool      s_split_changed = false;           // changed since the device table was last empty
+
+static const char* split_name(FifoSplit s) {
+    return s == SPLIT_CAMERA ? "camera" : s == SPLIT_DEVICES ? "devices" : "either";
+}
+
+static uint32_t fifo_rx_lines(FifoSplit s) { return s == SPLIT_CAMERA ? 152 : 104; }
+static uint32_t fifo_in_limit(FifoSplit s) { return (fifo_rx_lines(s) - 3) * 4; }
+#endif
+
+#if CONFIG_IDF_TARGET_ESP32P4
+// The P4's high-speed port reaches a full/low-speed device behind a
+// high-speed hub only through the hub's transaction translator, with split
+// transactions (p4/libraries/usb, the host library with the MESHPUNK split
+// mode). Split mode runs the controller in Buffer DMA and serves no
+// isochronous pipe, so a host session starts without it; when the host
+// library refuses such a device (usb_host_lib_split_wanted()) the usb_task
+// loop installs the library again in split mode (host_reinstall_split) and
+// every attached device enumerates again. Split mode ends when host mode
+// stops, or when every device it served has gone (s_split_idle) and the
+// device that connects next does not need it (not a full/low-speed device
+// behind a hub): the library is installed again without it and that device
+// enumerates again (s_split_leave), so a webcam plugged in after a keyboard
+// on a hub works. A hub does not count as that device, and a device that
+// connects while split mode still serves one changes nothing.
+static bool s_split_mode  = false;
+static bool s_split_idle  = false;      // split mode is on and the device table emptied by a disconnect
+static bool s_split_leave = false;      // describe_device asked for the reinstall without split mode
+#endif
 
 static void (*s_prefs_save)()   = nullptr;
 
-// Cached descriptors of the open device (valid open..close; drivers read
-// them through the api during probe/start).
-static const usb_device_desc_t* s_dd  = NULL;
-static const usb_config_desc_t* s_cfg = NULL;
-
-enum UsbKind { UKIND_NONE, UKIND_AUDIO, UKIND_HID, UKIND_MSC, UKIND_CDC, UKIND_HUB, UKIND_OTHER };
+enum UsbKind { UKIND_NONE, UKIND_AUDIO, UKIND_HID, UKIND_MSC, UKIND_CDC, UKIND_HUB, UKIND_VIDEO, UKIND_OTHER };
 
 struct UsbDeviceInfo {
     bool     connected;
@@ -136,7 +198,64 @@ struct UsbDeviceInfo {
     uint32_t rate;      // AUDIO: chosen sample rate (via usbcore_note_audio)
     uint8_t  bits;      // AUDIO: bit depth
 };
-static UsbDeviceInfo s_info;   // zero-initialized
+
+// ── Attached devices ─────────────────────────────────────────────────────────
+// Up to USB_MAX_DEVICES at once (behind a hub). A hub itself is not kept: the
+// host library's hub driver runs it, and every device behind it arrives as
+// its own NEW_DEV event. usb_task reads and writes the table; the Lua side
+// (_usb_device) copies the info fields without a lock, as it read the one
+// device's before (a torn read shows a stale field for one call).
+
+#define USB_MAX_DEVICES 4
+#define USB_DEV_IFACES  12           // interfaces kept of one device
+
+// One interface of a device, from its alternate setting 0. A HID interface
+// also carries the first usage page and usage of its report descriptor (what
+// kind of HID device it is: 1/6 a keyboard, 1/2 a mouse, 1/5 a gamepad, 1/4
+// a joystick); 0/0 for every other class and when the device did not send
+// the descriptor.
+struct UsbIface {
+    uint8_t  num, cls, sub, proto;
+    uint16_t usage_page, usage;
+};
+
+struct UsbDev {
+    usb_device_handle_t      dev;    // NULL = a free entry
+    uint8_t                  addr;
+    bool                     gone;   // DEV_GONE arrived for it
+    const usb_device_desc_t* dd;     // cached descriptors, valid open..close;
+    const usb_config_desc_t* cfg;    //   drivers read them through the api
+    UsbDeviceInfo            info;
+    UsbIface                 ifs[USB_DEV_IFACES];
+    uint8_t                  nifs;
+    uint32_t                 video_in_max;   // largest isochronous IN packet of a video interface
+};
+static UsbDev s_devs[USB_MAX_DEVICES];
+
+// The device and the registry slot of the driver call in progress
+// (usb_task): set around every driver hook and pipe callback (CallCtx,
+// below), so the api calls that name no device act on that driver's.
+static UsbDev* s_cur      = NULL;
+static int     s_cur_slot = -1;
+
+// NEW_DEV addresses not opened yet, oldest first. client_event_cb runs
+// inside usb_host_client_handle_events, which only usb_task calls.
+#define NEW_ADDR_MAX 8
+static uint8_t s_new_addrs[NEW_ADDR_MAX];
+static int     s_new_count = 0;
+
+static UsbDev* dev_by_handle(usb_device_handle_t h) {
+    for (int i = 0; i < USB_MAX_DEVICES; i++)
+        if (h && s_devs[i].dev == h) return &s_devs[i];
+    return NULL;
+}
+
+static int dev_count(void) {
+    int n = 0;
+    for (int i = 0; i < USB_MAX_DEVICES; i++)
+        if (s_devs[i].dev) n++;
+    return n;
+}
 
 static const char* kind_name(UsbKind k) {
     switch (k) {
@@ -145,18 +264,20 @@ static const char* kind_name(UsbKind k) {
         case UKIND_MSC:   return "storage";
         case UKIND_CDC:   return "serial";
         case UKIND_HUB:   return "hub";
+        case UKIND_VIDEO: return "camera";
         case UKIND_OTHER: return "other";
         default:          return "none";
     }
 }
 
 usb_host_client_handle_t usbcore_client(void) { return s_client; }
-usb_device_handle_t      usbcore_dev(void)    { return s_dev; }
+usb_device_handle_t      usbcore_dev(void)    { return s_cur ? s_cur->dev : NULL; }
 
 void usbcore_note_audio(uint32_t rate, uint8_t bits) {
-    s_info.kind = UKIND_AUDIO;
-    s_info.rate = rate;
-    s_info.bits = bits;
+    if (!s_cur) return;
+    s_cur->info.kind = UKIND_AUDIO;
+    s_cur->info.rate = rate;
+    s_cur->info.bits = bits;
 }
 
 // ── Flash-write guard state (impl at the bottom; drivers read the flag) ─────
@@ -164,8 +285,18 @@ void usbcore_note_audio(uint32_t rate, uint8_t bits) {
 static SemaphoreHandle_t s_flash_mux      = nullptr;
 static volatile bool     s_flash_pause_req = false;
 static volatile bool     s_flash_paused    = false;
+// Transfers of the drivers' isochronous pipes (api->iso_*) in flight; counted
+// in usb_task, read by usb_flash_guard_begin.
+static volatile int      s_iso_in_flight   = 0;
 
 bool usbcore_flash_pause_req(void) { return s_flash_pause_req; }
+
+// A guarded flash write is pending, or the pause made for one still stands
+// (its write has ended and usb_task has not run the resume yet). A new guard
+// that finds the pause standing writes at once, so while either holds
+// nothing with a deadline goes out: no driver start, no stream open, and
+// api->flash_guard_pending says so to the drivers.
+static inline bool flash_guard_holds(void) { return s_flash_pause_req || s_flash_paused; }
 
 // ── Driver registry ──────────────────────────────────────────────────────────
 // Fixed slots; built-ins register from usb_manager_init in lifecycle order
@@ -178,10 +309,17 @@ bool usbcore_flash_pause_req(void) { return s_flash_pause_req; }
 
 struct DrvSlot {
     const UsbDriverDesc* d;
-    bool  probed;
+    bool  probed;           // bound to the device s_devs[dev]
     bool  running;
     bool  builtin;
+    int8_t dev;             // index into s_devs, -1 = no device
     void* mod;              // elf module handle (dynamic drivers only)
+    char  dir[32];          // the install dir it was loaded from (dynamic drivers only)
+    const char* base;       //   and that dir's parent, "L:/usb_drivers" or "S:/meshpunk/usb_drivers"
+    // The driver's part of the UI held-key image (input_set_held), one bit
+    // per code; usb_kbd_snapshot merges every driver's.
+    uint8_t held[16];
+    uint8_t nheld;
     // Per-driver config blob (the install dir's `conf` file, re-read each
     // attach; heap-caps alloc, freed on slot removal) + the publish channel.
     uint8_t* conf;
@@ -210,7 +348,11 @@ void usb_registry_add_builtin(const UsbDriverDesc* d) {
     s_drv[s_ndrv].probed   = false;
     s_drv[s_ndrv].running  = false;
     s_drv[s_ndrv].builtin  = true;
+    s_drv[s_ndrv].dev      = -1;
     s_drv[s_ndrv].mod      = NULL;
+    s_drv[s_ndrv].dir[0]   = 0;
+    s_drv[s_ndrv].base     = NULL;
+    s_drv[s_ndrv].nheld    = 0;
     s_drv[s_ndrv].conf     = NULL;
     s_drv[s_ndrv].conf_len = 0;
     s_drv[s_ndrv].pub_len  = 0;
@@ -226,30 +368,74 @@ static DrvSlot* slot_by_name(const char* name) {
     return NULL;
 }
 
+// A driver named `name` is bound to a device (any of them).
 bool usb_registry_probed(const char* name) {
     DrvSlot* s = slot_by_name(name);
     return s && s->probed;
 }
 
+static UsbDev* slot_dev(int i) { return s_drv[i].dev >= 0 ? &s_devs[s_drv[i].dev] : NULL; }
+
+// A driver named `name` is bound to device ud.
+static bool drv_bound(const char* name, const UsbDev* ud) {
+    DrvSlot* s = slot_by_name(name);
+    return s && s->probed && s->dev == (int)(ud - s_devs);
+}
+
+static int slot_index_by_desc(const UsbDriverDesc* d) {
+    for (int i = 0; i < s_ndrv; i++)
+        if (s_drv[i].d == d) return i;
+    return -1;
+}
+
+// The driver call context (s_cur, s_cur_slot) for the scope of one driver
+// call, put back afterwards: pipe callbacks run nested inside hooks that
+// pump the event handlers.
+struct CallCtx {
+    UsbDev* prev_dev;
+    int     prev_slot;
+    CallCtx(int slot, UsbDev* dev) : prev_dev(s_cur), prev_slot(s_cur_slot) {
+        s_cur      = dev;
+        s_cur_slot = slot;
+    }
+    ~CallCtx() {
+        s_cur      = prev_dev;
+        s_cur_slot = prev_slot;
+    }
+};
+
 static int drv_total_busy() {
     int n = 0;
-    for (int i = 0; i < s_ndrv; i++)
-        if (s_drv[i].running && s_drv[i].d->busy) n += s_drv[i].d->busy();
+    for (int i = 0; i < s_ndrv; i++) {
+        if (!s_drv[i].running || !s_drv[i].d->busy) continue;
+        CallCtx c(i, slot_dev(i));
+        n += s_drv[i].d->busy();
+    }
     return n;
 }
 
 // ── Dynamic drivers: manifest matching + attach-time load/unload ────────────
 // Installed drivers live in per-driver dirs under L:/usb_drivers/ and
-// S:/meshpunk/usb_drivers/, each holding a *.drv.elf, a `match` manifest
-// (one `class/subclass/protocol` hex pattern per line, `*` wildcards), the
-// store's .version, and optionally a `.disabled` marker. At device attach —
-// after the interface walk, before probes — every enabled dir whose manifest
-// matches an interface triple of the device is loaded into the driver pool
+// S:/meshpunk/usb_drivers/, each holding the module (DRV_ELF_EXT below), a
+// `match` manifest (one `class/subclass/protocol` hex pattern per line, `*`
+// wildcards), the store's .version, and optionally a `.disabled` marker. At
+// device attach — after the interface walk, before probes — every enabled
+// dir whose manifest matches an interface triple of the device is loaded
+// into the driver pool
 // and registered; probe-false and detach unload again. Nothing is ever
 // loaded for devices that don't match, and installs activate on the next
 // plug (no restart). All of this runs in usb_task.
 
 #define DYN_MAX_TRIPLES 16
+
+// The module file a driver dir holds for this CPU: <name>.drv.elf (Xtensa),
+// <name>.drv.rv32.elf on the T-Display P4 (RISC-V; the ".rv32.elf" naming of
+// elf_arch_path and of the catalog's files_rv32, lib/downloader.lua).
+#if CONFIG_IDF_TARGET_ESP32P4
+#define DRV_ELF_EXT ".drv.rv32.elf"
+#else
+#define DRV_ELF_EXT ".drv.elf"
+#endif
 
 struct IfTriple { uint8_t cls, sub, proto; };
 
@@ -334,6 +520,15 @@ static void dyn_scan_and_load(const IfTriple* triples, int ntriples) {
             for (int i = 0; i < nloaded; i++)
                 if (strncmp(loaded[i], de->d_name, 32) == 0) { dup = true; break; }
             if (dup) { ulog("drv: %s on both drives — L: wins", de->d_name); continue; }
+            // Loaded already, for a device attached before this one: a driver
+            // serves one device at a time.
+            bool resident = false;
+            for (int i = 0; i < s_ndrv; i++)
+                if (!s_drv[i].builtin && strncmp(s_drv[i].dir, de->d_name, sizeof(s_drv[i].dir)) == 0) {
+                    resident = true;
+                    break;
+                }
+            if (resident) continue;
             if (s_ndrv >= USB_MAX_DRIVERS) {
                 ulog("drv: registry full — skipping %s", de->d_name);
                 continue;
@@ -361,16 +556,17 @@ static void dyn_scan_and_load(const IfTriple* triples, int ntriples) {
             DIR* sub = opendir(p);
             if (sub) {
                 struct dirent* fe;
+                const size_t ext_n = sizeof(DRV_ELF_EXT) - 1;
                 while ((fe = readdir(sub)) != NULL) {
                     size_t n = strlen(fe->d_name);
-                    if (n > 8 && strcmp(fe->d_name + n - 8, ".drv.elf") == 0) {
+                    if (n > ext_n && strcmp(fe->d_name + n - ext_n, DRV_ELF_EXT) == 0) {
                         strncpy(elfname, fe->d_name, sizeof(elfname) - 1);
                         break;
                     }
                 }
                 closedir(sub);
             }
-            if (!elfname[0]) { ulog("drv: %s has no .drv.elf", de->d_name); continue; }
+            if (!elfname[0]) { ulog("drv: %s has no %s", de->d_name, DRV_ELF_EXT); continue; }
 
             char epath[192];
             snprintf(epath, sizeof(epath), "%s/%s/%s", base.drv, de->d_name, elfname);
@@ -406,7 +602,12 @@ static void dyn_scan_and_load(const IfTriple* triples, int ntriples) {
             s_drv[s_ndrv].probed   = false;
             s_drv[s_ndrv].running  = false;
             s_drv[s_ndrv].builtin  = false;
+            s_drv[s_ndrv].dev      = -1;
             s_drv[s_ndrv].mod      = mod;
+            strncpy(s_drv[s_ndrv].dir, de->d_name, sizeof(s_drv[s_ndrv].dir) - 1);
+            s_drv[s_ndrv].dir[sizeof(s_drv[s_ndrv].dir) - 1] = 0;
+            s_drv[s_ndrv].base     = base.drv;
+            s_drv[s_ndrv].nheld    = 0;
             s_drv[s_ndrv].conf     = conf;
             s_drv[s_ndrv].conf_len = conf_len;
             s_drv[s_ndrv].pub_len  = 0;
@@ -443,20 +644,43 @@ void restore_serial_jtag_phy() {
 
 // ── Enumeration events + helpers ─────────────────────────────────────────────
 
+// usbcore_ctrl_req's transfer has completed (usb_task). A transfer the
+// request gave up on carries itself as its context and is freed here: the
+// host library holds a submitted transfer until its completion, and
+// usb_host_transfer_free does not test for that. The completion comes when
+// the device answers or is unplugged; the library has no call that cancels
+// a control transfer, and closing the device before then (host stop, a host
+// reinstall) stops at the library's own assert on control transfers in
+// flight (usbh_dev_close).
 static volatile bool s_ctrl_done = false;
-static void ctrl_cb(usb_transfer_t*) { s_ctrl_done = true; }
-
-static void client_event_cb(const usb_host_client_event_msg_t* msg, void*) {
-    if (msg->event == USB_HOST_CLIENT_EVENT_NEW_DEV)      s_new_addr = msg->new_dev.address;
-    else if (msg->event == USB_HOST_CLIENT_EVENT_DEV_GONE) s_dev_gone = true;
+static void ctrl_cb(usb_transfer_t* t) {
+    if (t->context) {
+        usb_host_transfer_free(t);
+        return;
+    }
+    s_ctrl_done = true;
 }
 
+static void client_event_cb(const usb_host_client_event_msg_t* msg, void*) {
+    if (msg->event == USB_HOST_CLIENT_EVENT_NEW_DEV) {
+        if (s_new_count < NEW_ADDR_MAX) s_new_addrs[s_new_count++] = msg->new_dev.address;
+        else ulog("device addr %u not opened: %d devices waiting", msg->new_dev.address, s_new_count);
+    } else if (msg->event == USB_HOST_CLIENT_EVENT_DEV_GONE) {
+        UsbDev* ud = dev_by_handle(msg->dev_gone.dev_hdl);
+        if (ud) ud->gone = true;
+    }
+}
+
+// A string descriptor as ASCII; a code unit outside it becomes '?'. The text
+// ends at the descriptor's length or at its first zero code unit (the Brio
+// 101's product string is "Brio 101" and eight zeros).
 static void str_desc_ascii(const usb_str_desc_t* sd, char* out, int out_len) {
     int n = 0;
     if (sd) {
         int chars = (sd->bLength - 2) / 2;
         for (int i = 0; i < chars && n < out_len - 1; i++) {
             uint16_t c = sd->wData[i];
+            if (c == 0) break;
             out[n++] = (c >= 0x20 && c < 0x7F) ? (char)c : '?';
         }
     }
@@ -486,6 +710,7 @@ static UsbKind class_to_kind(uint8_t cls) {
         case USB_CLASS_COMM:
         case USB_CLASS_CDC_DATA:     return UKIND_CDC;
         case USB_CLASS_HUB:          return UKIND_HUB;
+        case 0x0E:                   return UKIND_VIDEO;
         default:                     return UKIND_OTHER;
     }
 }
@@ -494,6 +719,7 @@ static UsbKind class_to_kind(uint8_t cls) {
 
 bool usbcore_ctrl_req(uint8_t bmReqType, uint8_t bReq, uint16_t wValue,
                       uint16_t wIndex, const uint8_t* data, uint16_t wLength) {
+    if (!s_cur || !s_cur->dev) return false;      // the calling driver's device
     usb_transfer_t* t = NULL;
     if (usb_host_transfer_alloc(8 + wLength, 0, &t) != ESP_OK) return false;
     uint8_t* b = t->data_buffer;
@@ -503,7 +729,7 @@ bool usbcore_ctrl_req(uint8_t bmReqType, uint8_t bReq, uint16_t wValue,
     b[6] = wLength & 0xFF; b[7] = wLength >> 8;
     if (data && wLength) memcpy(b + 8, data, wLength);
     t->num_bytes        = 8 + wLength;
-    t->device_handle    = s_dev;
+    t->device_handle    = s_cur->dev;
     t->bEndpointAddress = 0;
     t->callback         = ctrl_cb;
     t->context          = NULL;
@@ -518,11 +744,15 @@ bool usbcore_ctrl_req(uint8_t bmReqType, uint8_t bReq, uint16_t wValue,
         usb_host_lib_handle_events(0, &flags);
         usb_host_client_handle_events(s_client, pdMS_TO_TICKS(10));
     }
-    bool ok = s_ctrl_done && t->status == USB_TRANSFER_STATUS_COMPLETED;
+    if (!s_ctrl_done) {
+        t->context = t;                 // still with the host library: ctrl_cb frees it
+        ulog("ctrl %02X/%u: no answer in 1 s, given up", bmReqType, bReq);
+        return false;
+    }
+    bool ok = t->status == USB_TRANSFER_STATUS_COMPLETED;
     if (!ok)
         ulog("ctrl %02X/%u: %s", bmReqType, bReq,
-             !s_ctrl_done ? "timeout"
-             : t->status == USB_TRANSFER_STATUS_STALL ? "STALL" : "error");
+             t->status == USB_TRANSFER_STATUS_STALL ? "STALL" : "error");
     usb_host_transfer_free(t);
     return ok;
 }
@@ -542,7 +772,17 @@ static bool core_wait(volatile bool* flag, SemaphoreHandle_t sem, uint32_t timeo
         }
         return true;
     }
-    return xSemaphoreTake(sem, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
+    // The flag decides; the semaphore only wakes the waiter. A give can
+    // arrive late, after the wait it was meant for has ended, and then wakes
+    // the next wait on the same semaphore.
+    const TickType_t t0    = xTaskGetTickCount();
+    const TickType_t total = pdMS_TO_TICKS(timeout_ms);
+    for (;;) {
+        if (*flag) return true;
+        const TickType_t gone = xTaskGetTickCount() - t0;
+        if (gone >= total) return false;
+        xSemaphoreTake(sem, total - gone);
+    }
 }
 
 // ── Pipe layer (the generalized MSC transaction engine) ─────────────────────
@@ -551,13 +791,19 @@ static bool core_wait(volatile bool* flag, SemaphoreHandle_t sem, uint32_t timeo
 
 struct UsbPipe {
     usb_transfer_t*   xf;
+    usb_device_handle_t  dev;          // the device it was opened for
+    const UsbDriverDesc* owner;        // the driver that opened it (callback context)
     uint8_t           ep;
     uint16_t          mps;
     volatile int      in_flight;      // 0/1
     volatile bool     done_flag;      // sync wait
     SemaphoreHandle_t done_sem;
     bool              async_mode;
+    bool              closing;        // core_pipe_close runs: no new submit
+    bool              given_up;       // core_pipe_close returned with the transfer in flight: its completion frees the pipe
+    uint8_t           iso_packets;    // an isochronous pipe: packets a transfer (mps = bytes a packet); else 0
     void (*acb)(UsbPipe*, UsbXferResult, uint32_t, void*);
+    void (*icb)(UsbPipe*, UsbXferResult, void*);   // isochronous completion
     void* actx;
 };
 
@@ -572,20 +818,38 @@ static UsbXferResult map_status(usb_transfer_status_t st) {
     }
 }
 
+// The pipe's transfer, semaphore and object (no transfer in flight).
+static void pipe_free(UsbPipe* p) {
+    usb_host_transfer_free(p->xf);
+    vSemaphoreDelete(p->done_sem);
+    free(p);
+}
+
 static void pipe_cb(usb_transfer_t* t) {
     UsbPipe* p = (UsbPipe*)t->context;
     p->in_flight = 0;                 // before the callback so it can resubmit
+    if (p->given_up) {                // its driver closed it and may be unloaded: nobody is called
+        pipe_free(p);
+        return;
+    }
     if (p->async_mode) {
-        if (p->acb) p->acb(p, map_status(t->status), t->actual_num_bytes, p->actx);
+        if (p->acb) {
+            CallCtx c(slot_index_by_desc(p->owner), dev_by_handle(p->dev));
+            p->acb(p, map_status(t->status), t->actual_num_bytes, p->actx);
+        }
     } else {
         p->done_flag = true;
         xSemaphoreGive(p->done_sem);
     }
 }
 
+// For the calling driver's device (usb_task: drivers open pipes in start()).
 static UsbPipe* core_pipe_open(uint8_t ep_addr, uint16_t mps, uint32_t buf_len) {
+    if (!s_cur || !s_cur->dev) return NULL;
     UsbPipe* p = (UsbPipe*)calloc(1, sizeof(UsbPipe));
     if (!p) return NULL;
+    p->dev   = s_cur->dev;
+    p->owner = s_cur_slot >= 0 ? s_drv[s_cur_slot].d : NULL;
     p->ep  = ep_addr;
     p->mps = mps ? mps : 64;
     p->done_sem = xSemaphoreCreateBinary();
@@ -601,24 +865,27 @@ static UsbPipe* core_pipe_open(uint8_t ep_addr, uint16_t mps, uint32_t buf_len) 
 // usb_task context only (drivers close pipes from stop()).
 static void core_pipe_close(UsbPipe* p) {
     if (!p) return;
-    if (p->in_flight && s_dev) {
-        usb_host_endpoint_halt(s_dev, p->ep);
-        usb_host_endpoint_flush(s_dev, p->ep);
+    p->closing = true;
+    // An isochronous transfer in flight ends by itself within its packets'
+    // (micro)frames; every other kind is forced to complete.
+    if (p->in_flight && !p->iso_packets) {
+        usb_host_endpoint_halt(p->dev, p->ep);
+        usb_host_endpoint_flush(p->dev, p->ep);
     }
-    // Drain the forced completion so the transfer object is idle before free.
+    // Drain the completion so the transfer object is idle before free.
     for (int i = 0; i < 100 && p->in_flight; i++) {
         uint32_t f = 0;
         usb_host_lib_handle_events(0, &f);
         usb_host_client_handle_events(s_client, pdMS_TO_TICKS(10));
     }
     if (p->in_flight) {
-        // Wedged past 1s: leak rather than free under a pending completion.
-        ulog("pipe %02X: close timeout — leaking", p->ep);
+        // No completion in 1 s. The host library still holds the transfer:
+        // pipe_cb / pipe_iso_cb free the pipe when it completes.
+        p->given_up = true;
+        ulog("pipe %02X: no completion in 1 s at close; freed when it comes", p->ep);
         return;
     }
-    usb_host_transfer_free(p->xf);
-    vSemaphoreDelete(p->done_sem);
-    free(p);
+    pipe_free(p);
 }
 
 static uint8_t* core_pipe_buf(UsbPipe* p)      { return p ? p->xf->data_buffer : NULL; }
@@ -629,10 +896,11 @@ static void     core_pipe_set_ep(UsbPipe* p, uint8_t ep) {
 }
 
 static UsbXferResult core_pipe_xfer(UsbPipe* p, uint32_t len, uint32_t timeout_ms) {
-    if (!p || !s_dev) return USB_XFER_NO_DEVICE;
+    if (!p || !p->dev) return USB_XFER_NO_DEVICE;
+    if (p->iso_packets || p->closing) return USB_XFER_ERROR;
     if (timeout_ms < PIPE_IO_TIMEOUT_FLOOR) timeout_ms = PIPE_IO_TIMEOUT_FLOOR;
     p->async_mode       = false;
-    p->xf->device_handle    = s_dev;
+    p->xf->device_handle    = p->dev;
     p->xf->bEndpointAddress = p->ep;
     p->xf->num_bytes        = (int)len;
     p->xf->callback         = pipe_cb;
@@ -648,10 +916,10 @@ static UsbXferResult core_pipe_xfer(UsbPipe* p, uint32_t len, uint32_t timeout_m
         // Still in flight past the timeout — force completion so the pipe is
         // reusable before we return (host side only; wire recovery is the
         // caller's call via pipe_reset).
-        usb_host_endpoint_halt(s_dev, p->ep);
-        usb_host_endpoint_flush(s_dev, p->ep);
+        usb_host_endpoint_halt(p->dev, p->ep);
+        usb_host_endpoint_flush(p->dev, p->ep);
         core_wait(&p->done_flag, p->done_sem, 1000);
-        usb_host_endpoint_clear(s_dev, p->ep);
+        usb_host_endpoint_clear(p->dev, p->ep);
         return USB_XFER_TIMEOUT;
     }
     return map_status(p->xf->status);
@@ -660,11 +928,11 @@ static UsbXferResult core_pipe_xfer(UsbPipe* p, uint32_t len, uint32_t timeout_m
 static bool core_pipe_submit(UsbPipe* p, uint32_t len,
                              void (*cb)(UsbPipe*, UsbXferResult, uint32_t, void*),
                              void* ctx) {
-    if (!p || !s_dev || p->in_flight) return false;
+    if (!p || !p->dev || p->in_flight || p->closing || p->iso_packets) return false;
     p->async_mode       = true;
     p->acb              = cb;
     p->actx             = ctx;
-    p->xf->device_handle    = s_dev;
+    p->xf->device_handle    = p->dev;
     p->xf->bEndpointAddress = p->ep;
     p->xf->num_bytes        = (int)len;
     p->xf->callback         = pipe_cb;
@@ -678,10 +946,110 @@ static bool core_pipe_submit(UsbPipe* p, uint32_t len,
 }
 
 static void core_pipe_cancel(UsbPipe* p) {
-    if (!p || !s_dev) return;
-    usb_host_endpoint_halt(s_dev, p->ep);
-    usb_host_endpoint_flush(s_dev, p->ep);
+    if (!p || !p->dev || p->iso_packets) return;
+    usb_host_endpoint_halt(p->dev, p->ep);
+    usb_host_endpoint_flush(p->dev, p->ep);
 }
+
+// ── Isochronous IN pipes (api->iso_*) ────────────────────────────────────────
+// One transfer object a pipe, as above, divided into equal packets (UsbPipe:
+// mps = the bytes of one packet). A transfer in flight ends by itself once
+// its last packet's (micro)frame has passed; nothing here halts or flushes
+// the endpoint.
+
+#if ESP_IDF_VERSION_MAJOR >= 5
+
+static uint32_t core_in_packet_max(void) {
+#if CONFIG_IDF_TARGET_ESP32S3
+    return fifo_in_limit(s_split);
+#else
+    return 3072;    // high speed: three transactions of 1,024 bytes a microframe
+#endif
+}
+
+static void pipe_iso_cb(usb_transfer_t* t) {
+    UsbPipe* p = (UsbPipe*)t->context;
+    p->in_flight = 0;                 // before the callback so it can resubmit
+    if (s_iso_in_flight > 0) s_iso_in_flight = s_iso_in_flight - 1;
+    if (p->given_up) {                // as pipe_cb
+        pipe_free(p);
+        return;
+    }
+    if (!p->icb) return;
+    CallCtx c(slot_index_by_desc(p->owner), dev_by_handle(p->dev));
+    p->icb(p, map_status(t->status), p->actx);
+}
+
+// For the calling driver's device (usb_task: drivers open pipes in start()
+// or in a socket operation the core calls there).
+static UsbPipe* core_iso_open(uint8_t ep_addr, uint16_t packet_bytes, uint8_t packets) {
+    if (!s_cur || !s_cur->dev || !packet_bytes || !packets) return NULL;
+    UsbPipe* p = (UsbPipe*)calloc(1, sizeof(UsbPipe));
+    if (!p) return NULL;
+    p->dev   = s_cur->dev;
+    p->owner = s_cur_slot >= 0 ? s_drv[s_cur_slot].d : NULL;
+    p->ep    = ep_addr;
+    p->mps   = packet_bytes;
+    p->iso_packets = packets;
+    p->done_sem = xSemaphoreCreateBinary();
+    if (!p->done_sem) { free(p); return NULL; }
+    if (usb_host_transfer_alloc((size_t)packet_bytes * packets, packets, &p->xf) != ESP_OK) {
+        vSemaphoreDelete(p->done_sem);
+        free(p);
+        return NULL;
+    }
+    return p;
+}
+
+static bool core_iso_submit(UsbPipe* p, void (*cb)(UsbPipe*, UsbXferResult, void*), void* ctx) {
+    if (!p || !p->dev || !p->iso_packets || p->in_flight || p->closing) return false;
+    p->icb  = cb;
+    p->actx = ctx;
+    p->xf->device_handle    = p->dev;
+    p->xf->bEndpointAddress = p->ep;
+    p->xf->num_bytes        = (int)p->mps * p->iso_packets;
+    for (int i = 0; i < p->iso_packets; i++) p->xf->isoc_packet_desc[i].num_bytes = p->mps;
+    p->xf->callback         = pipe_iso_cb;
+    p->xf->context          = p;
+    p->in_flight = 1;
+    if (usb_host_transfer_submit(p->xf) != ESP_OK) {
+        p->in_flight = 0;
+        return false;
+    }
+    s_iso_in_flight = s_iso_in_flight + 1;
+    return true;
+}
+
+static uint32_t core_iso_packet(UsbPipe* p, uint8_t i, UsbXferResult* res) {
+    if (!p || i >= p->iso_packets) {
+        if (res) *res = USB_XFER_ERROR;
+        return 0;
+    }
+    const usb_isoc_packet_desc_t* d = &p->xf->isoc_packet_desc[i];
+    if (res) {
+        switch (d->status) {
+            case USB_TRANSFER_STATUS_COMPLETED: *res = USB_XFER_OK;        break;
+            case USB_TRANSFER_STATUS_TIMED_OUT:
+            case USB_TRANSFER_STATUS_SKIPPED:   *res = USB_XFER_TIMEOUT;   break;
+            case USB_TRANSFER_STATUS_NO_DEVICE: *res = USB_XFER_NO_DEVICE; break;
+            case USB_TRANSFER_STATUS_CANCELED:  *res = USB_XFER_CANCELED;  break;
+            default:                            *res = USB_XFER_ERROR;     break;
+        }
+    }
+    return (uint32_t)d->actual_num_bytes;
+}
+
+#else   // ESP-IDF 4.4 (the S3 boards' Arduino 2 firmware): no isochronous pipe for drivers
+
+static uint32_t core_in_packet_max(void) { return 0; }
+static UsbPipe* core_iso_open(uint8_t, uint16_t, uint8_t) { return NULL; }
+static bool     core_iso_submit(UsbPipe*, void (*)(UsbPipe*, UsbXferResult, void*), void*) { return false; }
+static uint32_t core_iso_packet(UsbPipe*, uint8_t, UsbXferResult* res) {
+    if (res) *res = USB_XFER_ERROR;
+    return 0;
+}
+
+#endif
 
 // ── Dual-context control transfer (api->control) ────────────────────────────
 // Serialized by a mutex (control transactions are short); its own waiter so a
@@ -690,15 +1058,27 @@ static void core_pipe_cancel(UsbPipe* p) {
 static SemaphoreHandle_t s_ctrlx_mutex = nullptr;
 static SemaphoreHandle_t s_ctrlx_sem   = nullptr;
 static volatile bool     s_ctrlx_flag  = false;
+// The waiter's give-up and the completion (usb_task) decide under this lock
+// which of them frees the transfer.
+static portMUX_TYPE      s_ctrlx_lock  = portMUX_INITIALIZER_UNLOCKED;
 
-static void ctrlx_cb(usb_transfer_t*) {
-    s_ctrlx_flag = true;
+// usb_task. A transfer core_control_dev gave up on carries itself as its
+// context and is freed here (see ctrl_cb).
+static void ctrlx_cb(usb_transfer_t* t) {
+    portENTER_CRITICAL(&s_ctrlx_lock);
+    const bool given_up = t->context != NULL;
+    if (!given_up) s_ctrlx_flag = true;
+    portEXIT_CRITICAL(&s_ctrlx_lock);
+    if (given_up) {
+        usb_host_transfer_free(t);
+        return;
+    }
     xSemaphoreGive(s_ctrlx_sem);
 }
 
-static bool core_control(uint8_t bmReqType, uint8_t bReq, uint16_t wValue,
-                         uint16_t wIndex, uint8_t* data, uint16_t wLength) {
-    if (!s_dev || !s_ctrlx_mutex) return false;
+static bool core_control_dev(usb_device_handle_t dev, uint8_t bmReqType, uint8_t bReq, uint16_t wValue,
+                             uint16_t wIndex, uint8_t* data, uint16_t wLength) {
+    if (!dev || !s_ctrlx_mutex) return false;
     if (xSemaphoreTake(s_ctrlx_mutex, pdMS_TO_TICKS(10000)) != pdTRUE) return false;
     usb_transfer_t* t = NULL;
     bool ok = false;
@@ -710,46 +1090,87 @@ static bool core_control(uint8_t bmReqType, uint8_t bReq, uint16_t wValue,
         b[6] = wLength & 0xFF; b[7] = wLength >> 8;
         if (data && wLength && !(bmReqType & 0x80)) memcpy(b + 8, data, wLength);
         t->num_bytes        = 8 + wLength;
-        t->device_handle    = s_dev;
+        t->device_handle    = dev;
         t->bEndpointAddress = 0;
         t->callback         = ctrlx_cb;
         t->context          = NULL;
         s_ctrlx_flag = false;
         xSemaphoreTake(s_ctrlx_sem, 0);
         if (usb_host_transfer_submit_control(s_client, t) == ESP_OK) {
-            ok = core_wait(&s_ctrlx_flag, s_ctrlx_sem, 5000)
-              && t->status == USB_TRANSFER_STATUS_COMPLETED;
-            if (ok && data && wLength && (bmReqType & 0x80)) memcpy(data, b + 8, wLength);
+            bool done = core_wait(&s_ctrlx_flag, s_ctrlx_sem, 5000);
+            if (!done) {
+                portENTER_CRITICAL(&s_ctrlx_lock);
+                done = s_ctrlx_flag;            // it completed after the wait ended
+                if (!done) t->context = t;      // given up: ctrlx_cb frees it
+                portEXIT_CRITICAL(&s_ctrlx_lock);
+            }
+            if (done) {
+                ok = t->status == USB_TRANSFER_STATUS_COMPLETED;
+                if (ok && data && wLength && (bmReqType & 0x80)) memcpy(data, b + 8, wLength);
+                usb_host_transfer_free(t);
+            } else {
+                ulog("ctrl %02X/%u: no answer in 5 s, given up", bmReqType, bReq);
+            }
+        } else {
+            usb_host_transfer_free(t);
         }
-        usb_host_transfer_free(t);   // freed-after-timeout exposure matches
-                                     // ctrl_req: EP0 completes or NO_DEVICEs fast
     }
     xSemaphoreGive(s_ctrlx_mutex);
     return ok;
 }
 
+// api->control: in usb_task, the calling driver's device; from another task,
+// the one device attached. With several attached the device is not known
+// there (pipe_control names it): refused.
+static bool core_control(uint8_t bmReqType, uint8_t bReq, uint16_t wValue,
+                         uint16_t wIndex, uint8_t* data, uint16_t wLength) {
+    usb_device_handle_t dev = NULL;
+    if (xTaskGetCurrentTaskHandle() == s_usb_task_handle) {
+        dev = s_cur ? s_cur->dev : NULL;
+    } else {
+        int n = 0;
+        for (int i = 0; i < USB_MAX_DEVICES; i++)
+            if (s_devs[i].dev) { dev = s_devs[i].dev; n++; }
+        if (n > 1) {
+            ulog("ctrl %02X/%u from another task, %d devices: refused", bmReqType, bReq, n);
+            return false;
+        }
+    }
+    return core_control_dev(dev, bmReqType, bReq, wValue, wIndex, data, wLength);
+}
+
+static bool core_pipe_control(UsbPipe* p, uint8_t bmReqType, uint8_t bReq, uint16_t wValue,
+                              uint16_t wIndex, uint8_t* data, uint16_t wLength) {
+    return p && core_control_dev(p->dev, bmReqType, bReq, wValue, wIndex, data, wLength);
+}
+
 static void core_pipe_reset(UsbPipe* p) {
-    if (!p || !s_dev) return;
-    core_control(0x02, 0x01 /*CLEAR_FEATURE(ENDPOINT_HALT)*/, 0, p->ep, NULL, 0);
-    usb_host_endpoint_clear(s_dev, p->ep);
+    if (!p || !p->dev) return;
+    core_control_dev(p->dev, 0x02, 0x01 /*CLEAR_FEATURE(ENDPOINT_HALT)*/, 0, p->ep, NULL, 0);
+    usb_host_endpoint_clear(p->dev, p->ep);
 }
 
 // ── Input sockets ────────────────────────────────────────────────────────────
 // UI held-image (consumed by keyboard_read_cb via usb_kbd_snapshot), module
 // key edges (elf_input_inject) and nav counters (trackball ISR channel).
 
-static bool         s_usb_held[128];
-static volatile int s_usb_nheld = 0;
-static portMUX_TYPE s_kbd_mux = portMUX_INITIALIZER_UNLOCKED;
+// The held image is each driver's own (DrvSlot.held), so a keyboard and a
+// gamepad behind a hub do not clear each other's keys; the snapshot merges
+// them. Both sides take s_reg_mux: slot compaction moves the images.
 
 extern volatile int trackball_up, trackball_down, trackball_left,
                     trackball_right, trackball_click;
 
+// usb_task: the calling driver's image.
 static void sock_input_set_held(const bool held[128], int n) {
-    portENTER_CRITICAL(&s_kbd_mux);
-    memcpy(s_usb_held, held, sizeof(s_usb_held));
-    s_usb_nheld = n;
-    portEXIT_CRITICAL(&s_kbd_mux);
+    if (s_cur_slot < 0) return;
+    uint8_t bits[16] = {0};
+    for (int c = 0; c < 128; c++)
+        if (held[c]) bits[c >> 3] |= (uint8_t)(1u << (c & 7));
+    portENTER_CRITICAL(&s_reg_mux);
+    memcpy(s_drv[s_cur_slot].held, bits, sizeof(bits));
+    s_drv[s_cur_slot].nheld = (uint8_t)(n > 127 ? 127 : (n < 0 ? 0 : n));
+    portEXIT_CRITICAL(&s_reg_mux);
 }
 
 static void sock_input_key(uint8_t code, bool pressed) {
@@ -768,12 +1189,20 @@ static bool sock_input_module_active(void) {
     return elf_input_active();
 }
 
-// Pipeline-A consumer (keyboard_read_cb, core 0): copy the USB-held key set.
+// Pipeline-A consumer (keyboard_read_cb, core 0): the USB-held key set, every
+// driver's merged. False = nothing held.
 bool usb_kbd_snapshot(bool out[128]) {
-    if (s_usb_nheld == 0) return false;       // fast path: nothing held
-    portENTER_CRITICAL(&s_kbd_mux);
-    memcpy(out, s_usb_held, sizeof(s_usb_held));
-    portEXIT_CRITICAL(&s_kbd_mux);
+    uint8_t bits[16] = {0};
+    int n = 0;
+    portENTER_CRITICAL(&s_reg_mux);
+    for (int i = 0; i < s_ndrv; i++) {
+        if (!s_drv[i].nheld) continue;
+        n += s_drv[i].nheld;
+        for (int b = 0; b < 16; b++) bits[b] |= s_drv[i].held[b];
+    }
+    portEXIT_CRITICAL(&s_reg_mux);
+    if (n == 0) return false;
+    for (int c = 0; c < 128; c++) out[c] = ((bits[c >> 3] >> (c & 7)) & 1) != 0;
     return true;
 }
 
@@ -813,25 +1242,330 @@ static bool sock_block_register(const UsbBlockOps* ops) {
 }
 static void sock_block_unregister(void) { s_block_ops = NULL; }
 
+// ── Camera socket ────────────────────────────────────────────────────────────
+// One binding, registered by a camera driver; the consumer's side is
+// ../usb_cam.h. The socket owns the open stream's three frame buffers
+// (PSRAM): the driver fills one (cam_frame_begin .. cam_frame_end, usb_task),
+// the newest complete frame waits in another, and the consumer copies out of
+// the third (usbcam_read), so the driver never writes into a frame that is
+// being read. Open and close are the consumer's requests to usb_task
+// (s_cam.req), which calls the driver there; the consumer waits for the
+// answer. A driver that unregisters under an open stream (its camera was
+// unplugged) leaves the stream dead: reads fail, and the consumer's
+// usbcam_close frees the buffers.
+
+#if ESP_IDF_VERSION_MAJOR >= 5
+
+#define CAM_BUFS 3
+enum { CAM_REQ_NONE = 0, CAM_REQ_OPEN, CAM_REQ_CLOSE };
+
+static struct {
+    const UsbCamOps*     ops;        // NULL = no camera driver registered
+    const UsbDriverDesc* owner;      // the driver that registered
+    UsbCamMode*          modes;      // PSRAM, USB_CAM_MODES_MAX entries, from the first register on
+    int                  nmodes;
+    bool                 open;       // a stream is open: the buffers are allocated
+    bool                 dead;       // the open stream's camera has gone
+    UsbCamMode           mode;       // the open stream's
+    uint8_t*             buf[CAM_BUFS];
+    size_t               cap;        // bytes of each buffer
+    int8_t               fill;       // buffer indices, -1 = none: being filled,
+    int8_t               ready;      //   the newest complete frame,
+    int8_t               reading;    //   being copied by usbcam_read
+    uint32_t             ready_len;
+    uint32_t             seq;        // complete frames since the open
+    uint32_t             dropped;    // lost frames since the open
+    volatile int         req;        // CAM_REQ_*: the consumer's request, usb_task answers
+    bool                 req_ok;
+} s_cam = { NULL, NULL, NULL, 0, false, false, {}, { NULL, NULL, NULL }, 0, -1, -1, -1, 0, 0, 0, CAM_REQ_NONE, false };
+static portMUX_TYPE      s_cam_lock = portMUX_INITIALIZER_UNLOCKED;
+static SemaphoreHandle_t s_cam_done = nullptr;   // usb_task has answered s_cam.req
+static SemaphoreHandle_t s_cam_user = nullptr;   // one consumer call at a time
+
+// usb_task (a driver's start()).
+static bool sock_cam_register(const UsbCamOps* ops, const UsbCamMode* modes, int nmodes) {
+    if (!ops || !ops->open || !ops->close || !modes || nmodes <= 0 || s_cam.ops || s_cur_slot < 0) return false;
+    if (nmodes > USB_CAM_MODES_MAX) nmodes = USB_CAM_MODES_MAX;
+    if (!s_cam.modes) {
+        s_cam.modes = (UsbCamMode*)heap_caps_malloc(USB_CAM_MODES_MAX * sizeof(UsbCamMode),
+                                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_cam.modes) return false;
+    }
+    portENTER_CRITICAL(&s_cam_lock);
+    memcpy(s_cam.modes, modes, (size_t)nmodes * sizeof(UsbCamMode));
+    s_cam.nmodes = nmodes;
+    s_cam.owner  = s_drv[s_cur_slot].d;
+    s_cam.ops    = ops;
+    portEXIT_CRITICAL(&s_cam_lock);
+    return true;
+}
+
+// usb_task (the registered driver's stop()).
+static void sock_cam_unregister(void) {
+    if (s_cur_slot < 0 || s_cam.owner != s_drv[s_cur_slot].d) return;
+    portENTER_CRITICAL(&s_cam_lock);
+    s_cam.ops    = NULL;
+    s_cam.owner  = NULL;
+    s_cam.nmodes = 0;
+    s_cam.fill   = -1;
+    if (s_cam.open) s_cam.dead = true;
+    portEXIT_CRITICAL(&s_cam_lock);
+}
+
+static uint8_t* sock_cam_frame_begin(uint32_t* cap) {
+    uint8_t* b = NULL;
+    portENTER_CRITICAL(&s_cam_lock);
+    if (s_cam.ops && s_cam.open && !s_cam.dead) {
+        int i = 0;
+        while (i == s_cam.ready || i == s_cam.reading) i++;   // two of three at most are taken
+        s_cam.fill = (int8_t)i;
+        b = s_cam.buf[i];
+    }
+    portEXIT_CRITICAL(&s_cam_lock);
+    if (cap) *cap = b ? (uint32_t)s_cam.cap : 0;
+    return b;
+}
+
+static void sock_cam_frame_end(uint32_t len, bool ok) {
+    portENTER_CRITICAL(&s_cam_lock);
+    if (s_cam.fill >= 0) {
+        if (ok && len > 0 && len <= s_cam.cap) {
+            s_cam.ready     = s_cam.fill;
+            s_cam.ready_len = len;
+            s_cam.seq++;
+        } else {
+            s_cam.dropped++;
+        }
+        s_cam.fill = -1;
+    }
+    portEXIT_CRITICAL(&s_cam_lock);
+}
+
+// usb_task, every loop pass and once after the host library is released:
+// the consumer's pending open or close.
+static void cam_service(void) {
+    const int req = s_cam.req;
+    if (req == CAM_REQ_NONE) return;
+    bool ok = false;
+    const UsbCamOps* ops = s_cam.ops;
+    const int slot = ops ? slot_index_by_desc(s_cam.owner) : -1;
+    if (req == CAM_REQ_OPEN) {
+        if (ops && slot >= 0 && s_drv[slot].running) {
+            // No stream starts under a guarded flash write (as no driver
+            // does, usb_task): the request waits for a later pass.
+            if (flash_guard_holds()) return;
+            portENTER_CRITICAL(&s_cam_lock);
+            s_cam.fill = s_cam.ready = s_cam.reading = -1;
+            s_cam.seq     = 0;
+            s_cam.dropped = 0;
+            s_cam.dead    = false;
+            s_cam.open    = true;       // cam_frame_begin hands out buffers from here on
+            portEXIT_CRITICAL(&s_cam_lock);
+            {
+                CallCtx c(slot, slot_dev(slot));
+                ok = ops->open(&s_cam.mode);
+            }
+            if (!ok) {
+                portENTER_CRITICAL(&s_cam_lock);
+                s_cam.open = false;
+                s_cam.fill = -1;
+                portEXIT_CRITICAL(&s_cam_lock);
+            }
+        }
+    } else {
+        if (ops && slot >= 0 && s_cam.open && !s_cam.dead) {
+            CallCtx c(slot, slot_dev(slot));
+            ops->close();
+        }
+        portENTER_CRITICAL(&s_cam_lock);
+        s_cam.open = false;
+        s_cam.dead = false;
+        s_cam.fill = s_cam.ready = -1;
+        portEXIT_CRITICAL(&s_cam_lock);
+        ok = true;
+    }
+    s_cam.req_ok = ok;
+    s_cam.req    = CAM_REQ_NONE;
+    xSemaphoreGive(s_cam_done);
+}
+
+// The consumer's task: hands `req` to usb_task and waits for its answer
+// (s_cam.req_ok). False when host mode is not running: no usb_task answers,
+// and the request is taken back.
+static bool cam_request(int req) {
+    xSemaphoreTake(s_cam_done, 0);              // an answer nobody waited for
+    s_cam.req_ok = false;
+    s_cam.req    = req;
+    for (;;) {
+        if (xSemaphoreTake(s_cam_done, pdMS_TO_TICKS(50)) == pdTRUE) return true;
+        if (!s_running) {
+            s_cam.req = CAM_REQ_NONE;
+            return false;
+        }
+    }
+}
+
+// The consumer's task, no stream open (usb_task fills no buffer).
+static void cam_free_bufs(void) {
+    for (int i = 0; i < CAM_BUFS; i++) {
+        if (s_cam.buf[i]) heap_caps_free(s_cam.buf[i]);
+        s_cam.buf[i] = NULL;
+    }
+    s_cam.cap = 0;
+}
+
+bool usbcam_present(void) { return s_cam.ops != NULL; }
+
+bool usbcam_driver_dir(char* out, size_t n) {
+    const char* base = NULL;
+    char dir[sizeof(s_drv[0].dir)];
+    portENTER_CRITICAL(&s_reg_mux);
+    for (int i = 0; i < s_ndrv && !base; i++) {
+        if (s_drv[i].d != s_cam.owner || !s_drv[i].base) continue;
+        base = s_drv[i].base;
+        memcpy(dir, s_drv[i].dir, sizeof(dir));
+    }
+    portEXIT_CRITICAL(&s_reg_mux);
+    return base && snprintf(out, n, "%s/%s", base, dir) < (int)n;
+}
+
+int usbcam_modes(UsbCamMode* out, int max) {
+    if (!out || max <= 0) return 0;
+    int n = 0;
+    portENTER_CRITICAL(&s_cam_lock);
+    if (s_cam.ops) {
+        n = s_cam.nmodes < max ? s_cam.nmodes : max;
+        memcpy(out, s_cam.modes, (size_t)n * sizeof(UsbCamMode));
+    }
+    portEXIT_CRITICAL(&s_cam_lock);
+    return n;
+}
+
+bool usbcam_open(const UsbCamMode* mode) {
+    if (!mode || !s_cam_user) return false;
+    bool ok = false;
+    xSemaphoreTake(s_cam_user, portMAX_DELAY);
+    if (!s_cam.ops) {
+        ulog("camera: open refused: no camera");
+    } else if (s_cam.open) {
+        ulog("camera: open refused: a stream is open");
+    } else if (mode->format != USB_CAM_FMT_MJPEG) {
+        ulog("camera: open refused: format %u is not MJPEG", mode->format);
+    } else {
+        const size_t cap = (size_t)mode->w * mode->h / 2;
+        bool mem = cap > 0;
+        for (int i = 0; i < CAM_BUFS && mem; i++) {
+            s_cam.buf[i] = (uint8_t*)heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            mem = s_cam.buf[i] != NULL;
+        }
+        if (!mem) {
+            ulog("camera: FAIL: no memory for %d frame buffers of %u bytes", CAM_BUFS, (unsigned)cap);
+        } else {
+            s_cam.cap  = cap;
+            s_cam.mode = *mode;
+            ok = cam_request(CAM_REQ_OPEN) && s_cam.req_ok;
+        }
+        if (!ok) cam_free_bufs();
+    }
+    xSemaphoreGive(s_cam_user);
+    return ok;
+}
+
+size_t usbcam_frame_max(void) { return s_cam.open ? s_cam.cap : 0; }
+
+uint32_t usbcam_dropped(void) { return s_cam.dropped; }
+
+bool usbcam_read(uint32_t timeout_ms, uint8_t* buf, size_t cap, UsbCamFrame* out) {
+    if (!buf || !out) return false;
+    const uint32_t t0 = millis();
+    for (;;) {
+        int      idx = -1;
+        uint32_t len = 0, seq = 0;
+        bool     dead;
+        portENTER_CRITICAL(&s_cam_lock);
+        dead = !s_cam.open || s_cam.dead;
+        if (!dead && s_cam.ready >= 0) {
+            idx           = s_cam.ready;
+            s_cam.reading = (int8_t)idx;
+            s_cam.ready   = -1;
+            len           = s_cam.ready_len;
+            seq           = s_cam.seq;
+        }
+        portEXIT_CRITICAL(&s_cam_lock);
+        if (idx >= 0) {
+            const bool fits = len <= cap;
+            if (fits) {
+                memcpy(buf, s_cam.buf[idx], len);
+                out->data   = buf;
+                out->len    = len;
+                out->format = s_cam.mode.format;
+                out->w      = s_cam.mode.w;
+                out->h      = s_cam.mode.h;
+                out->seq    = seq;
+            }
+            portENTER_CRITICAL(&s_cam_lock);
+            s_cam.reading = -1;
+            portEXIT_CRITICAL(&s_cam_lock);
+            if (!fits) ulog("camera: FAIL: a frame of %u bytes for a %u-byte buffer", (unsigned)len, (unsigned)cap);
+            return fits;
+        }
+        if (dead) return false;
+        if (millis() - t0 >= timeout_ms) return false;
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+}
+
+void usbcam_close(void) {
+    if (!s_cam_user) return;
+    xSemaphoreTake(s_cam_user, portMAX_DELAY);
+    if (s_cam.open) {
+        if (!cam_request(CAM_REQ_CLOSE)) {
+            // Host mode has stopped: its teardown stopped the driver, and no
+            // usb_task fills a buffer any more.
+            portENTER_CRITICAL(&s_cam_lock);
+            s_cam.open = false;
+            s_cam.dead = false;
+            s_cam.fill = s_cam.ready = -1;
+            portEXIT_CRITICAL(&s_cam_lock);
+        }
+        ulog("camera: stream closed: %lu frames, %lu lost", (unsigned long)s_cam.seq, (unsigned long)s_cam.dropped);
+        cam_free_bufs();
+    }
+    xSemaphoreGive(s_cam_user);
+}
+
+#else   // ESP-IDF 4.4 (the S3 boards' Arduino 2 firmware): no camera socket
+
+static bool     sock_cam_register(const UsbCamOps*, const UsbCamMode*, int) { return false; }
+static void     sock_cam_unregister(void) {}
+static uint8_t* sock_cam_frame_begin(uint32_t* cap) {
+    if (cap) *cap = 0;
+    return NULL;
+}
+static void     sock_cam_frame_end(uint32_t, bool) {}
+
+#endif
+
 // ── Misc api glue ────────────────────────────────────────────────────────────
 
-static const void* api_device_desc(void) { return s_dd; }
-static const void* api_config_desc(void) { return s_cfg; }
+// The calling driver's device (usb_task).
+static const void* api_device_desc(void) { return s_cur ? s_cur->dd : NULL; }
+static const void* api_config_desc(void) { return s_cur ? s_cur->cfg : NULL; }
 
 static bool api_claim_interface(uint8_t ifnum, uint8_t alt) {
-    if (!s_dev) return false;
-    esp_err_t err = usb_host_interface_claim(s_client, s_dev, ifnum, alt);
+    if (!s_cur || !s_cur->dev) return false;
+    esp_err_t err = usb_host_interface_claim(s_client, s_cur->dev, ifnum, alt);
     if (err != ESP_OK) ulog("claim IF%u alt%u failed: %s", ifnum, alt, esp_err_to_name(err));
     return err == ESP_OK;
 }
 
 static void api_release_interface(uint8_t ifnum) {
-    if (s_dev) usb_host_interface_release(s_client, s_dev, ifnum);
+    if (s_cur && s_cur->dev) usb_host_interface_release(s_client, s_cur->dev, ifnum);
 }
 
 static uint32_t api_ticks_ms(void) { return millis(); }
 static void     api_delay_ms(uint32_t ms) { vTaskDelay(pdMS_TO_TICKS(ms)); }
-static bool     api_guard_pending(void) { return s_flash_pause_req; }
+static bool     api_guard_pending(void) { return flash_guard_holds(); }
 
 static void api_pump(uint32_t ms) {
     if (xTaskGetCurrentTaskHandle() != s_usb_task_handle) return;
@@ -1070,77 +1804,213 @@ static const UsbHostApi s_api = {
     &api_file_close,
     &api_file_create,
     &api_file_write,
+    &core_pipe_control,
+    &core_in_packet_max,
+    &core_iso_open,
+    &core_iso_submit,
+    &core_iso_packet,
+    &sock_cam_register,
+    &sock_cam_unregister,
+    &sock_cam_frame_begin,
+    &sock_cam_frame_end,
 };
 
 const UsbHostApi* usbcore_api(void) { return &s_api; }
 
-// ── Enumeration ──────────────────────────────────────────────────────────────
-// Open the device, log its identity + interface map, classify, then let every
-// registered driver probe. Keeps the device open so DEV_GONE fires on unplug.
+// The first usage page and usage of a HID report descriptor: the items in
+// front of its first collection (HID 1.11, 6.2.2: an item is a prefix byte
+// with its size in the low two bits and its tag and type above, then 0, 1,
+// 2 or 4 data bytes; a usage of 4 bytes carries its page in the upper two).
+static void hid_top_usage(const uint8_t* d, int n, uint16_t* page, uint16_t* usage) {
+    *page  = 0;
+    *usage = 0;
+    int i = 0;
+    while (i < n) {
+        const uint8_t b = d[i];
+        if (b == 0xFE) break;                           // a long item
+        const int size = (b & 3) == 3 ? 4 : (b & 3);
+        if (i + 1 + size > n) break;
+        uint32_t v = 0;
+        for (int k = 0; k < size; k++) v |= (uint32_t)d[i + 1 + k] << (8 * k);
+        const uint8_t tag = b & 0xFC;
+        if (tag == 0x04) {                              // Usage Page
+            *page = (uint16_t)v;
+        } else if (tag == 0x08) {                       // Usage
+            if (size == 4) *page = (uint16_t)(v >> 16);
+            *usage = (uint16_t)v;
+        } else if (tag == 0xA0) {                       // Collection
+            break;
+        }
+        i += 1 + size;
+    }
+}
 
-static void describe_device(uint8_t addr) {
+#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+// The FIFO split device ud needs (see s_split), `bound` = a driver serves
+// it; the usb_task loop makes a change before any driver starts.
+static void fifo_note(const UsbDev* ud, bool bound) {
+    FifoSplit want = SPLIT_EITHER;
+    if (bound && ud->video_in_max > fifo_in_limit(SPLIT_DEVICES)) want = SPLIT_CAMERA;
+    else if (drv_bound("audio", ud))                              want = SPLIT_DEVICES;
+    if (want == SPLIT_EITHER || want == s_split) return;
+    if (s_split_changed) {
+        ulog("FIFO: %s split wanted, %s kept (changed once already)", split_name(want), split_name(s_split));
+    } else {
+        ulog("FIFO: %s split for this device; host restarts, devices reconnect", split_name(want));
+        s_split_changed = true;
+        s_split_next    = want;
+        s_split_change  = true;
+    }
+}
+#endif
+
+// ── Enumeration ──────────────────────────────────────────────────────────────
+// Open the device into entry ud, log its identity + interface map, classify,
+// then let every driver that serves no device yet probe it. Keeps the device
+// open so DEV_GONE fires on unplug. A hub is closed again: with
+// CONFIG_USB_HOST_HUBS_SUPPORTED the host library's hub driver runs it, and
+// every device behind it connects as its own NEW_DEV event.
+
+static void describe_device(UsbDev* ud, uint8_t addr) {
     ulog("Device connected, addr %u — opening...", addr);
 
-    esp_err_t err = usb_host_device_open(s_client, addr, &s_dev);
-    if (err != ESP_OK) { ulog("open failed: %s", esp_err_to_name(err)); s_dev = NULL; return; }
+    usb_device_handle_t dev = NULL;
+    esp_err_t err = usb_host_device_open(s_client, addr, &dev);
+    if (err != ESP_OK) { ulog("open failed: %s", esp_err_to_name(err)); return; }
 
-    memset(&s_info, 0, sizeof(s_info));
-    s_info.connected = true;
+    memset(ud, 0, sizeof(*ud));
+    ud->dev  = dev;
+    ud->addr = addr;
+    ud->info.connected = true;
 
+#if CONFIG_IDF_TARGET_ESP32P4
+    bool needs_split = true;            // unknown counts as needing it: split mode is kept
+#endif
     usb_device_info_t info;
-    if (usb_host_device_info(s_dev, &info) == ESP_OK) {
+    if (usb_host_device_info(dev, &info) == ESP_OK) {
         char mfg[32];
         str_desc_ascii(info.str_desc_manufacturer, mfg, sizeof(mfg));
-        str_desc_ascii(info.str_desc_product, s_info.product, sizeof(s_info.product));
+        str_desc_ascii(info.str_desc_product, ud->info.product, sizeof(ud->info.product));
 #if CONFIG_IDF_TARGET_ESP32P4
+        // Split transactions serve a full/low-speed device behind a hub.
+        needs_split = info.speed != USB_SPEED_HIGH && info.parent.dev_hdl != NULL;
         ulog("speed: %s", info.speed == USB_SPEED_HIGH ? "high (480M)" :
                           info.speed == USB_SPEED_FULL ? "full (12M)" : "low (1.5M)");
 #else
         ulog("speed: %s", info.speed == USB_SPEED_FULL ? "full (12M)" : "low (1.5M)");
 #endif
-        if (mfg[0])            ulog("mfg:  %s", mfg);
-        if (s_info.product[0]) ulog("prod: %s", s_info.product);
+        if (mfg[0])              ulog("mfg:  %s", mfg);
+        if (ud->info.product[0]) ulog("prod: %s", ud->info.product);
     }
 
-    s_dd = NULL;
-    if (usb_host_get_device_descriptor(s_dev, &s_dd) == ESP_OK && s_dd) {
-        s_info.vid = s_dd->idVendor;
-        s_info.pid = s_dd->idProduct;
+    if (usb_host_get_device_descriptor(dev, &ud->dd) == ESP_OK && ud->dd) {
+        ud->info.vid = ud->dd->idVendor;
+        ud->info.pid = ud->dd->idProduct;
         ulog("VID %04X  PID %04X  dev class %02X",
-             s_dd->idVendor, s_dd->idProduct, s_dd->bDeviceClass);
-        if (s_dd->bDeviceClass && s_dd->bDeviceClass != USB_CLASS_PER_INTERFACE)
-            s_info.kind = class_to_kind(s_dd->bDeviceClass);
+             ud->dd->idVendor, ud->dd->idProduct, ud->dd->bDeviceClass);
+        // Device class 0xEF (Miscellaneous: a composite device with interface
+        // associations, as a webcam with a microphone is) names no kind: its
+        // first interface does, below, as for class 0.
+        if (ud->dd->bDeviceClass && ud->dd->bDeviceClass != USB_CLASS_PER_INTERFACE &&
+            ud->dd->bDeviceClass != 0xEF)
+            ud->info.kind = class_to_kind(ud->dd->bDeviceClass);
+    } else {
+        ud->dd = NULL;
     }
 
-    s_cfg = NULL;
-    err = usb_host_get_active_config_descriptor(s_dev, &s_cfg);
-    if (err != ESP_OK || !s_cfg) {
-        ulog("config desc failed: %s", esp_err_to_name(err));
-        s_cfg = NULL;
+    if (ud->info.kind == UKIND_HUB) {
+#if CONFIG_USB_HOST_HUBS_SUPPORTED
+        ulog(">>> Hub: run by the host library; devices behind it connect on their own.");
+#else
+        ulog(">>> Hub: no hub support in this build; devices behind it are not reached.");
+#endif
+        usb_host_device_close(s_client, dev);
+        memset(ud, 0, sizeof(*ud));
         return;
+    }
+
+#if CONFIG_IDF_TARGET_ESP32P4
+    // The first device after split mode's devices have gone (see s_split_mode).
+    if (s_split_mode && s_split_idle) {
+        s_split_idle = false;
+        if (!needs_split) {
+            s_split_leave = true;       // the loop reinstalls; the device stays open for host_release
+            return;
+        }
+    }
+#endif
+
+    err = usb_host_get_active_config_descriptor(dev, &ud->cfg);
+    if (err != ESP_OK || !ud->cfg) {
+        ulog("config desc failed: %s", esp_err_to_name(err));
+        ud->cfg = NULL;
+        return;                         // stays open: its DEV_GONE frees the entry
     }
 
     // Generic interface map (drivers do their own walks in probe); also
     // collect the interface triples the dynamic-driver manifests match on.
     IfTriple triples[DYN_MAX_TRIPLES];
     int ntriples = 0;
-    const usb_standard_desc_t* d = (const usb_standard_desc_t*)s_cfg;
+    uint8_t  walk_class = 0;                    // class of the interface the walk is in
+    UsbIface* walk_if   = NULL;                 // its entry in ud->ifs, when it got one
+    uint16_t hid_len[USB_DEV_IFACES] = {0};     // length of each kept HID interface's report descriptor
+    const usb_standard_desc_t* d = (const usb_standard_desc_t*)ud->cfg;
     int offset = 0;
-    while ((d = usb_parse_next_descriptor(d, s_cfg->wTotalLength, &offset)) != NULL) {
-        if (d->bDescriptorType != USB_B_DESCRIPTOR_TYPE_INTERFACE) continue;
+    while ((d = usb_parse_next_descriptor(d, ud->cfg->wTotalLength, &offset)) != NULL) {
+        // A descriptor that does not lie whole inside the configuration ends
+        // the walk: the iterator answers for the descriptor's first bytes only.
+        if (offset + 2 > (int)ud->cfg->wTotalLength || d->bLength < 2 ||
+            offset + d->bLength > (int)ud->cfg->wTotalLength) break;
+#if ESP_IDF_VERSION_MAJOR >= 5
+        if (d->bDescriptorType == USB_B_DESCRIPTOR_TYPE_ENDPOINT && d->bLength >= 7 && walk_class == USB_CLASS_VIDEO) {
+            const usb_ep_desc_t* e = (const usb_ep_desc_t*)d;
+            if (USB_EP_DESC_GET_XFERTYPE(e) == USB_TRANSFER_TYPE_ISOCHRONOUS && USB_EP_DESC_GET_EP_DIR(e)) {
+                const uint32_t bytes = (uint32_t)USB_EP_DESC_GET_MPS(e) * (USB_EP_DESC_GET_MULT(e) + 1);
+                if (bytes > ud->video_in_max) ud->video_in_max = bytes;
+            }
+        }
+#endif
+        // The HID descriptor that follows a HID interface descriptor: its
+        // first class descriptor entry, when that is a report descriptor
+        // (type 0x22), gives the report descriptor's length.
+        if (d->bDescriptorType == 0x21 && walk_class == USB_CLASS_HID && walk_if && d->bLength >= 9) {
+            const uint8_t* b = (const uint8_t*)d;
+            if (b[6] == 0x22) hid_len[walk_if - ud->ifs] = (uint16_t)(b[7] | (b[8] << 8));
+        }
+        if (d->bDescriptorType != USB_B_DESCRIPTOR_TYPE_INTERFACE || d->bLength < 9) continue;
         const usb_intf_desc_t* i = (const usb_intf_desc_t*)d;
+        walk_class = i->bInterfaceClass;
+        walk_if    = NULL;
         ulog("IF %u alt %u: class %02X/%02X (%s) eps %u",
              i->bInterfaceNumber, i->bAlternateSetting,
              i->bInterfaceClass, i->bInterfaceSubClass,
              class_name(i->bInterfaceClass), i->bNumEndpoints);
-        if (s_info.kind == UKIND_NONE && i->bInterfaceClass != USB_CLASS_PER_INTERFACE)
-            s_info.kind = class_to_kind(i->bInterfaceClass);
+        if (ud->info.kind == UKIND_NONE && i->bInterfaceClass != USB_CLASS_PER_INTERFACE)
+            ud->info.kind = class_to_kind(i->bInterfaceClass);
         if (ntriples < DYN_MAX_TRIPLES) {
             triples[ntriples].cls   = i->bInterfaceClass;
             triples[ntriples].sub   = i->bInterfaceSubClass;
             triples[ntriples].proto = i->bInterfaceProtocol;
             ntriples++;
         }
+        if (i->bAlternateSetting == 0 && ud->nifs < USB_DEV_IFACES) {
+            walk_if = &ud->ifs[ud->nifs++];
+            walk_if->num   = i->bInterfaceNumber;
+            walk_if->cls   = i->bInterfaceClass;
+            walk_if->sub   = i->bInterfaceSubClass;
+            walk_if->proto = i->bInterfaceProtocol;
+        }
+    }
+
+    // What kind of HID device each HID interface is: the start of its report
+    // descriptor, asked from the device. An interface whose request fails
+    // keeps usage 0/0.
+    for (int k = 0; k < ud->nifs; k++) {
+        if (ud->ifs[k].cls != USB_CLASS_HID || hid_len[k] == 0) continue;
+        uint8_t  rep[32];
+        const uint16_t n = hid_len[k] < sizeof(rep) ? hid_len[k] : (uint16_t)sizeof(rep);
+        if (core_control_dev(ud->dev, 0x81, 0x06 /*GET_DESCRIPTOR*/, 0x2200 /*report*/, ud->ifs[k].num, rep, n))
+            hid_top_usage(rep, n, &ud->ifs[k].usage_page, &ud->ifs[k].usage);
     }
 
     // Load any installed dynamic drivers whose manifest matches this device
@@ -1148,33 +2018,44 @@ static void describe_device(uint8_t addr) {
     // after — a probed dynamic suppresses a built-in of the same name (the
     // dogfood/override rule). Each probe fully resets its driver's state and
     // logs its own findings (audio prints its ">>> Audio device ready" line).
+    // A driver that serves another device is not asked: one device per driver.
     dyn_scan_and_load(triples, ntriples);
 
+    const int di = (int)(ud - s_devs);
     bool any = false;
+    int  serving = 0;                   // drivers bound to other devices
     for (int i = 0; i < s_ndrv; i++) {
         if (s_drv[i].builtin) continue;
-        s_drv[i].probed  = s_drv[i].d->probe && s_drv[i].d->probe(&s_api);
-        s_drv[i].running = false;
-        any = any || s_drv[i].probed;
+        if (s_drv[i].probed) { serving++; continue; }
+        bool ok;
+        {
+            CallCtx c(i, ud);
+            ok = s_drv[i].d->probe && s_drv[i].d->probe(&s_api);
+        }
+        if (ok) { s_drv[i].probed = true; s_drv[i].dev = (int8_t)di; s_drv[i].running = false; }
+        any = any || ok;
     }
     for (int i = 0; i < s_ndrv; i++) {
         if (!s_drv[i].builtin) continue;
-        bool suppressed = false;
+        if (s_drv[i].probed) { serving++; continue; }
+        int twin = -1;                  // a dynamic of the same name, bound to a device
         for (int j = 0; j < s_ndrv; j++)
             if (!s_drv[j].builtin && s_drv[j].probed &&
                 strcmp(s_drv[j].d->name, s_drv[i].d->name) == 0) {
-                suppressed = true;
+                twin = j;
                 break;
             }
-        if (suppressed) {
-            ulog("drv: builtin %s suppressed by module", s_drv[i].d->name);
-            s_drv[i].probed  = false;
-            s_drv[i].running = false;
+        if (twin >= 0) {
+            if (s_drv[twin].dev == di) ulog("drv: builtin %s suppressed by module", s_drv[i].d->name);
             continue;
         }
-        s_drv[i].probed  = s_drv[i].d->probe && s_drv[i].d->probe(&s_api);
-        s_drv[i].running = false;
-        any = any || s_drv[i].probed;
+        bool ok;
+        {
+            CallCtx c(i, ud);
+            ok = s_drv[i].d->probe && s_drv[i].d->probe(&s_api);
+        }
+        if (ok) { s_drv[i].probed = true; s_drv[i].dev = (int8_t)di; s_drv[i].running = false; }
+        any = any || ok;
     }
 
     // Modules that matched by manifest but declined at probe: unload now —
@@ -1182,61 +2063,110 @@ static void describe_device(uint8_t addr) {
     dyn_unload_unprobed();
 
     // Classification tail — same messages/priority as the monolith.
-    if (!usb_registry_probed("audio")) {
-        if (usb_registry_probed("msc"))
+    if (!drv_bound("audio", ud)) {
+        if (drv_bound("msc", ud))
             ulog(">>> Storage detected — mounting.");
-        else if (usb_registry_probed("kbd"))
+        else if (drv_bound("kbd", ud))
             ulog(">>> Keyboard detected — driver starting.");
-        else if (!any) {
-            if (s_info.kind == UKIND_HUB) {
-#if CONFIG_USB_HOST_HUBS_SUPPORTED
-                // The host library's hub driver runs the hub. Releasing it
-                // frees the single device slot for the accessory behind it;
-                // one the library enumerated before this point is taken
-                // from the address list.
-                ulog(">>> Hub — handed to the host library; one accessory behind it is served.");
-                usb_host_device_close(s_client, s_dev);
-                s_dev = NULL; s_dd = NULL; s_cfg = NULL;
-                memset(&s_info, 0, sizeof(s_info));
-                uint8_t addrs[8];
-                int n = 0;
-                if (usb_host_device_addr_list_fill(8, addrs, &n) == ESP_OK)
-                    for (int k = 0; k < n; k++)
-                        if (addrs[k] != addr) { s_new_addr = addrs[k]; break; }
-#else
-                ulog(">>> Hub — unsupported until IDF5 (single device only).");
-#endif
-            } else
-                ulog(">>> Device kind: %s (no driver yet).", kind_name(s_info.kind));
-        }
+        else if (!any && serving)
+            ulog(">>> Device kind: %s; no free driver (%d serve other devices).",
+                 kind_name(ud->info.kind), serving);
+        else if (!any)
+            ulog(">>> Device kind: %s (no driver yet).", kind_name(ud->info.kind));
     }
+
+#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+    fifo_note(ud, any);
+#endif
+}
+
+// _usb_rescan(): a driver installed while its device is attached. Every
+// installed driver whose manifest matches an attached device and that is not
+// loaded yet is loaded and probes that device, as at its attach; the usb_task
+// loop then starts the ones that bound. A module named like a built-in
+// driver that serves a device is left out: it takes over at the next plug.
+static volatile bool s_rescan_req = false;
+
+static void rescan_device(UsbDev* ud) {
+    if (!ud->cfg || ud->nifs == 0) return;
+    IfTriple triples[USB_DEV_IFACES];
+    for (int k = 0; k < ud->nifs; k++) {
+        triples[k].cls   = ud->ifs[k].cls;
+        triples[k].sub   = ud->ifs[k].sub;
+        triples[k].proto = ud->ifs[k].proto;
+    }
+    dyn_scan_and_load(triples, ud->nifs);
+
+    const int di = (int)(ud - s_devs);
+    bool bound = false;
+    for (int i = 0; i < s_ndrv; i++) {
+        if (s_drv[i].builtin) continue;
+        if (s_drv[i].probed) {
+            bound = bound || s_drv[i].dev == di;
+            continue;
+        }
+        bool twin = false;              // a built-in of the same name that serves a device
+        for (int j = 0; j < s_ndrv && !twin; j++)
+            twin = s_drv[j].builtin && s_drv[j].probed && strcmp(s_drv[j].d->name, s_drv[i].d->name) == 0;
+        if (twin) continue;
+        bool ok;
+        {
+            CallCtx c(i, ud);
+            ok = s_drv[i].d->probe && s_drv[i].d->probe(&s_api);
+        }
+        if (!ok) continue;
+        s_drv[i].probed  = true;
+        s_drv[i].dev     = (int8_t)di;
+        s_drv[i].running = false;
+        bound = true;
+        ulog("drv: %s now serves the device at addr %u", s_drv[i].d->name, ud->addr);
+    }
+    for (int i = 0; i < s_ndrv; i++)
+        bound = bound || (s_drv[i].builtin && s_drv[i].probed && s_drv[i].dev == di);
+    dyn_unload_unprobed();
+#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+    fifo_note(ud, bound);
+#endif
 }
 
 // ── Host task ────────────────────────────────────────────────────────────────
 
-static void usb_task(void*) {
-    s_usb_task_handle = xTaskGetCurrentTaskHandle();   // dual-context wait test
-    // Install from THIS task so esp_intr_alloc binds a core-1 interrupt slot.
+// Installs the host library (the S3: with the split s_split names) and
+// registers this core's client. Runs in usb_task: esp_intr_alloc binds the
+// host interrupt to the calling core, core 1.
+static esp_err_t host_install(void) {
     usb_host_config_t host_cfg = {};
     host_cfg.skip_phy_setup = false;
     host_cfg.intr_flags     = 0;
 #if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
-    // The S3's FIFO (200 usable lines of 4 bytes) split as IDF 4.4.7's
-    // balanced setting split it (components/usb/hcd_dwc.c v4.4.7,
-    // fifo_config_default): receive 104 lines (IN packets up to 408 bytes),
-    // non-periodic and periodic transmit 48 each (OUT packets up to 192
-    // bytes). IDF 5.5.6's balanced split gives periodic OUT 32 lines (128
-    // bytes, hcd_dwc.c), below the 192-byte packets of the USB audio driver
-    // (usb_drv_audio.cpp).
-    host_cfg.fifo_settings_custom.rx_fifo_lines   = 104;
-    host_cfg.fifo_settings_custom.nptx_fifo_lines = 48;
-    host_cfg.fifo_settings_custom.ptx_fifo_lines  = 48;
+    host_cfg.fifo_settings_custom.rx_fifo_lines = fifo_rx_lines(s_split);
+    if (s_split == SPLIT_CAMERA) {
+        host_cfg.fifo_settings_custom.nptx_fifo_lines = 16;
+        host_cfg.fifo_settings_custom.ptx_fifo_lines  = 32;
+    } else {
+        host_cfg.fifo_settings_custom.nptx_fifo_lines = 48;
+        host_cfg.fifo_settings_custom.ptx_fifo_lines  = 48;
+    }
+#endif
+#if CONFIG_IDF_TARGET_ESP32P4
+    host_cfg.split_mode = s_split_mode;
 #endif
     esp_err_t err = usb_host_install(&host_cfg);
     if (err != ESP_OK) {
         ulog("usb_host_install failed: %s", esp_err_to_name(err));
-        s_running = false; vTaskDelete(NULL); return;
+        return err;
     }
+    s_installed = true;
+    s_iso_in_flight = 0;                // a library just installed holds no transfer
+#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+    const auto& f = host_cfg.fifo_settings_custom;   // an unnamed struct in usb_host.h
+    ulog("FIFO %s: IN <= %u B, OUT <= %u B, periodic OUT <= %u B", split_name(s_split),
+         (unsigned)fifo_in_limit(s_split), (unsigned)(f.nptx_fifo_lines * 4),
+         (unsigned)(f.ptx_fifo_lines * 4));
+#endif
+#if CONFIG_IDF_TARGET_ESP32P4
+    if (s_split_mode) ulog("Split mode on: no isochronous pipe (webcam, audio) while it lasts");
+#endif
 
     usb_host_client_config_t client_cfg = {};
     client_cfg.is_synchronous              = false;
@@ -1246,7 +2176,93 @@ static void usb_task(void*) {
     err = usb_host_client_register(&client_cfg, &s_client);
     if (err != ESP_OK) {
         ulog("client_register failed: %s", esp_err_to_name(err));
-        usb_host_uninstall(); s_client = NULL; s_running = false; vTaskDelete(NULL); return;
+        usb_host_uninstall();
+        s_installed = false;
+        s_client = NULL;
+        return err;
+    }
+    return ESP_OK;
+}
+
+static bool s_wait_logged = false;   // "devices wait" said for the current wait
+
+// Device ud's drivers stopped and unbound, the modules no driver binds any
+// more unloaded, the device closed and its entry freed. present: still
+// attached (host stop, FIFO change) or gone (DEV_GONE).
+static void device_release(UsbDev* ud, bool present) {
+    const int di = (int)(ud - s_devs);
+    for (int i = 0; i < s_ndrv; i++) {
+        if (!s_drv[i].probed || s_drv[i].dev != di) continue;
+        if (s_drv[i].running) {
+            CallCtx c(i, ud);
+            s_drv[i].d->stop(&s_api, present);
+            s_drv[i].running = false;
+        }
+        s_drv[i].probed = false;
+        s_drv[i].dev    = -1;
+    }
+    dyn_unload_unprobed();              // stopped above; pool space returns here
+    if (ud->dev) usb_host_device_close(s_client, ud->dev);
+    memset(ud, 0, sizeof(*ud));
+    s_wait_logged = false;
+}
+
+// Every device released, the client gone and the host library uninstalled,
+// in the order usb_host.h requires.
+static esp_err_t host_release(void) {
+    for (int k = 0; k < USB_MAX_DEVICES; k++)
+        if (s_devs[k].dev) device_release(&s_devs[k], true);
+    dyn_unload_all();
+    s_new_count = 0;
+    usb_host_client_deregister(s_client);
+    s_client = NULL;
+    usb_host_device_free_all();
+    for (int i = 0; i < 40; i++) {
+        uint32_t f = 0;
+        usb_host_lib_handle_events(pdMS_TO_TICKS(50), &f);
+        if (f & USB_HOST_LIB_EVENT_FLAGS_ALL_FREE) break;
+    }
+    const esp_err_t err = usb_host_uninstall();
+    s_installed = false;
+    return err;
+}
+
+#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+// The host library installed again with the split `sp`: the attached devices
+// enumerate again under it. A failed install ends host mode.
+static void host_reinstall(FifoSplit sp) {
+    const esp_err_t uerr = host_release();
+    if (uerr != ESP_OK) ulog("FIFO change: uninstall: %s", esp_err_to_name(uerr));
+    s_split = sp;
+    if (host_install() != ESP_OK) {
+        ulog("FIFO change: host did not come back, host mode stops");
+        s_stop_req = true;
+    }
+}
+#endif
+
+#if CONFIG_IDF_TARGET_ESP32P4
+// The host library installed again with split mode on or off (s_split_mode):
+// the attached devices enumerate again under it. A failed install ends host
+// mode.
+static void host_reinstall_split(bool on) {
+    const esp_err_t uerr = host_release();
+    if (uerr != ESP_OK) ulog("Split mode: uninstall: %s", esp_err_to_name(uerr));
+    s_split_mode  = on;
+    s_split_idle  = false;
+    s_split_leave = false;
+    if (host_install() != ESP_OK) {
+        ulog("Split mode: host did not come back, host mode stops");
+        s_stop_req = true;
+    }
+}
+#endif
+
+static void usb_task(void*) {
+    s_usb_task_handle = xTaskGetCurrentTaskHandle();   // dual-context wait test
+    // Install from THIS task so esp_intr_alloc binds a core-1 interrupt slot.
+    if (host_install() != ESP_OK) {
+        s_running = false; vTaskDelete(NULL); return;
     }
 
     // Board port power (power_dev.h): true when the board itself supplies
@@ -1268,8 +2284,9 @@ static void usb_task(void*) {
         if (s_flash_pause_req && !s_flash_paused) {
             for (int i = 0; i < s_ndrv; i++) {
                 const UsbDriverDesc* d = s_drv[i].d;
-                if (s_drv[i].running && d->park && d->busy && d->busy() > 0)
-                    d->park();
+                if (!s_drv[i].running || !d->park || !d->busy) continue;
+                CallCtx c(i, slot_dev(i));
+                if (d->busy() > 0) d->park();
             }
             for (int i = 0; i < 100 && drv_total_busy() > 0; i++) {
                 uint32_t f = 0;
@@ -1278,39 +2295,87 @@ static void usb_task(void*) {
             }
             s_flash_paused = true;
         } else if (!s_flash_pause_req && s_flash_paused) {
-            for (int i = 0; i < s_ndrv; i++)
-                if (s_drv[i].running && s_drv[i].d->resume) s_drv[i].d->resume();
+            // The pause ends before the drivers send their transfers out
+            // again: a guard that begins from here on waits for a new one.
             s_flash_paused = false;
+            for (int i = 0; i < s_ndrv; i++) {
+                if (!s_drv[i].running || !s_drv[i].d->resume) continue;
+                CallCtx c(i, slot_dev(i));
+                s_drv[i].d->resume();
+            }
         }
 
         // DEV_GONE strictly BEFORE NEW_DEV: a fast re-enumeration (e.g. a
         // dongle switching protocol identity, like the 8BitDo D-input <->
-        // XInput toggle) delivers BOTH events in one pump pass. Handling
-        // NEW_DEV first consumed the address while the old device was
-        // still open, orphaning the new device inside the host stack —
-        // the next enumeration then died in usbh. Cleanup first; a pending
-        // address is only consumed once no device is open, so it survives
-        // however many passes the teardown takes.
-        if (s_dev_gone) {
-            s_dev_gone = false;
-            ulog("Device disconnected.");
-            for (int i = 0; i < s_ndrv; i++) {
-                if (s_drv[i].running) {
-                    s_drv[i].d->stop(&s_api, false);
-                    s_drv[i].running = false;
-                }
-                s_drv[i].probed = false;
+        // XInput toggle) delivers BOTH events in one pump pass. Opening the
+        // new device while the old one's drivers still held it orphaned the
+        // new device inside the host stack — the next enumeration then died
+        // in usbh. So gone devices are released first, and a pending address
+        // is opened only once a device entry is free; it waits however many
+        // passes that takes.
+        for (int k = 0; k < USB_MAX_DEVICES; k++) {
+            if (!s_devs[k].dev || !s_devs[k].gone) continue;
+            ulog("Device disconnected, addr %u.", s_devs[k].addr);
+            device_release(&s_devs[k], false);
+#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+            if (dev_count() == 0) s_split_changed = false;   // the next device may change the split
+#endif
+#if CONFIG_IDF_TARGET_ESP32P4
+            if (s_split_mode && dev_count() == 0) s_split_idle = true;   // split mode has no device left
+#endif
+        }
+        while (s_new_count > 0) {
+            UsbDev* ud = NULL;
+            for (int k = 0; k < USB_MAX_DEVICES && !ud; k++)
+                if (!s_devs[k].dev) ud = &s_devs[k];
+            if (!ud) {
+                if (!s_wait_logged)
+                    ulog("%d device(s) wait: all %d device entries in use", s_new_count, USB_MAX_DEVICES);
+                s_wait_logged = true;
+                break;
             }
-            dyn_unload_all();   // stopped above; pool space returns here
-            if (s_dev) { usb_host_device_close(s_client, s_dev); s_dev = NULL; }
-            s_dd = NULL; s_cfg = NULL;
-            memset(&s_info, 0, sizeof(s_info));
+            const uint8_t addr = s_new_addrs[0];
+            s_new_count--;
+            memmove(s_new_addrs, s_new_addrs + 1, (size_t)s_new_count);
+            describe_device(ud, addr);
+#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+            if (s_split_change) break;
+#endif
+#if CONFIG_IDF_TARGET_ESP32P4
+            if (s_split_leave) break;
+#endif
         }
-        if (s_new_addr && !s_dev) {
-            uint8_t addr = s_new_addr;
-            s_new_addr = 0;
-            describe_device(addr);
+        if (s_rescan_req) {
+            s_rescan_req = false;
+            for (int k = 0; k < USB_MAX_DEVICES; k++)
+                if (s_devs[k].dev && !s_devs[k].gone) rescan_device(&s_devs[k]);
         }
+#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+        // The device just described needs the other FIFO split: reinstall
+        // before any driver starts (host_release clears the probes).
+        if (s_split_change) {
+            s_split_change = false;
+            host_reinstall(s_split_next);
+            continue;
+        }
+#endif
+#if CONFIG_IDF_TARGET_ESP32P4
+        // Split mode's devices have gone and the device just described does
+        // not need it: the host comes back without it before any driver
+        // starts (host_release clears the probes).
+        if (s_split_leave) {
+            ulog("Split mode off: its devices are gone and this one does not need it; host restarts");
+            host_reinstall_split(false);
+            continue;
+        }
+        // The host library refused a full/low-speed device behind a
+        // high-speed hub: the host comes back in split mode.
+        if (!s_split_mode && usb_host_lib_split_wanted()) {
+            ulog("Hub: FS/LS device behind a HS hub; host restarts in split mode");
+            host_reinstall_split(true);
+            continue;
+        }
+#endif
 
         // Per-driver want/start/stop + tick. want() folds in driver prefs
         // (audio routing/tone) and driver give-up (a start failure that
@@ -1320,8 +2385,9 @@ static void usb_task(void*) {
             DrvSlot* st = &s_drv[i];
             const UsbDriverDesc* d = st->d;
             if (!st->probed) continue;
+            CallCtx c(i, slot_dev(i));
             bool w = d->want ? d->want() : true;
-            if (w && !st->running && !s_flash_pause_req)
+            if (w && !st->running && !flash_guard_holds())
                 st->running = d->start(&s_api);
             else if (!w && st->running) {
                 d->stop(&s_api, true);
@@ -1329,31 +2395,20 @@ static void usb_task(void*) {
             }
             if (st->running && d->tick) d->tick(&s_api);
         }
+
+#if ESP_IDF_VERSION_MAJOR >= 5
+        cam_service();
+#endif
     }
 
-    // Teardown in the order usb_host.h requires.
-    for (int i = 0; i < s_ndrv; i++) {
-        if (s_drv[i].running) {
-            s_drv[i].d->stop(&s_api, true);
-            s_drv[i].running = false;
-        }
-        s_drv[i].probed = false;
-    }
-    dyn_unload_all();
-    if (s_dev) { usb_host_device_close(s_client, s_dev); s_dev = NULL; }
-    s_dd = NULL; s_cfg = NULL;
-    usb_host_client_deregister(s_client);
-    s_client = NULL;
-    usb_host_device_free_all();
-    for (int i = 0; i < 40; i++) {
-        uint32_t f = 0;
-        usb_host_lib_handle_events(pdMS_TO_TICKS(50), &f);
-        if (f & USB_HOST_LIB_EVENT_FLAGS_ALL_FREE) break;
-    }
-    esp_err_t uerr = usb_host_uninstall();
+    // Teardown in the order usb_host.h requires. The host library is not
+    // installed here only after a FIFO change whose install failed.
+    const esp_err_t uerr = s_installed ? host_release() : ESP_ERR_INVALID_STATE;
+#if ESP_IDF_VERSION_MAJOR >= 5
+    cam_service();                      // a request still waiting: every driver has stopped
+#endif
     restore_serial_jtag_phy();
     power_dev_usb_host_end();
-    memset(&s_info, 0, sizeof(s_info));
     ulog("Host stopped (%s). USB serial restored", uerr == ESP_OK ? "clean" : esp_err_to_name(uerr));
     ulog("(replug the PC cable if it doesn't show).");
 
@@ -1371,14 +2426,15 @@ void usb_manager_init(void (*prefs_save_fn)()) {
     s_flash_mux   = xSemaphoreCreateRecursiveMutex();
     s_ctrlx_mutex = xSemaphoreCreateMutex();          // priority inheritance
     s_ctrlx_sem   = xSemaphoreCreateBinary();
+#if ESP_IDF_VERSION_MAJOR >= 5
+    s_cam_done    = xSemaphoreCreateBinary();
+    s_cam_user    = xSemaphoreCreateMutex();
+#endif
 
     // Built-ins, in lifecycle order (start/stop/DEV_GONE iterate forward).
     usb_registry_add_builtin(usbaud_desc());
     usb_registry_add_builtin(usbkbd_desc());
     usb_registry_add_builtin(usbmsc_desc());
-#if CONFIG_IDF_TARGET_ESP32P4
-    usb_registry_add_builtin(usbuvc_desc());
-#endif
 }
 
 bool usb_manager_start() {
@@ -1410,9 +2466,29 @@ bool usb_manager_start() {
 #endif
 
     drv_cmd_clear_all();
-    s_stop_req = false; s_new_addr = 0; s_dev_gone = false;
+    s_stop_req = false;
+    memset(s_devs, 0, sizeof(s_devs));
+    s_new_count   = 0;
+    s_wait_logged = false;
+    s_cur      = NULL;
+    s_cur_slot = -1;
+#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+    s_split_change  = false;
+    s_split_changed = false;
+#endif
+#if CONFIG_IDF_TARGET_ESP32P4
+    s_split_mode  = false;                  // each host session starts in Scatter/Gather DMA
+    s_split_idle  = false;
+    s_split_leave = false;
+    (void)usb_host_lib_split_wanted();      // a refusal from the last session is not this one's
+#endif
     s_client = NULL; s_running = true;
-    for (int i = 0; i < s_ndrv; i++) { s_drv[i].probed = false; s_drv[i].running = false; }
+    for (int i = 0; i < s_ndrv; i++) {
+        s_drv[i].probed  = false;
+        s_drv[i].running = false;
+        s_drv[i].dev     = -1;
+        s_drv[i].nheld   = 0;
+    }
     // 8KB stack. A 6KB trim caused crashes ("works then dies after a short
     // time") — the USB host library's enumeration/transfer callbacks run on
     // THIS stack and go deeper than 6KB. Driver hooks share it too (<=2KB
@@ -1448,13 +2524,15 @@ void usb_flash_guard_begin() {
     for (int i = 0; i < 300 && !s_flash_paused && s_running; i++)
         vTaskDelay(pdMS_TO_TICKS(1));
     // The usb_task can sit in a >300ms control-transfer wait during
-    // enumeration and miss the park request. The ISO callbacks still see
-    // pause_req and stop resubmitting, so wait (bounded) for the audio
-    // in-flight count itself before letting the caller stall the flash cache.
+    // enumeration, or in a camera driver's stream open, and miss the park
+    // request. The ISO callbacks still see pause_req and stop resubmitting,
+    // so wait (bounded) for the in-flight counts themselves (the audio
+    // driver's, and the drivers' isochronous pipes) before letting the
+    // caller stall the flash cache.
     if (s_running && !s_flash_paused) {
-        for (int i = 0; i < 1700 && usbaud_iso_busy() > 0 && s_running; i++)
+        for (int i = 0; i < 1700 && (usbaud_iso_busy() > 0 || s_iso_in_flight > 0) && s_running; i++)
             vTaskDelay(pdMS_TO_TICKS(1));
-        if (usbaud_iso_busy() > 0)
+        if (usbaud_iso_busy() > 0 || s_iso_in_flight > 0)
             ulog("flash guard: ISO drain timed out — write proceeding");
     }
 }
@@ -1472,6 +2550,77 @@ void usb_flash_guard_end() {
 
 // ── Lua bridge ───────────────────────────────────────────────────────────────
 
+// _usb_device() -> nil, or the first attached device's table (the fields
+// below; kbd/msc/msc_mb/streaming are the keyboard, drive and audio drivers'
+// state, whichever device they serve), with devices = every attached device
+// in entry order: {addr, vid, pid, product, kind, rate, bits (the audio
+// adapter's stream; 0 otherwise), drivers = "name,name", ifaces = its
+// interfaces: {num, cls, sub, proto, usage_page, usage} (UsbIface)}.
+static int lua_usb_device(lua_State* L) {
+    UsbDeviceInfo infos[USB_MAX_DEVICES];
+    uint8_t       addrs[USB_MAX_DEVICES];
+    char          drivers[USB_MAX_DEVICES][48];
+    UsbIface      ifs[USB_MAX_DEVICES][USB_DEV_IFACES];
+    uint8_t       nifs[USB_MAX_DEVICES];
+    int           n = 0;
+    for (int k = 0; k < USB_MAX_DEVICES; k++) {
+        if (!s_devs[k].dev) continue;
+        infos[n] = s_devs[k].info;
+        infos[n].product[sizeof(infos[n].product) - 1] = 0;
+        addrs[n] = s_devs[k].addr;
+        nifs[n]  = s_devs[k].nifs <= USB_DEV_IFACES ? s_devs[k].nifs : 0;
+        memcpy(ifs[n], s_devs[k].ifs, sizeof(ifs[n]));
+        drivers[n][0] = 0;
+        portENTER_CRITICAL(&s_reg_mux);
+        for (int i = 0; i < s_ndrv; i++) {
+            if (!s_drv[i].probed || s_drv[i].dev != k) continue;
+            const size_t used = strlen(drivers[n]);
+            snprintf(drivers[n] + used, sizeof(drivers[n]) - used, "%s%s", used ? "," : "", s_drv[i].d->name);
+        }
+        portEXIT_CRITICAL(&s_reg_mux);
+        n++;
+    }
+    if (n == 0) { lua_pushnil(L); return 1; }
+    lua_newtable(L);
+    lua_pushinteger(L, infos[0].vid);             lua_setfield(L, -2, "vid");
+    lua_pushinteger(L, infos[0].pid);             lua_setfield(L, -2, "pid");
+    lua_pushstring(L, infos[0].product);          lua_setfield(L, -2, "product");
+    lua_pushstring(L, kind_name(infos[0].kind));  lua_setfield(L, -2, "kind");
+    lua_pushboolean(L, usb_registry_probed("kbd")); lua_setfield(L, -2, "kbd");
+    lua_pushboolean(L, usb_fs_mounted());         lua_setfield(L, -2, "msc");
+    lua_pushnumber(L, usbmsc_capacity_mb());      lua_setfield(L, -2, "msc_mb");
+    lua_pushinteger(L, infos[0].rate);            lua_setfield(L, -2, "rate");
+    lua_pushinteger(L, infos[0].bits);            lua_setfield(L, -2, "bits");
+    lua_pushboolean(L, usb_audio_active());       lua_setfield(L, -2, "streaming");
+    lua_newtable(L);
+    for (int k = 0; k < n; k++) {
+        lua_newtable(L);
+        lua_pushinteger(L, addrs[k]);                lua_setfield(L, -2, "addr");
+        lua_pushinteger(L, infos[k].vid);            lua_setfield(L, -2, "vid");
+        lua_pushinteger(L, infos[k].pid);            lua_setfield(L, -2, "pid");
+        lua_pushstring(L, infos[k].product);         lua_setfield(L, -2, "product");
+        lua_pushstring(L, kind_name(infos[k].kind)); lua_setfield(L, -2, "kind");
+        lua_pushinteger(L, infos[k].rate);           lua_setfield(L, -2, "rate");
+        lua_pushinteger(L, infos[k].bits);           lua_setfield(L, -2, "bits");
+        lua_pushstring(L, drivers[k]);               lua_setfield(L, -2, "drivers");
+        lua_newtable(L);
+        for (int j = 0; j < nifs[k]; j++) {
+            lua_newtable(L);
+            lua_pushinteger(L, ifs[k][j].num);        lua_setfield(L, -2, "num");
+            lua_pushinteger(L, ifs[k][j].cls);        lua_setfield(L, -2, "cls");
+            lua_pushinteger(L, ifs[k][j].sub);        lua_setfield(L, -2, "sub");
+            lua_pushinteger(L, ifs[k][j].proto);      lua_setfield(L, -2, "proto");
+            lua_pushinteger(L, ifs[k][j].usage_page); lua_setfield(L, -2, "usage_page");
+            lua_pushinteger(L, ifs[k][j].usage);      lua_setfield(L, -2, "usage");
+            lua_rawseti(L, -2, j + 1);
+        }
+        lua_setfield(L, -2, "ifaces");
+        lua_rawseti(L, -2, k + 1);
+    }
+    lua_setfield(L, -2, "devices");
+    return 1;
+}
+
 void usb_manager_register_lua(lua_State* L) {
     // Boot self-heal: a reset while host mode was active leaves the RTC PHY
     // select on OTG (USB serial dead). Guard so re-registration after an ELF
@@ -1482,20 +2631,14 @@ void usb_manager_register_lua(lua_State* L) {
     lua_register(L, "_usb_stop",    [](lua_State* L) -> int { usb_manager_stop();                        return 0; });
     lua_register(L, "_usb_running", [](lua_State* L) -> int { lua_pushboolean(L, usb_manager_running()); return 1; });
 
-    // nil, or a table describing the connected device for the UI.
-    lua_register(L, "_usb_device", [](lua_State* L) -> int {
-        if (!s_info.connected) { lua_pushnil(L); return 1; }
-        lua_newtable(L);
-        lua_pushinteger(L, s_info.vid);          lua_setfield(L, -2, "vid");
-        lua_pushinteger(L, s_info.pid);          lua_setfield(L, -2, "pid");
-        lua_pushstring(L, s_info.product);       lua_setfield(L, -2, "product");
-        lua_pushstring(L, kind_name(s_info.kind)); lua_setfield(L, -2, "kind");
-        lua_pushboolean(L, usb_registry_probed("kbd")); lua_setfield(L, -2, "kbd");
-        lua_pushboolean(L, usb_fs_mounted());    lua_setfield(L, -2, "msc");
-        lua_pushnumber(L, usbmsc_capacity_mb()); lua_setfield(L, -2, "msc_mb");
-        lua_pushinteger(L, s_info.rate);         lua_setfield(L, -2, "rate");
-        lua_pushinteger(L, s_info.bits);         lua_setfield(L, -2, "bits");
-        lua_pushboolean(L, usb_audio_active());  lua_setfield(L, -2, "streaming");
+    lua_register(L, "_usb_device", lua_usb_device);
+
+    // _usb_rescan() -> bool: after a driver was installed, has the usb task
+    // load it for the devices that are attached (rescan_device). False when
+    // host mode is off.
+    lua_register(L, "_usb_rescan", [](lua_State* L) -> int {
+        if (s_running) s_rescan_req = true;
+        lua_pushboolean(L, s_running);
         return 1;
     });
 

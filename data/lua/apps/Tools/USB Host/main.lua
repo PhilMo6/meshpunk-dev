@@ -1,9 +1,11 @@
 -- Tools > USB Host — USB-OTG host manager.
--- Puts the device's USB port in host mode to drive a USB device. Today: a
--- USB-C audio dongle, with all device audio (tones, notifications, music,
--- game audio) routed to it. On the S3 boards the dongle needs external VBUS:
--- power source -> powered adapter/hub -> dongle -> T-Deck; the T-Display
--- P4's USB-A socket is powered while the board is on USB power.
+-- Puts the device's USB port in host mode to drive USB devices: an audio
+-- adapter (all device audio can be routed to it), a keyboard, a thumb drive,
+-- and what the downloaded drivers serve. Power for the accessory: the
+-- T-Display P4's USB-A socket is powered while the board is on USB power; a
+-- board with _device_caps().usb_power (the Wio Tracker L2) powers its USB-C
+-- port in host mode; on the others the accessory needs its own power (a
+-- powered adapter between).
 -- On the S3 boards host mode takes the USB pins from Serial-JTAG, so USB
 -- serial (logs + PC file transfer) is DEAD while it runs; Stop restores it
 -- (a boot-time self-heal covers resets mid-session). The P4's console is a
@@ -12,10 +14,174 @@ local lvgl  = require("lvgl")
 local apps  = require("lib/apps")
 local nav   = require("lib/nav")
 local theme = require("lib/theme")
+local fileman = require("lib/fileman")
+local dl_ok, dl = pcall(require, "lib/downloader")
 
 -- The T-Display P4: accessories go into its USB-A socket, and its USB
 -- console is a separate UART bridge that stays up in host mode.
 local p4 = _device_caps().name == "tdisplay_p4"
+-- The board powers its USB-C port in host mode (the Wio Tracker L2).
+local port_power = _device_caps().usb_power
+
+-- ── Installed drivers ────────────────────────────────────────────────────────
+-- Drivers live one-dir-each under L:/usb_drivers/ or S:/meshpunk/usb_drivers/
+-- (the module, its `match` manifest, the store's .version, the other files of
+-- its package [+ .disabled]). The firmware loads one when a device that
+-- matches its manifest is plugged in, or at once for a device that is
+-- already attached when this app installs it (_usb_rescan).
+local DRV_BASES = {
+    { drive = "L", dir = "L:/usb_drivers" },
+    { drive = "S", dir = "S:/meshpunk/usb_drivers" },
+}
+
+local function drivers_scan()
+    local out = {}
+    for _, b in ipairs(DRV_BASES) do
+        local ents = fileman.list(b.dir, { sizes = false })
+        if ents then
+            for _, e in ipairs(ents) do
+                if e.type == "dir" then
+                    local dir = b.dir .. "/" .. e.name
+                    local ver = (dl_ok and dl.read_version) and dl.read_version(dir) or nil
+                    out[#out + 1] = {
+                        id = e.name, dir = dir, drive = b.drive,
+                        version  = (ver and ver.version) or "?",
+                        disabled = fileman.exists(dir .. "/.disabled"),
+                    }
+                end
+            end
+        end
+    end
+    return out
+end
+
+-- Where a driver is installed: the internal drive, or the SD card when the
+-- internal drive is short of room.
+local function driver_place()
+    local total, used = fileman.df("L")
+    local info = _storage_get_info and _storage_get_info()
+    if total and total - used < dl.LOW_SPACE and info and info.sd_available then
+        return "sd", "S:/meshpunk/usb_drivers"
+    end
+    return "internal", "L:/usb_drivers"
+end
+
+-- ── Driver offers ────────────────────────────────────────────────────────────
+-- An attached device the catalog has a driver for, while that driver is not
+-- installed: the page offers the install. A device no driver serves, while
+-- an older version of its catalog driver is installed and not disabled (a
+-- driver installed under an earlier firmware does not load): the page offers
+-- the update. A catalog driver entry carries its
+-- match lines (`match`: the lines of its match file, class/subclass/protocol
+-- in hex with `*` for any) and, where the driver itself looks closer at its
+-- probe, what it looks at: `usages` ("page:usage" in hex) for a driver of one
+-- kind of HID device (a HID interface, class 03, then counts only when its
+-- report descriptor starts with one of them) and `vids` (vendor IDs in hex)
+-- for a driver of some makers' devices. The device's interfaces come from
+-- _usb_device().devices[i].ifaces (FW_API 17).
+
+local function field_fits(tok, v)
+    if tok == "*" then return true end
+    return tonumber(tok, 16) == v
+end
+
+local function line_fits(line, f)
+    local c, s, p = tostring(line):match("^%s*([%x%*]+)%s*/%s*([%x%*]+)%s*/%s*([%x%*]+)")
+    if not c then return false end
+    return field_fits(c, f.cls) and field_fits(s, f.sub) and field_fits(p, f.proto)
+end
+
+local function usage_fits(drv, f)
+    if f.cls ~= 3 or type(drv.usages) ~= "table" or #drv.usages == 0 then return true end
+    local key = string.format("%x:%x", f.usage_page or 0, f.usage or 0)
+    for _, u in ipairs(drv.usages) do
+        if tostring(u):lower() == key then return true end
+    end
+    return false
+end
+
+local function vid_fits(drv, e)
+    if type(drv.vids) ~= "table" or #drv.vids == 0 then return true end
+    for _, v in ipairs(drv.vids) do
+        if tonumber(tostring(v), 16) == e.vid then return true end
+    end
+    return false
+end
+
+-- The catalog driver to offer for device e, and its installed copy
+-- (drivers_scan's entry) when the offer is an update; nil when there is
+-- none this device can install. `installed`: id -> drivers_scan's entry.
+local function driver_for(e, cat_drivers, installed)
+    if type(e.ifaces) ~= "table" then return nil end
+    local unserved = (e.drivers or "") == ""
+    for _, drv in ipairs(cat_drivers) do
+        local it = installed[drv.id]
+        local wanted = not it
+                    or (unserved and not it.disabled and dl.version_newer
+                        and dl.version_newer(drv.version, it.version))
+        if type(drv.match) == "table" and wanted and vid_fits(drv, e)
+           and not dl.fw_required(drv) and not dl.requires_unmet(drv) and #dl.device_files(drv) > 0 then
+            for _, f in ipairs(e.ifaces) do
+                for _, line in ipairs(drv.match) do
+                    if line_fits(line, f) and usage_fits(drv, f) then return drv, it end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local offers = {
+    cat       = nil,      -- the catalog's drivers: a list, false = no catalog to be had, nil = not looked yet
+    fetched   = false,    -- the live catalog was asked for once this session
+    installed = nil,      -- id -> drivers_scan's entry of the installed driver folders, nil = scan again
+    sig       = nil,      -- the device list the offer below was worked out for
+    now       = nil,      -- { drv = catalog entry, dev = device entry, it = the installed copy an update replaces }, nil = nothing to offer
+}
+
+-- The first device with a driver to offer. The cached catalog is read first;
+-- when a device no driver serves finds nothing in it, the live catalog is
+-- asked once a session (it answers only with WiFi up).
+local function find_offer(devices)
+    if not (dl_ok and dl.device_files and dl.requires_unmet) then return nil end
+    local any = false
+    for _, e in ipairs(devices) do
+        if type(e.ifaces) == "table" and #e.ifaces > 0 then any = true end
+    end
+    if not any then return nil end
+    if offers.cat == nil then
+        local cat = dl.load_cached_catalog()
+        offers.cat = cat and (cat.drivers or {}) or false
+    end
+    if not offers.installed then
+        offers.installed = {}
+        for _, it in ipairs(drivers_scan()) do offers.installed[it.id] = it end
+    end
+    local function search()
+        if not offers.cat then return nil end
+        for _, e in ipairs(devices) do
+            local drv, it = driver_for(e, offers.cat, offers.installed)
+            if drv then return { drv = drv, dev = e, it = it } end
+        end
+        return nil
+    end
+    local o = search()
+    if not o and not offers.fetched then
+        local unserved = false
+        for _, e in ipairs(devices) do
+            if (e.drivers or "") == "" then unserved = true end
+        end
+        if unserved then
+            offers.fetched = true
+            local cat = dl.fetch_catalog()
+            if cat then
+                offers.cat = cat.drivers or {}
+                o = search()
+            end
+        end
+    end
+    return o
+end
 
 local root = apps.new_root()
 root:set { w = lvgl.HOR_RES(), h = lvgl.VER_RES(), pad_all = 0, border_width = 0, bg_opa = 0 }
@@ -47,12 +213,20 @@ if not (_usb_start and _usb_poll) then
     return root
 end
 
+-- As tall as its text: on a 320x240 screen a message of two sentences takes
+-- three lines of the theme's font.
 local status  = content:Label {
     text = p4 and "Idle. Start switches the USB port to host mode.\nAccessories go in the USB-A socket."
                or "Idle. Start switches USB to host mode\n(USB serial off until Stop).",
-    w = lvgl.PCT(100), h = 32,
+    w = lvgl.PCT(100), h = lvgl.SIZE_CONTENT,
 }
-local dev_lbl  = content:Label { text = "No device.", w = lvgl.PCT(100), h = 16 }
+-- One line per attached device (several behind a hub).
+local dev_lbl  = content:Label { text = "No device.", w = lvgl.PCT(100), h = lvgl.SIZE_CONTENT }
+
+-- The driver offer (find_offer): on the page only while there is one.
+local offer_btn = content:Button { w = lvgl.PCT(100), h = 28 }
+local offer_lbl = offer_btn:Label { text = "", align = lvgl.ALIGN.CENTER }
+offer_btn:add_flag(lvgl.FLAG.HIDDEN)
 
 local start_btn = content:Button { w = lvgl.PCT(48), h = 28 }
 start_btn:Label { text = "Start", align = lvgl.ALIGN.CENTER }
@@ -80,13 +254,9 @@ spk_btn:onClicked(function()
     refresh_toggles()
 end)
 
--- Debug: 440Hz sine straight into the dongle (bypasses the mixer). Gentle
--- amplitude, but don't press it with earbuds already in your ears.
-local tone_btn = content:Button { w = lvgl.PCT(100), h = 26 }
-tone_btn:Label { text = "Debug tone (mind your ears)", align = lvgl.ALIGN.CENTER }
-
 -- Dynamic driver manager (own view; defined near the bottom).
 local show_drivers
+local drv_view                  -- its view while it is open
 local drv_btn = content:Button { w = lvgl.PCT(100), h = 26 }
 drv_btn:Label { text = "USB drivers...", align = lvgl.ALIGN.CENTER }
 drv_btn:onClicked(function() if show_drivers then show_drivers() end end)
@@ -99,11 +269,6 @@ local log_panel = content:Object {
 }
 local log_lbl = log_panel:Label { text = "(no output yet)", w = lvgl.PCT(100), h = lvgl.SIZE_CONTENT }
 
-local heap_lbl = content:Label { text = "", w = lvgl.PCT(100), h = 16 }
--- Sound-pump debug line (wedge hunt): live even with the host off, and the
--- only view into the pump when host mode has USB serial disabled.
-local snd_lbl = content:Label { text = "", w = lvgl.PCT(100), h = 16 }
-
 local MAX_LINES = 40
 local lines = {}
 local function push_line(s)
@@ -115,9 +280,15 @@ end
 start_btn:onClicked(function()
     if _usb_running() then status.text = "Already running."; return end
     local ok = _usb_start()
-    status.text = ok and (p4 and "Host starting (watch the log)...\nPlug the accessory into the USB-A socket."
-                             or "Host starting (watch the log)...\nPlug in: power > adapter > dongle > T-Deck")
-                     or "Start FAILED - see log."
+    if not ok then
+        status.text = "Start FAILED - see log."
+    elseif p4 then
+        status.text = "Host starting (watch the log)...\nPlug the accessory into the USB-A socket."
+    elseif port_power then
+        status.text = "Host starting (watch the log)...\nPlug the accessory in: this port powers it."
+    else
+        status.text = "Host starting (watch the log)...\nThis port gives no power: plug the accessory in through a powered adapter."
+    end
 end)
 
 stop_btn:onClicked(function()
@@ -126,10 +297,64 @@ stop_btn:onClicked(function()
     status.text = p4 and "Stopping." or "Stopping... USB serial should return\n(replug PC cable if needed)."
 end)
 
-tone_btn:onClicked(function()
-    if not _usb_running() then status.text = "Start host mode first."; return end
-    local on = _usb_tone()
-    status.text = on and "Debug tone ON - listen for 440Hz." or "Debug tone off."
+-- Installs catalog driver e. An update stays where the installed copy `it`
+-- (drivers_scan's entry) is; a new driver goes to driver_place().
+local function driver_install(e, it, on_done)
+    local loc, final
+    if it then
+        loc, final = (it.drive == "L") and "internal" or "sd", it.dir
+    else
+        local base
+        loc, base = driver_place()
+        final = base .. "/" .. e.id
+    end
+    dl.run_install(root, {
+        entry = e, kind = "drivers", loc = loc,
+        final_dir = final,
+        old_dir = it and it.dir or nil,
+        on_done = on_done,
+    })
+end
+
+-- Shows offer `o` (find_offer's result) or takes the button off the page. A
+-- new offer says so in the status line and takes the focus.
+local function set_offer(o)
+    local was = offers.now
+    offers.now = o
+    if not o then
+        offer_btn:add_flag(lvgl.FLAG.HIDDEN)
+        return
+    end
+    local name = o.drv.name or o.drv.id
+    local what = (o.dev.product ~= "" and o.dev.product) or "this device"
+    offer_lbl.text = o.it and ("Update driver: " .. name .. " to " .. o.drv.version)
+                           or ("Install driver: " .. name)
+    offer_btn:clear_flag(lvgl.FLAG.HIDDEN)
+    if not was or was.drv.id ~= o.drv.id then
+        if o.it then
+            status.text = "The installed " .. name .. " driver (" .. o.it.version .. ") does not serve " .. what
+                .. ".\nThe App Library has " .. o.drv.version .. ". Update it below."
+        else
+            status.text = "The App Library has a driver for " .. what .. ":\n" .. name .. ". Install it below."
+        end
+        if not drv_view then nav.set_focused(offer_btn) end
+    end
+end
+
+-- Installs or updates the offered driver, then has the firmware start it for
+-- the device that is attached.
+offer_btn:onClicked(function()
+    local o = offers.now
+    if not o then return end
+    local e = o.drv
+    driver_install(e, o.it, function(err)
+        if err then status.text = tostring(err) return end
+        offers.installed, offers.sig = nil, nil     -- worked out again at the next status tick
+        set_offer(nil)
+        local started = _usb_rescan and _usb_rescan()
+        status.text = "Driver " .. (e.name or e.id) .. " " .. e.version .. " installed."
+            .. (started and "" or "\nIt starts when the device is plugged in again.")
+    end)
 end)
 
 -- Drain the C-side log ring; cheap when idle (one nil poll).
@@ -143,87 +368,86 @@ apps.add_timer { period = 200, cb = function()
     end
 end }
 
--- Device + heap status. Internal SRAM is the scarce pool the host stack uses.
+-- The thumb drive's size, or that it is not mounted, for its device's line.
+local function drive_note(d)
+    if d.msc then
+        if d.msc_mb >= 1024 then
+            return string.format("  [U: %.1fGB]", d.msc_mb / 1024)
+        end
+        return string.format("  [U: %dMB]", math.floor(d.msc_mb))
+    elseif d.msc_mb and d.msc_mb > 0 then
+        return "  [storage: not mounted]"
+    end
+    return ""
+end
+
+-- One entry of _usb_device().devices: product [kind] (its drivers), with the
+-- audio adapter's stream format and the thumb drive's size on their lines.
+local function device_line(e, d)
+    local s = string.format("%s [%s]", (e.product ~= "" and e.product) or "device", e.kind)
+    local drv = e.drivers or ""
+    if drv == "" then return s .. "  (no driver)" end
+    s = s .. "  (" .. drv .. ")"
+    local list = "," .. drv .. ","
+    if list:find(",audio,", 1, true) and (e.rate or 0) > 0 then
+        s = s .. string.format("  %dHz/%dbit%s", e.rate, e.bits, d.streaming and "  >>USB" or "")
+    end
+    if list:find(",msc,", 1, true) then s = s .. drive_note(d) end
+    return s
+end
+
+-- Device status. d.devices: firmware that serves several devices at once
+-- (FW_API 17); one line per device. Without it, the one device's line.
 apps.add_timer { period = 1000, cb = function()
     local d = _usb_device()
-    if d then
+    if d and d.devices then
+        local out, sig = {}, {}
+        for _, e in ipairs(d.devices) do
+            out[#out + 1] = device_line(e, d)
+            sig[#sig + 1] = string.format("%d:%04x:%04x:%s", e.addr or 0, e.vid or 0, e.pid or 0, e.drivers or "")
+        end
+        dev_lbl.text = table.concat(out, "\n")
+        -- The offer is worked out when the attached devices or their drivers
+        -- change, not every second.
+        sig = table.concat(sig, " ")
+        if sig ~= offers.sig then
+            offers.sig = sig
+            set_offer(find_offer(d.devices))
+        end
+    elseif d then
         local s = string.format("%s [%s]", (d.product ~= "" and d.product) or "device", d.kind)
         if d.kind == "audio" and d.rate > 0 then
             s = s .. string.format("  %dHz/%dbit%s", d.rate, d.bits,
                                    d.streaming and "  >>USB" or "")
         end
         if d.kbd then s = s .. "  [kbd]" end
-        if d.msc then
-            if d.msc_mb >= 1024 then
-                s = s .. string.format("  [U: %.1fGB]", d.msc_mb / 1024)
-            else
-                s = s .. string.format("  [U: %dMB]", math.floor(d.msc_mb))
-            end
-        elseif d.msc_mb and d.msc_mb > 0 then
-            s = s .. "  [storage: not mounted]"
-        end
-        dev_lbl.text = s
+        dev_lbl.text = s .. drive_note(d)
     elseif _usb_running() then
         dev_lbl.text = "Host on. Waiting for device..."
     else
         dev_lbl.text = "No device."
     end
-    if _heap_info then
-        local _, _, int_free, int_big = _heap_info()
-        heap_lbl.text = string.format("int RAM %dK (big %dK)  host: %s",
-            math.floor(int_free / 1024), math.floor(int_big / 1024),
-            _usb_running() and "ON" or "off")
-    end
-    if _sound_debug then
-        local d = _sound_debug()
-        snd_lbl.text = string.format("snd %s d:%d m:%d st:%d pl:%d ib:%d p:%d/%d o:%d",
-            d.running and "RUN" or "idle", d.dec, d.mix, d.staged, d.played,
-            d.inbuff, d.pos, d.dur, d.objs)
+    if not (d and d.devices) and offers.sig then
+        offers.sig = nil
+        set_offer(nil)
     end
 end }
 
 -- ── Dynamic driver manager ───────────────────────────────────────────────────
--- Drivers live one-dir-each under L:/usb_drivers/ or S:/meshpunk/usb_drivers/
--- (<name>.drv.elf + `match` manifest + store .version [+ .disabled]). They
--- load when a matching device plugs in — install/enable/disable apply on the
--- NEXT PLUG, never a restart. All store calls are guarded so a store-updated
--- copy of this app degrades gracefully on older firmware (no _usb_drivers).
-local fileman = require("lib/fileman")
-local dl_ok, dl = pcall(require, "lib/downloader")
-
-local DRV_BASES = {
-    { drive = "L", dir = "L:/usb_drivers" },
-    { drive = "S", dir = "S:/meshpunk/usb_drivers" },
-}
-
-local drv_view
+-- The installed drivers (drivers_scan, at the top) and the catalog's. A
+-- driver installed here starts at once for a device that is attached
+-- (_usb_rescan, FW_API 17; on older firmware at the next plug); Disable and
+-- Remove apply at the next plug, never a restart. All store calls are guarded
+-- so a store-updated copy of this app degrades gracefully on older firmware
+-- (no _usb_drivers).
 
 local function drivers_close()
     -- Pop-before-delete: re-point nav at the main page, THEN drop the view.
     content:clear_flag(lvgl.FLAG.HIDDEN)
     nav.replace(content, { flags = nav.ROLLOVER + nav.SCROLL_FIRST })
     if drv_view then drv_view:delete(); drv_view = nil end
-end
-
-local function drivers_scan()
-    local out = {}
-    for _, b in ipairs(DRV_BASES) do
-        local ents = fileman.list(b.dir, { sizes = false })
-        if ents then
-            for _, e in ipairs(ents) do
-                if e.type == "dir" then
-                    local dir = b.dir .. "/" .. e.name
-                    local ver = (dl_ok and dl.read_version) and dl.read_version(dir) or nil
-                    out[#out + 1] = {
-                        id = e.name, dir = dir, drive = b.drive,
-                        version  = (ver and ver.version) or "?",
-                        disabled = fileman.exists(dir .. "/.disabled"),
-                    }
-                end
-            end
-        end
-    end
-    return out
+    -- The installed drivers may have changed: the offer is worked out again.
+    offers.installed, offers.sig = nil, nil
 end
 
 local function drivers_live()
@@ -246,117 +470,152 @@ local function drivers_remove(dir)
     fileman.remove(dir)
 end
 
-show_drivers = function()
+-- The App Library's drivers as the page lists them: the cached catalog when
+-- the page first opens (no network), the live one after Refresh. nil = not
+-- looked yet, false = no catalog to be had.
+local drv_cat = nil
+
+-- The page: one block a driver, its line of text (the name, the version,
+-- where it is installed and whether it is in use, then the catalog's
+-- description) and its buttons under it, each as wide as the page or half of
+-- it. `msg` replaces the note under the title (the result of the last
+-- action).
+show_drivers = function(msg)
     content:add_flag(lvgl.FLAG.HIDDEN)
     local old_view = drv_view
     drv_view = root:Object {
         flex = { flex_direction = "row", flex_wrap = "wrap" },
         w = W, h = H,
-        border_width = 0, pad_all = 6, pad_row = 4, bg_opa = 0,
+        border_width = 0, pad_all = 6, pad_row = 6, bg_opa = 0,
     }
     -- Re-point nav BEFORE deleting the old view (pop-before-delete rule).
     nav.replace(drv_view, { flags = nav.ROLLOVER + nav.SCROLL_FIRST })
     if old_view then old_view:delete() end
 
-    drv_view:Label { text = "USB Drivers", w = lvgl.PCT(70), h = 26 }
-    local back = drv_view:Button { w = 50, h = 22 }
+    drv_view:Label { text = "USB drivers", w = lvgl.PCT(70), h = 26 }
+    local back = drv_view:Button { w = 60, h = 28 }
     back:Label { text = "Back", align = lvgl.ALIGN.CENTER }
     back:onClicked(drivers_close)
 
-    local note = drv_view:Label { text = "", w = lvgl.PCT(100), h = 16 }
+    if not _usb_drivers then
+        drv_view:Label { text = "This firmware is too old for downloaded drivers.", w = lvgl.PCT(100) }
+        return
+    end
+    drv_view:Label {
+        text = msg or "Disable and Remove take effect the next time the device is plugged in.",
+        w = lvgl.PCT(100),
+    }
 
     local live, pool = drivers_live()
-    if not _usb_drivers then
-        note.text = "Firmware too old for dynamic drivers."
-    elseif pool then
-        note.text = string.format("Changes apply on next plug.  Pool free: %dK",
-                                  math.floor(pool / 1024))
+    local inst = {}
+    for _, it in ipairs(drivers_scan()) do inst[it.id] = it end
+    if drv_cat == nil and dl_ok then
+        local cat = dl.load_cached_catalog()
+        drv_cat = cat and (cat.drivers or {}) or false
     end
 
-    -- Installed drivers.
-    local inst = drivers_scan()
-    if #inst == 0 then
-        drv_view:Label { text = "No drivers installed.", w = lvgl.PCT(100), h = 16 }
-    end
-    for _, it in ipairs(inst) do
-        local st = live[it.id]
-        local state = it.disabled and "disabled"
-                   or (st and st.running and "RUNNING")
-                   or (st and st.active and "loaded")
-                   or "idle"
-        drv_view:Label {
-            text = string.format("%s v%s (%s:)  %s", it.id, it.version, it.drive, state),
-            w = lvgl.PCT(52), h = 22,
-        }
-        local en = drv_view:Button { w = lvgl.PCT(24), h = 22 }
-        en:Label { text = it.disabled and "Enable" or "Disable", align = lvgl.ALIGN.CENTER }
-        en:onClicked(function()
-            if it.disabled then fileman.remove(it.dir .. "/.disabled")
-            else fileman.write(it.dir .. "/.disabled", "1") end
-            show_drivers()   -- rebuild with fresh state
-        end)
-        local rm = drv_view:Button { w = lvgl.PCT(20), h = 22 }
-        rm:Label { text = "Del", align = lvgl.ALIGN.CENTER }
-        rm:onClicked(function()
-            drivers_remove(it.dir)
-            show_drivers()
-        end)
+    -- e = the catalog's entry (nil for a driver the catalog does not have),
+    -- it = the installed driver (nil when it is not installed).
+    local function block(e, it)
+        local name = (e and (e.name or e.id)) or it.id
+        local text
+        if it then
+            local st = live[it.id]
+            local state = it.disabled and "disabled"
+                       or (st and st.running and "running")
+                       or (st and st.active and "loaded")
+                       or "not in use"
+            text = string.format("%s %s: installed on %s, %s", name, it.version,
+                                 it.drive == "L" and "the internal drive" or "the SD card", state)
+        else
+            text = string.format("%s %s: not installed", name, e.version)
+        end
+        if e and type(e.description) == "string" and e.description ~= "" then
+            text = text .. "\n" .. e.description
+        end
+        drv_view:Label { text = text, w = lvgl.PCT(100) }
+
+        local gated = e and dl.fw_required and dl.fw_required(e)
+        local newer = e and it and dl.version_newer and dl.version_newer(e.version, it.version)
+        if e and not gated and (not it or newer) then
+            local b = drv_view:Button { w = lvgl.PCT(100), h = 28 }
+            b:Label { text = it and ("Update to " .. e.version) or "Install", align = lvgl.ALIGN.CENTER }
+            b:onClicked(function()
+                driver_install(e, it, function(ierr)
+                    if ierr then show_drivers(tostring(ierr)) return end
+                    if _usb_rescan then _usb_rescan() end
+                    show_drivers(name .. " " .. e.version .. " is installed.")
+                end)
+            end)
+        elseif gated and (not it or newer) then
+            drv_view:Label { text = "This version needs a firmware update.", w = lvgl.PCT(100) }
+        end
+        if it then
+            local en = drv_view:Button { w = lvgl.PCT(48), h = 28 }
+            en:Label { text = it.disabled and "Enable" or "Disable", align = lvgl.ALIGN.CENTER }
+            en:onClicked(function()
+                if it.disabled then fileman.remove(it.dir .. "/.disabled")
+                else fileman.write(it.dir .. "/.disabled", "1") end
+                show_drivers()   -- rebuild with fresh state
+            end)
+            local rm = drv_view:Button { w = lvgl.PCT(48), h = 28 }
+            rm:Label { text = "Remove", align = lvgl.ALIGN.CENTER }
+            rm:onClicked(function()
+                drivers_remove(it.dir)
+                show_drivers(name .. " is removed.")
+            end)
+        end
     end
 
-    -- Catalog installs (needs the store lib + WiFi; cached catalog works
-    -- offline). Kept deliberately small: fetch, then per-entry install
-    -- buttons for internal / SD.
+    -- The catalog's drivers in its order, then the installed ones it does
+    -- not have. A catalog driver this device cannot run is listed only when
+    -- it is installed.
+    local shown, count = {}, 0
+    for _, e in ipairs(drv_cat or {}) do
+        local it = inst[e.id]
+        local fits = not (dl.requires_unmet and dl.requires_unmet(e))
+                     and (not dl.device_files or #dl.device_files(e) > 0)
+        if it or fits then
+            block(e, it)
+            shown[e.id] = true
+            count = count + 1
+        end
+    end
+    local rest = {}
+    for id in pairs(inst) do
+        if not shown[id] then rest[#rest + 1] = id end
+    end
+    table.sort(rest)
+    for _, id in ipairs(rest) do
+        block(nil, inst[id])
+        count = count + 1
+    end
+    if count == 0 then
+        drv_view:Label { text = "No drivers installed.", w = lvgl.PCT(100) }
+    end
+
+    -- The live catalog (WiFi); the page is built again with it.
     if dl_ok then
-        local fetch = drv_view:Button { w = lvgl.PCT(100), h = 24 }
-        fetch:Label { text = "Get drivers from App Library...", align = lvgl.ALIGN.CENTER }
+        if not drv_cat then
+            drv_view:Label { text = "The App Library's drivers are not listed yet.", w = lvgl.PCT(100) }
+        end
+        local fetch = drv_view:Button { w = lvgl.PCT(100), h = 28 }
+        fetch:Label { text = "Refresh from App Library", align = lvgl.ALIGN.CENTER }
         fetch:onClicked(function()
-            note.text = "Fetching catalog..."
             local cat, err = dl.fetch_catalog()
-            if not cat then cat = dl.load_cached_catalog() end
-            if not cat then note.text = "Catalog: " .. tostring(err or "unavailable"); return end
-            local list = cat.drivers or {}
-            if #list == 0 then note.text = "No drivers in the catalog yet."; return end
-            note.text = string.format("%d driver(s) in catalog.", #list)
-
-            local installed = {}
-            for _, it in ipairs(drivers_scan()) do installed[it.id] = it end
-            for _, e in ipairs(list) do
-                local have = installed[e.id]
-                local gated = dl.fw_required and dl.fw_required(e)
-                local tag = gated and "Needs FW"
-                         or (have and dl.version_newer and dl.version_newer(e.version, have.version) and "Update")
-                         or (have and "Installed")
-                         or "New"
-                drv_view:Label {
-                    text = string.format("%s v%s  [%s]", e.name or e.id, e.version, tag),
-                    w = lvgl.PCT(52), h = 22,
-                }
-                local function install_to(loc, base)
-                    dl.run_install(root, {
-                        entry = e, kind = "drivers", loc = loc,
-                        final_dir = base .. "/" .. e.id,
-                        old_dir = have and have.dir or nil,
-                        on_done = function(ierr)
-                            if ierr then note.text = tostring(ierr)
-                            else show_drivers() end
-                        end,
-                    })
-                end
-                if not gated then
-                    local bi = drv_view:Button { w = lvgl.PCT(24), h = 22 }
-                    bi:Label { text = "-> L:", align = lvgl.ALIGN.CENTER }
-                    bi:onClicked(function() install_to("internal", "L:/usb_drivers") end)
-                    local info = _storage_get_info and _storage_get_info()
-                    if info and info.sd_available then
-                        local bs = drv_view:Button { w = lvgl.PCT(20), h = 22 }
-                        bs:Label { text = "-> S:", align = lvgl.ALIGN.CENTER }
-                        bs:onClicked(function() install_to("sd", "S:/meshpunk/usb_drivers") end)
-                    end
-                else
-                    drv_view:Label { text = "(update firmware)", w = lvgl.PCT(44), h = 22 }
-                end
+            if not cat then
+                show_drivers("The App Library did not answer: " .. tostring(err or "no connection") .. ".")
+                return
             end
+            drv_cat = cat.drivers or {}
+            show_drivers(#drv_cat .. " drivers in the App Library.")
         end)
+    end
+    if pool then
+        drv_view:Label {
+            text = string.format("Driver memory free: %d KB", math.floor(pool / 1024)),
+            w = lvgl.PCT(100),
+        }
     end
 end
 

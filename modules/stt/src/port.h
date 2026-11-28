@@ -1,4 +1,4 @@
-// port.h — the engine's line to the audio plugin host (plugin.cpp): the log
+// port.h — the engine's line to the plugin host (plugin.cpp): the log
 // line, the model file and the internal-SRAM tile.
 
 #ifndef PORT_H_

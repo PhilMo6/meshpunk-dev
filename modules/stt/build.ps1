@@ -1,14 +1,14 @@
-# Build the speech-to-text audio plugin.
-#   -Variant s3 (default)  stt.audioplug.elf, the ESP32-S3 boards' Arduino 2
+# Build the speech-to-text plugin.
+#   -Variant s3 (default)  stt.plugin.elf, the ESP32-S3 boards' Arduino 2
 #                          firmware: the engine with upstream's S3 assembly
 #                          kernels; not published (the catalog's
 #                          files_xtensa hold the ESP-IDF 5 build, behind
 #                          min_fw 17)
-#   -Variant s3idf5        idf5/stt.audioplug.elf, the same for the S3 boards'
+#   -Variant s3idf5        idf5/stt.plugin.elf, the same for the S3 boards'
 #                          ESP-IDF 5 firmware (s3/): the IDF 5 Xtensa
 #                          toolchain (GCC 14.2.0), ABI version 5 in
 #                          e_ident[EI_ABIVERSION] (../module_abi.ps1)
-#   -Variant rv32          stt.audioplug.rv32.elf, the T-Display P4: the
+#   -Variant rv32          stt.plugin.rv32.elf, the T-Display P4: the
 #                          portable kernels (STT_KERNELS_C) with their int8
 #                          sums on the P4's 128-bit multiply-accumulate
 #                          (STT_KERNELS_P4, src/tlib_ops/kernels_p4/, assembled
@@ -18,16 +18,16 @@
 #                          and float ABI (rv32imafc, ilp32f), -mno-relax, and
 #                          no -lgcc (the rv32 libgcc.a is not
 #                          position-independent: every import must be in
-#                          audioplug_exports[])
-#   -Variant rv32prof      stt_prof.audioplug.rv32.elf: rv32 with the stage
+#                          plugin_exports[])
+#   -Variant rv32prof      stt_prof.plugin.rv32.elf: rv32 with the stage
 #                          profile (STT_PROFILE, src/profile.*; a test build:
 #                          each file's result ends with an S:profile line)
-#   -Variant s3c           stt_c.audioplug.elf: the portable build for the
+#   -Variant s3c           stt_c.plugin.elf: the portable build for the
 #                          ESP32-S3, C sums (a test build: the portable code
 #                          on the chip the S3 kernels run on)
-#   -Variant kcheck        kcheck.audioplug.elf: test/kcheck.cpp with the S3
+#   -Variant kcheck        kcheck.plugin.elf: test/kcheck.cpp with the S3
 #                          kernels and the portable ones side by side
-#   -Variant kcheck_p4     kcheck_p4.audioplug.rv32.elf: test/kcheck_p4.cpp,
+#   -Variant kcheck_p4     kcheck_p4.plugin.rv32.elf: test/kcheck_p4.cpp,
 #                          the P4's int8 sums (and test/kcheck_p4_loops.S and
 #                          test/kcheck_p4_hwloop.S, the same with the block
 #                          loop rearranged and on the zero-overhead loop)
@@ -35,8 +35,8 @@
 #                          kernel against its earlier form
 # s3idf5 and rv32 are published to the Dev catalog repo (meshpunk-apps-dev
 # beside this repo): the Voice to Text app's folder, apps/Voice_to_Text (the
-# catalog's files_xtensa, the ESP-IDF 5 build as stt.audioplug.elf, and
-# files_rv32: the app loads stt.audioplug.elf, and the P4's loader opens the
+# catalog's files_xtensa, the ESP-IDF 5 build as stt.plugin.elf, and
+# files_rv32: the app loads stt.plugin.elf, and the P4's loader opens the
 # .rv32.elf beside it, elf_arch_path), and its module-src mirror at this
 # tree's paths. Voice to Text is download-only: its model.bin comes from
 # the catalog, so the firmware data tree has no copy of the app.
@@ -47,12 +47,12 @@
 #   src/conformer   upstream's model code
 #   src/dsp         esp-dsp's FFT: the code its ESP32-S3 build runs, and the
 #                   same in C (fft4r_c.cpp, exact_angle.*)
-# Template: modules/audioplug_echo/build.ps1. This one is C++ (gnu++17, no
+# Template: modules/plugin_echo/build.ps1. This one is C++ (gnu++17, no
 # RTTI, exceptions or thread-safe statics), -O2 as upstream's sdkconfig
-# (CONFIG_COMPILER_OPTIMIZATION_PERF), hidden visibility with audioplug_ops
+# (CONFIG_COMPILER_OPTIMIZATION_PERF), hidden visibility with plugin_ops
 # the one export, and -Bsymbolic so calls into the kernels bind inside the
-# module. The UND audit must show only names in audioplug_exports[]
-# (src/audio/audio_plugin.cpp). The stack summary lists each function's frame
+# module. The UND audit must show only names in plugin_exports[]
+# (src/plugin/plugin.cpp). The stack summary lists each function's frame
 # (-fstack-usage); the worker's stack is 8 KB.
 param(
     [ValidateSet("s3", "s3idf5", "rv32", "rv32prof", "s3c", "kcheck", "kcheck_p4")]
@@ -88,13 +88,13 @@ if ($RV32) {
 
 if ($Variant -eq "s3idf5" -and -not (Test-Path "idf5")) { New-Item -ItemType Directory "idf5" | Out-Null }
 $OUT = switch ($Variant) {
-    "s3"        { "stt.audioplug.elf" }
-    "s3idf5"    { "idf5\stt.audioplug.elf" }
-    "rv32"      { "stt.audioplug.rv32.elf" }
-    "rv32prof"  { "stt_prof.audioplug.rv32.elf" }
-    "s3c"       { "stt_c.audioplug.elf" }
-    "kcheck"    { "kcheck.audioplug.elf" }
-    "kcheck_p4" { "kcheck_p4.audioplug.rv32.elf" }
+    "s3"        { "stt.plugin.elf" }
+    "s3idf5"    { "idf5\stt.plugin.elf" }
+    "rv32"      { "stt.plugin.rv32.elf" }
+    "rv32prof"  { "stt_prof.plugin.rv32.elf" }
+    "s3c"       { "stt_c.plugin.elf" }
+    "kcheck"    { "kcheck.plugin.elf" }
+    "kcheck_p4" { "kcheck_p4.plugin.rv32.elf" }
 }
 $OBJ = Join-Path "build" $Variant
 
@@ -194,15 +194,15 @@ Write-Host "Success: $OUT ($((Get-Item $OUT).Length) bytes)"
 
 # The host's export names, read from its table (U32_MANGLED entries as this
 # variant's toolchain spells them).
-$hostSrc = Get-Content "..\..\src\audio\audio_plugin.cpp" -Raw
-$block = [regex]::Match($hostSrc, 'audioplug_exports\[\]\s*=\s*\{(.*?)\n\};', 'Singleline').Groups[1].Value
+$hostSrc = Get-Content "..\..\src\plugin\plugin.cpp" -Raw
+$block = [regex]::Match($hostSrc, 'plugin_exports\[\]\s*=\s*\{(.*?)\n\};', 'Singleline').Groups[1].Value
 $exports = @([regex]::Matches($block, '\{\s*"([A-Za-z_0-9]+)"') | ForEach-Object { $_.Groups[1].Value })
 $abiArch = if ($RV32) { "rv32" } elseif ($Variant -eq "s3idf5") { "s3idf5" } else { "s3" }
-$tableNames = Get-ExportNames "audioplug_exports" $abiArch "src\audio\audio_plugin.cpp"
+$tableNames = Get-ExportNames "plugin_exports" $abiArch "src\plugin\plugin.cpp"
 if ($tableNames -ne $null) { $exports += @($tableNames.Keys) }
 
 Write-Host ""
-Write-Host "Undefined symbols (each must be in audioplug_exports[]):"
+Write-Host "Undefined symbols (each must be in plugin_exports[]):"
 $missing = 0
 & $READELF --dyn-syms -W $OUT | Select-String "\bUND\b" | ForEach-Object {
     $parts = ($_ -replace '\s+', ' ').Trim().Split(' ')
@@ -221,12 +221,12 @@ if ($missing -gt 0) {
     exit 1
 }
 
-$ops = & $READELF --dyn-syms -W $OUT | Select-String " audioplug_ops$"
+$ops = & $READELF --dyn-syms -W $OUT | Select-String " plugin_ops$"
 if (-not $ops) {
-    Write-Host "ERROR: audioplug_ops is NOT exported by $OUT"
+    Write-Host "ERROR: plugin_ops is NOT exported by $OUT"
     exit 1
 }
-Write-Host "audioplug_ops export: OK"
+Write-Host "plugin_ops export: OK"
 
 if ($Variant -eq "s3idf5" -or $Variant -eq "rv32") {
     # The app folder takes the catalog name; the mirror keeps this tree's path.

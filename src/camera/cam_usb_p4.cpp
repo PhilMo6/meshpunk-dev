@@ -141,14 +141,17 @@ void cam_usb_stop(void) {
   s_rgb_cap = 0;
 }
 
-// A frame that does not decode (a transfer error cut it, or the camera sent
-// another size) is counted and not handed out; the first one is logged.
+// A frame that does not decode (a transfer error cut it), or whose JPEG
+// header names another size than the stream's, is counted and not handed
+// out; the first one is logged with the size its header names.
 bool cam_usb_frame(uint32_t timeout_ms, CamFrame* out) {
   if (!s_open || !s_dec || !s_jpg || !s_rgb) return false;
   UsbCamFrame uf;
   if (!usbcam_read(timeout_ms, s_jpg, s_jpg_cap, &uf)) return false;
-  esp_err_t e = ESP_ERR_INVALID_SIZE;
-  if (uf.w == s_mode.w && uf.h == s_mode.h) {
+  jpeg_decode_picture_info_t pi = {};
+  esp_err_t e = jpeg_decoder_get_info(s_jpg, (uint32_t)uf.len, &pi);
+  if (e == ESP_OK && (pi.width != s_mode.w || pi.height != s_mode.h)) e = ESP_ERR_INVALID_SIZE;
+  if (e == ESP_OK) {
     jpeg_decode_cfg_t dc = {};
     dc.output_format = JPEG_DECODE_OUT_FORMAT_RGB565;
     dc.rgb_order     = JPEG_DEC_RGB_ELEMENT_ORDER_BGR;
@@ -158,8 +161,8 @@ bool cam_usb_frame(uint32_t timeout_ms, CamFrame* out) {
   }
   if (e != ESP_OK) {
     if (s_bad++ == 0)
-      SLog.printf("[CAM] FAIL: a USB camera frame did not decode (%ux%u, %u bytes, %s); more of them are only counted\n",
-                  uf.w, uf.h, (unsigned)uf.len, esp_err_to_name(e));
+      SLog.printf("[CAM] FAIL: a USB camera frame did not decode (%ux%u in its header, %u bytes, %s); more of them are only counted\n",
+                  (unsigned)pi.width, (unsigned)pi.height, (unsigned)uf.len, esp_err_to_name(e));
     return false;
   }
   s_frames++;

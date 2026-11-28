@@ -1,7 +1,6 @@
 // cam_capture.cpp — see cam_capture.h.
 
 #include "cam_capture.h"
-#include "cam_qr.h"
 
 #include <Arduino.h>
 #include <errno.h>
@@ -141,7 +140,6 @@ bool cam_capture_open(const char* id, int mode) {
 
 void cam_capture_close(void) {
   if (!s_src) return;
-  cam_qr_end();
   while (s_views) {
     CamView* v = s_views;
     s_views = v->next;
@@ -317,15 +315,14 @@ static bool write_bmp(MeshpunkFile& mf, const CamFrame* f) {
   return ok;
 }
 
-// The JPEG standard's Huffman tables as the DHT segments of a file.
-static const uint8_t k_std_dht[] = {
+// The JPEG standard's Huffman tables as the DHT segments of a file
+// (cam_capture.h).
+const uint8_t cam_jpeg_std_dht[] = {
 #include "cam_jpeg_dht.inc"
 };
+const size_t cam_jpeg_std_dht_len = sizeof(cam_jpeg_std_dht);
 
-// Walks a JPEG image's segments from its start to its first scan. Returns
-// the offset of that scan's SOS marker, 0 when the bytes are not a JPEG
-// image that far; *has_dht = a Huffman table segment stands before it.
-static size_t jpeg_first_scan(const uint8_t* d, size_t n, bool* has_dht) {
+size_t cam_jpeg_first_scan(const uint8_t* d, size_t n, bool* has_dht) {
   *has_dht = false;
   if (n < 4 || d[0] != 0xFF || d[1] != 0xD8) return 0;
   size_t i = 2;
@@ -395,12 +392,12 @@ bool cam_capture_save(const char* path, CamFileKind kind, int quality, int turn_
   size_t   jpg_len = 0;
   size_t   size = 0;
   if (as_sent) {
-    sos = jpeg_first_scan(s_frame.jpeg, s_frame.jpeg_len, &has_dht);
+    sos = cam_jpeg_first_scan(s_frame.jpeg, s_frame.jpeg_len, &has_dht);
     if (!sos) {
       snprintf(err, err_n, "the camera's image is not a JPEG picture");
       return false;
     }
-    size = s_frame.jpeg_len + (has_dht ? 0 : sizeof(k_std_dht));
+    size = s_frame.jpeg_len + (has_dht ? 0 : cam_jpeg_std_dht_len);
   } else {
     if (!save_source(turn_cw, &turned, &f, &turned_px, err, err_n)) return false;
     size = BMP_HEADER + (size_t)f->w * f->h * 2;
@@ -437,7 +434,7 @@ bool cam_capture_save(const char* path, CamFileKind kind, int quality, int turn_
           ok = write_all(mf, s_frame.jpeg, s_frame.jpeg_len);
         } else if (as_sent) {
           ok = write_all(mf, s_frame.jpeg, sos)
-            && write_all(mf, k_std_dht, sizeof(k_std_dht))
+            && write_all(mf, cam_jpeg_std_dht, cam_jpeg_std_dht_len)
             && write_all(mf, s_frame.jpeg + sos, s_frame.jpeg_len - sos);
         } else if (kind == CAM_FILE_JPEG) {
           ok = write_all(mf, jpg, jpg_len);

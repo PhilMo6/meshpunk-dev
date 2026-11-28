@@ -57,9 +57,11 @@ static void msc_clear_stall(UsbPipe* p) {
 }
 
 // BOT §5.3.4 reset recovery: Bulk-Only Mass Storage Reset + both stalls.
+// It runs in the task of the SCSI call (any task): the reset goes to the
+// drive through a pipe of the drive's (several devices can be attached).
 static void msc_bot_reset() {
     ulog("msc: BOT reset");
-    s_mapi->control(0x21, 0xFF /*Bulk-Only Reset*/, 0, s_msc_prof.ifnum, NULL, 0);
+    s_mapi->pipe_control(s_pipe_cmd, 0x21, 0xFF /*Bulk-Only Reset*/, 0, s_msc_prof.ifnum, NULL, 0);
     s_mapi->pipe_set_ep(s_pipe_cmd, s_msc_prof.ep_in);
     msc_clear_stall(s_pipe_cmd);
     s_mapi->pipe_set_ep(s_pipe_data, s_msc_prof.ep_out);

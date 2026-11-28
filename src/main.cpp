@@ -49,8 +49,8 @@
 #include "audio/mic_lua.h"   // microphone bindings + session close (mic_dev.h underneath)
 #include "camera/cam_dev.h"  // camera: boot probe + kind (per-board hardware layer)
 #include "camera/cam_lua.h"  // camera bindings + session close and standby
-#include "audio/audio_plugin.h"      // audio plugin loader + bindings
-#include "audio/audio_plugin_abi.h"  // AUDIO_PLUGIN_ABI_VERSION for _device_caps().audioplug
+#include "plugin/plugin.h"           // plugin loader + bindings
+#include "plugin/plugin_abi.h"       // PLUGIN_ABI_VERSION for _device_caps().plugin
 #include "tdeck_link.h"
 
 // Radio + MeshCore helper classes (the protocol itself lives in the meshcore
@@ -63,6 +63,7 @@
 #include "radio/proto_pool.h"
 #include "radio/ble_proto.h"
 #include <esp_system.h>   // esp_reset_reason (the [BOOT] reset-reason line)
+#include "panic_record.h" // the last panic's place (the [BOOT] panic-record line)
 #include <Mesh.h>         // mesh::Utils (pkt_poll hex), MAX_PATH/HASH sizes
 #include <helpers/ArduinoHelpers.h>   // VolatileRTCClock
 #include <RTClib.h>
@@ -5569,11 +5570,14 @@ void setupLuaVGL() {
       case MIC_DEV_ES7243E: lua_pushstring(L, "es7243e"); lua_setfield(L, -2, "mic"); break;
       default: break;
     }
-    if (cam_hw_kind() == CAM_DEV_OV2710) {          // absent = no camera
+    // absent = no camera; "usb" = no sensor, and the build takes USB cameras
+    if (cam_hw_kind() == CAM_DEV_OV2710) {
       lua_pushstring(L, "ov2710");                  lua_setfield(L, -2, "camera");
+    } else if (cam_usb_supported()) {
+      lua_pushstring(L, "usb");                     lua_setfield(L, -2, "camera");
     }
-    // The audio plugin loader's ABI version (audio_plugin_abi.h).
-    lua_pushinteger(L, AUDIO_PLUGIN_ABI_VERSION);   lua_setfield(L, -2, "audioplug");
+    // The plugin loader's ABI version (plugin/plugin_abi.h).
+    lua_pushinteger(L, PLUGIN_ABI_VERSION);         lua_setfield(L, -2, "plugin");
     lua_pushboolean(L, radio_hal_antenna_switch()); lua_setfield(L, -2, "antenna_switch");
     lua_pushstring(L, lora_proto_active());         lua_setfield(L, -2, "lora_proto");
     return 1;
@@ -6352,7 +6356,7 @@ void setupLuaVGL() {
   sound_register_lua(L);
   mic_register_lua(L);
   cam_register_lua(L);
-  audio_plugin_register_lua(L);
+  plugin_register_lua(L);
 
   // ── Input (keyboard/trackball/touch policy + capture + emoji keymap) ──────
   input_ui_register_lua(L);
@@ -7554,9 +7558,9 @@ void luaTearDown() {
   // Lua sockets die with their owner; this also ends the Core-1 net worker,
   // so its 16KB internal-SRAM stack is free before an ELF module allocates.
   // A microphone session ends with it (the player resumes; the module's own
-  // takeover suspends it again). An audio plugin goes first: its worker
-  // reads that session and its memory is the module's to reclaim.
-  audio_plugin_unload_all("lua teardown");
+  // takeover suspends it again). A plugin goes first: its worker reads that
+  // session and its memory is the module's to reclaim.
+  plugin_unload_all("lua teardown");
   mic_lua_close_all("lua teardown");
   mic_lua_release_holds("lua teardown");
   screen_hold_clear("lua teardown");
@@ -7645,6 +7649,8 @@ static void log_boot_mem(const char* stage) {
 }
 
 void setup() {
+  // From here on a panic leaves its place for the next boot (panic_record.h).
+  panic_record_arm();
   // Enlarge the UART TX buffer so the ISR drains it in the background and SLog's
   // best-effort writes (availableForWrite-gated) almost never have to drop. Must
   // precede begin(). 8 KB gives the tdeck-link device-role TX headroom (its
@@ -7809,10 +7815,16 @@ void setup() {
       SLog.printf("[BOOT] reset reason: %d (%s)%s\n", (int)rr, rn,
                   in_standby ? " — previous boot ended DURING STANDBY" : "");
       if (in_standby) LittleFS.remove("/standby_bc");
+      // Where the panic happened (panic_record.h; ESP-IDF 5 S3 builds).
+      // Taken (and cleared) at every boot that mounts L:, this block.
+      char prec[480];
+      char pbrief[48];
+      const bool have_prec = panic_record_take(prec, sizeof(prec), pbrief, sizeof(pbrief));
+      if (have_prec) SLog.printf("[BOOT] panic record: %s\n", prec);
       if (rr == ESP_RST_PANIC || rr == ESP_RST_TASK_WDT ||
           rr == ESP_RST_INT_WDT || rr == ESP_RST_BROWNOUT) {
-        snprintf(crash_notice, sizeof(crash_notice), "Crash last boot: %s%s", rn,
-                 in_standby ? " (during standby)" : "");
+        snprintf(crash_notice, sizeof(crash_notice), "Crash last boot: %s%s",
+                 have_prec ? pbrief : rn, in_standby ? " (during standby)" : "");
         UsbFlashGuard _g;
         if (LittleFS.exists("/crash_log")) {
           File probe = LittleFS.open("/crash_log", "r");
@@ -7823,6 +7835,7 @@ void setup() {
         File cl = LittleFS.open("/crash_log", "a", true);
         if (cl) {
           cl.printf("reason=%d (%s) standby=%d\n", (int)rr, rn, in_standby ? 1 : 0);
+          if (have_prec) cl.printf("  %s\n", prec);
           cl.close();
         }
       }
@@ -8432,7 +8445,7 @@ static void standby_run() {
   // Lua sockets close before the radio drops (TLS close_notify still has a
   // link); apps see reason "standby" and reconnect after wake. A mic session
   // in progress ends: its I2S DMA cannot run across the light-sleep freezes.
-  // A loaded audio plugin and push-to-talk stay as they are; the plugin's
+  // A loaded plugin and push-to-talk stay as they are; the plugin's
   // worker is frozen with every other task while the device sleeps.
   mic_lua_close_session("standby");
   mic_capture_standby(true);    // a held microphone's hardware is down for the sleep

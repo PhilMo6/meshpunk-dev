@@ -1,5 +1,5 @@
-// kcheck_p4.cpp — the P4 kernel check (build.ps1 -Variant kcheck_p4): an
-// audio plugin for the ESP32-P4 that runs the P4's int8 sums
+// kcheck_p4.cpp — the P4 kernel check (build.ps1 -Variant kcheck_p4): a
+// plugin for the ESP32-P4 that runs the P4's int8 sums
 // (src/tlib_ops/kernels_p4/tlib_dots_s8_esp32p4.S, block loop on a branch),
 // the same sums with the block loop rearranged (test/kcheck_p4_loops.S) and
 // on the zero-overhead loop (test/kcheck_p4_hwloop.S) against plain C sums.
@@ -28,7 +28,7 @@
 #include <cstdio>
 #include <cstring>
 
-#include "../../../src/audio/audio_plugin_abi.h"
+#include "../../../src/plugin/plugin_abi.h"
 
 #include <tlib_kernels_c.h>
 
@@ -74,7 +74,7 @@ namespace
     // shifted products and y (f32's a, b, y and y_ref fit in it).
     constexpr uint32_t kF32Bytes = 4 * (44 * 88 + 44 * 175 + 2 * 88 * 175 + 88 * 88);
 
-    const AudioPlugHostApi *g_api = nullptr;
+    const PluginHostApi *g_api = nullptr;
     int8_t *g_tile = nullptr;
     int8_t *g_sa = nullptr;   // stress / time a
     int8_t *g_ca = nullptr;   // sums a
@@ -574,7 +574,7 @@ namespace
             static_cast<unsigned>(t ? c / (t * 1000u) : 0));
     }
 
-    bool kc_init(const AudioPlugHostApi *api, void *const *blocks)
+    bool kc_init(const PluginHostApi *api, void *const *blocks)
     {
         g_api = api;
         g_tile = static_cast<int8_t *>(blocks[0]);
@@ -586,14 +586,14 @@ namespace
         return true;
     }
 
-    void kc_worker(const AudioPlugHostApi *api)
+    void kc_worker(const PluginHostApi *api)
     {
-        char cmd[AUDIOPLUG_CMD_MAX + 1];
+        char cmd[PLUGIN_CMD_MAX + 1];
         while (!api->should_stop())
         {
             api->wait(200);
             uint32_t n;
-            while (!api->should_stop() && (n = api->command(cmd, AUDIOPLUG_CMD_MAX)) != 0)
+            while (!api->should_stop() && (n = api->command(cmd, PLUGIN_CMD_MAX)) != 0)
             {
                 cmd[n] = 0;
                 if (strcmp(cmd, "kcheck") == 0)
@@ -630,20 +630,20 @@ namespace
         snprintf(out, n, "P4 kernel check");
     }
 
-    void kc_deinit(const AudioPlugHostApi *api)
+    void kc_deinit(const PluginHostApi *api)
     {
         (void)api;
         g_api = nullptr;
     }
 } // namespace
 
-extern "C" __attribute__((visibility("default"))) const AudioPlugDesc audioplug_ops = {
-    AUDIO_PLUGIN_ABI_VERSION,
+extern "C" __attribute__((visibility("default"))) const PluginDesc plugin_ops = {
+    PLUGIN_ABI_VERSION,
     "kcheck_p4",
-    { { { kTileBytes + 16, AUDIOPLUG_MEM_INTERNAL },
-        { kStressABytes + kSumsABytes + kSumsBBytes, AUDIOPLUG_MEM_PSRAM },
-        { kF32Bytes, AUDIOPLUG_MEM_PSRAM },
-        { 0, AUDIOPLUG_MEM_NONE } },
+    { { { kTileBytes + 16, PLUGIN_MEM_INTERNAL },
+        { kStressABytes + kSumsABytes + kSumsBBytes, PLUGIN_MEM_PSRAM },
+        { kF32Bytes, PLUGIN_MEM_PSRAM },
+        { 0, PLUGIN_MEM_NONE } },
       8 * 1024 },
     kc_init,
     kc_worker,

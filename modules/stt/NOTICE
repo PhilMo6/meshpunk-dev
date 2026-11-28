@@ -1,4 +1,4 @@
-stt.audioplug.elf - Meshpunk's speech-to-text audio plugin
+stt.plugin.elf - Meshpunk's speech-to-text plugin
 
 Meshpunk's own files: src/plugin.cpp, src/port.h, src/config.h (its
 memory and clip values; the audio and model-file values are upstream's),

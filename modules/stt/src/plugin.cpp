@@ -1,9 +1,9 @@
-// plugin.cpp — the speech-to-text audio plugin (stt.audioplug.elf): the
+// plugin.cpp — the speech-to-text plugin (stt.plugin.elf): the
 // conformer-stt-s3 engine (src/tlib, src/tlib_ops, src/conformer) fed with
 // push-to-talk audio from the microphone, or with a WAV file, through the
-// firmware's audio plugin ABI (src/audio/audio_plugin_abi.h).
+// firmware's plugin ABI (src/plugin/plugin_abi.h).
 //
-// App commands (_audio_plug_write):
+// App commands (_plugin_write):
 //   model <path>  open the model file and load its resident tensors; the
 //                 custom words are dropped (send words again)
 //   words <path>  the custom words become those of this word file (words.h),
@@ -17,7 +17,7 @@
 //   file <path>   transcribe a 16 kHz mono 16-bit PCM WAV file
 // While a listen or a file runs, only stop and cancel are taken; any other
 // command gets "E:busy".
-// Results (_audio_plug_read):
+// Results (_plugin_read):
 //   R             the model is loaded
 //   T:<text>      one clip's text (it starts with a space when its first
 //                 token does)
@@ -54,7 +54,7 @@
 // every 100 ms (Poll).
 //
 // Memory: the tile and the resident tensors' blocks are the plugin's from
-// load to unload (audioplug_ops.needs), and the custom words' table takes
+// load to unload (plugin_ops.needs), and the custom words' table takes
 // what the tensors leave free of the resident blocks. The tensor heap and
 // the audio FIFO are taken from the firmware when a listen or a file starts
 // and returned when it ends (TakeWork, ReleaseWork); the engine object lives
@@ -67,7 +67,7 @@
 #include <new>
 #include <utility>
 
-#include "../../../src/audio/audio_plugin_abi.h"
+#include "../../../src/plugin/plugin_abi.h"
 
 #include <config.h>
 #include <port.h>
@@ -87,7 +87,7 @@ namespace
     // Internal block: the tile, then the bias rows.
     constexpr uint32_t kInternalBytes{kTileBytes + kBiasTileBytes};
 
-    const AudioPlugHostApi *g_api = nullptr;
+    const PluginHostApi *g_api = nullptr;
     uint8_t *g_internal = nullptr;
     uint8_t *g_resident = nullptr;
     uint8_t *g_resident_b = nullptr;   // the second resident block (kResidentBBytes), or nullptr
@@ -129,9 +129,9 @@ namespace
     uint32_t g_mic_dropped0 = 0;   // the mic ring's drop count at start
     uint32_t g_mic_dropped = 0;    // samples the ring dropped from start to the end of capture
 
-    char g_cmd[AUDIOPLUG_CMD_MAX + 1];        // worker loop's command
-    char g_poll_cmd[AUDIOPLUG_CMD_MAX + 1];   // a command taken mid-session
-    char g_text[AUDIOPLUG_RESULT_MAX + 1];    // "T:" + a clip's text
+    char g_cmd[PLUGIN_CMD_MAX + 1];        // worker loop's command
+    char g_poll_cmd[PLUGIN_CMD_MAX + 1];   // a command taken mid-session
+    char g_text[PLUGIN_RESULT_MAX + 1];    // "T:" + a clip's text
     int16_t g_scratch[256];                   // mic audio that is dropped
 
     constexpr uint32_t kNoToken = 0xFFFFFFFFu;
@@ -181,7 +181,7 @@ namespace
     void Publish(const char *s)
     {
         const uint32_t n = static_cast<uint32_t>(strlen(s));
-        if (!g_api->publish(s, n > AUDIOPLUG_RESULT_MAX ? AUDIOPLUG_RESULT_MAX : n))
+        if (!g_api->publish(s, n > PLUGIN_RESULT_MAX ? PLUGIN_RESULT_MAX : n))
         {
             stt_log("result queue full, dropped: %.60s", s);
         }
@@ -387,7 +387,7 @@ namespace
     void PollCommands(void)
     {
         uint32_t n;
-        while ((n = g_api->command(g_poll_cmd, AUDIOPLUG_CMD_MAX)) != 0)
+        while ((n = g_api->command(g_poll_cmd, PLUGIN_CMD_MAX)) != 0)
         {
             g_poll_cmd[n] = 0;
             if (strcmp(g_poll_cmd, "stop") == 0)
@@ -1124,7 +1124,7 @@ namespace
 
     // ── Plugin entry points ──────────────────────────────────────────────────
 
-    bool stt_init(const AudioPlugHostApi *api, void *const *blocks)
+    bool stt_init(const PluginHostApi *api, void *const *blocks)
     {
         g_api = api;
         g_internal = static_cast<uint8_t *>(blocks[0]);
@@ -1134,7 +1134,7 @@ namespace
         return true;
     }
 
-    void stt_worker(const AudioPlugHostApi *api)
+    void stt_worker(const PluginHostApi *api)
     {
         while (!api->should_stop())
         {
@@ -1150,7 +1150,7 @@ namespace
             api->wait(200);
             uint32_t n;
             while (g_state != State::Listening && !api->should_stop() &&
-                   (n = api->command(g_cmd, AUDIOPLUG_CMD_MAX)) != 0)
+                   (n = api->command(g_cmd, PLUGIN_CMD_MAX)) != 0)
             {
                 g_cmd[n] = 0;
                 HandleCommand(g_cmd);
@@ -1190,7 +1190,7 @@ namespace
         }
     }
 
-    void stt_deinit(const AudioPlugHostApi *api)
+    void stt_deinit(const PluginHostApi *api)
     {
         if (g_model >= 0)
         {
@@ -1293,13 +1293,13 @@ bool stt_layer_done(uint16_t layer)
 }
 
 // The module's one export (build.ps1 hides every other symbol).
-extern "C" __attribute__((visibility("default"))) const AudioPlugDesc audioplug_ops = {
-    AUDIO_PLUGIN_ABI_VERSION,
+extern "C" __attribute__((visibility("default"))) const PluginDesc plugin_ops = {
+    PLUGIN_ABI_VERSION,
     "stt",
-    { { { kInternalBytes,                                       AUDIOPLUG_MEM_INTERNAL },
-        { kResidentBytes,                                       AUDIOPLUG_MEM_PSRAM },
-        { kResidentBBytes,                                      kResidentBBytes ? AUDIOPLUG_MEM_PSRAM : AUDIOPLUG_MEM_NONE },
-        { 0,                                                    AUDIOPLUG_MEM_NONE } },
+    { { { kInternalBytes,                                       PLUGIN_MEM_INTERNAL },
+        { kResidentBytes,                                       PLUGIN_MEM_PSRAM },
+        { kResidentBBytes,                                      kResidentBBytes ? PLUGIN_MEM_PSRAM : PLUGIN_MEM_NONE },
+        { 0,                                                    PLUGIN_MEM_NONE } },
       8 * 1024 },
     stt_init,
     stt_worker,

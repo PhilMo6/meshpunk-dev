@@ -1,0 +1,18 @@
+uvc.drv.elf - Meshpunk's USB driver module for UVC cameras (webcams)
+
+Meshpunk's own files: main.cpp, usb_shim.h, build.ps1, match.
+
+main.cpp follows the UVC protocol handling of
+
+  usb_host_uvc 2.6.0 - https://github.com/espressif/esp-usb
+  (host/class/uvc/usb_host_uvc; ESP Component Registry espressif/usb_host_uvc)
+  Copyright 2024-2026 Espressif Systems (Shanghai) CO LTD.
+  Apache License 2.0 (LICENSE in this folder).
+
+None of that component's files is in this folder. Rewritten from it for
+Meshpunk's driver ABI (src/usb/usb_driver_abi.h): which class-specific
+descriptors make a video mode (uvc_descriptor_parsing.c), the probe and
+commit requests and their order (uvc_control.c, uvc_host.c), the choice of
+the streaming interface's alternate setting by packet size
+(uvc_descriptor_parsing.c), and the reassembly of frames from isochronous
+and from bulk payloads (uvc_isoc.c, uvc_bulk.c, uvc_frame.c).

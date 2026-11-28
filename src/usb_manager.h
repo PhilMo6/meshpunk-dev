@@ -38,8 +38,9 @@ bool usb_audio_push(const int16_t* pcm, int frames, int src_rate, int channels);
 
 // ── HID boot keyboard (read by keyboard_read_cb in main.cpp) ─────────────────
 // Copies the USB-held key set (ASCII-indexed, shift already applied) into
-// out[128]. Returns false (and touches nothing) when no keyboard is attached
-// or no key is held — callers can skip their merge loop.
+// out[128]: the keys every USB input driver holds (keyboard, gamepad, ...,
+// several devices behind a hub), merged. Returns false (and touches nothing)
+// when no driver holds a key — callers can skip their merge loop.
 bool usb_kbd_snapshot(bool out[128]);
 
 // ── MSC thumb drive: sector API (consumed by usb_fs.cpp's diskio) ───────────

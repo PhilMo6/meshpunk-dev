@@ -13,6 +13,11 @@ set(SDKCONFIG_DEFAULTS "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.board"
 # CONFIG_ARDUINO_SELECTIVE_BLE; libraries/arduino_ble/MESHPUNK.md).
 list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/libraries/arduino_ble")
 
+# ESP-IDF 5.5.6's USB host library with the MESHPUNK split transactions
+# (full- and low-speed devices behind a high-speed hub), built in place of
+# IDF's components/usb (libraries/usb/MESHPUNK.md).
+list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/libraries/usb")
+
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(meshpunk_p4)
 

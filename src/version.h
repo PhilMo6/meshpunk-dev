@@ -675,6 +675,76 @@
 //                  `_system_reboot()` returns false while a USB drive or
 //                  link session owns the device, as `_system_poweroff()`
 //                  does. No ELF host_export.
+//                  ALSO this level, USB host (src/usb/): several devices at
+//                  once behind a hub, up to 4, each driver serving one
+//                  device at a time. `_usb_device()` gained `devices`, one
+//                  entry per attached device: `addr`, `vid`, `pid`,
+//                  `product`, `kind`, `rate`, `bits` and `drivers` (the
+//                  names of the drivers serving it, comma-separated); the
+//                  other fields describe the first device, as before. The
+//                  USB driver ABI (usb_driver_abi.h, version 1) gained
+//                  `pipe_control` at the end of UsbHostApi, and a driver's
+//                  calls act on the device it serves. The T-Display P4
+//                  loads driver modules named `<name>.drv.rv32.elf`. On the
+//                  S3 boards `_device_caps().camera` is "usb" (their builds
+//                  take USB cameras: MJPEG, at full speed), as on a
+//                  T-Display P4 without its camera module. On the T-Display
+//                  P4 a full- or low-speed device behind a high-speed hub
+//                  restarts host mode once in split mode, which runs no
+//                  isochronous pipe (USB cameras, audio). Split mode ends
+//                  when host mode stops, or when every device it served has
+//                  gone and the device that connects next is not such a
+//                  device (host mode restarts once more for it). No ELF
+//                  host_export.
+//                  ALSO this level, USB cameras: the firmware has no webcam
+//                  driver of its own. A USB camera is served by a driver
+//                  module (the catalog's driver "uvc": `uvc.drv.elf`,
+//                  `uvc.drv.rv32.elf`) through the driver ABI's camera
+//                  socket, and on the S3 boards its MJPEG pictures are
+//                  decoded by `mjpeg.camcodec.elf` in that driver's folder
+//                  (camera/camcodec_abi.h; the T-Display P4 decodes with its
+//                  hardware). Without the driver no USB camera is listed.
+//                  The driver ABI (version 1) gained at the end of
+//                  UsbHostApi: `in_packet_max`, isochronous IN pipes
+//                  (`iso_open`, `iso_submit`, `iso_packet`) and the camera
+//                  socket (`cam_register`, `cam_unregister`,
+//                  `cam_frame_begin`, `cam_frame_end`); on the S3 boards'
+//                  Arduino 2 firmware they answer 0, NULL or false. The S3
+//                  boards have no JPEG encoder: `_cam_save` writes a USB
+//                  camera's own JPEG image, and a turned picture as BMP
+//                  only. `_usb_device().devices[i]` gained `ifaces`, the
+//                  device's interfaces as {num, cls, sub, proto, usage_page,
+//                  usage} (the last two: the first usage of a HID
+//                  interface's report descriptor, else 0), and its `kind`
+//                  is "camera" for a video device. `_usb_rescan() -> bool`
+//                  has an installed driver loaded for the devices that are
+//                  already attached (false: host mode is off).
+//                  ALSO this level, plugins: level 16's audio plugin loader
+//                  is the plugin loader (src/plugin/plugin_abi.h, ABI 3). A
+//                  plugin is "<id>.plugin.elf" (Xtensa) or
+//                  "<id>.plugin.rv32.elf" (RISC-V) and exports
+//                  `plugin_ops`; level 16's "<id>.audioplug.elf" files (ABI
+//                  2, `audioplug_ops`) do not load. One plugin at a time,
+//                  as before; every call but the load names it:
+//                  `_plugin_load(path) -> name | nil, err`,
+//                  `_plugin_unload(name) -> bool`, `_plugin_loaded([name])
+//                  -> name, running | nil`, `_plugin_write(name, cmd) ->
+//                  true | nil, err`, `_plugin_read(name) -> result | nil`,
+//                  `_plugin_status(name) -> line | nil`, and
+//                  `_plugin_picture(name [, opts]) -> true, w, h | nil,
+//                  err`, which hands the plugin's worker a grey picture
+//                  (one byte a pixel) of the camera session's latched
+//                  frame, or with opts.image of an image of `_img_open` /
+//                  `_img_scale`; opts.scale 1..4 reduces it first (without
+//                  one: 2 for a source over a million pixels, else 1). The
+//                  vtable gained `picture_take` and `picture_done` at its
+//                  end, a plugin holds up to 8 working blocks (4 before),
+//                  and the export table gained rintf.
+//                  `_device_caps().plugin` = the ABI version;
+//                  `_audio_plug_*` and `_device_caps().audioplug` are gone.
+//                  The firmware has no QR decoder: `_cam_qr_scan` and
+//                  `_cam_qr_poll` of level 16 are gone, and the QR Scanner
+//                  app decodes with its own plugin (`qr.plugin.elf`).
 #define MESHPUNK_FW_API 17
 
 // BLE companion protocol identity (reported in the DEVICE_INFO frame — see

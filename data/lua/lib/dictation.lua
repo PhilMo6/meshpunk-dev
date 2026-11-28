@@ -1,7 +1,7 @@
 --[[
   lib/dictation — speech to text for every app, through the speech-to-text
-  audio plugin (stt.audioplug.elf, FW_API 16) and its model file. One
-  engine at a time (one audio plugin at a time): M.active is the open one.
+  plugin (stt.plugin.elf, the plugin loader of FW_API 17) and its model
+  file. One engine at a time (one plugin at a time): M.active is the open one.
   Tools > Voice to Text opens it and keeps it open while it runs, in the
   background too; lib/voice_popup records with it from other apps.
 
@@ -40,7 +40,7 @@
   now and keeps it for every recording, and on keyboards makes the mic key
   push-to-talk; the engine loads last. The engine and push-to-talk stay
   through standby (firmware), which ends only a recording's microphone
-  session. An unload this library did not make (_audio_plug_unload from
+  session. An unload this library did not make (_plugin_unload from
   elsewhere) turns the state to "failed" at the next tick and ends a
   recording in progress.
 ]]
@@ -59,7 +59,7 @@ end
 -- Every result the plugin has published, in order.
 local function drain(d)
     while true do
-        local r = _audio_plug_read()
+        local r = _plugin_read(d.plug)
         if not r then return end
         local kind = r:sub(1, 2)
         if r == "R" then
@@ -101,8 +101,8 @@ end
 
 function M.open(opts)
     if M.active then return nil, "the speech engine is already open" end
-    if type(_audio_plug_load) ~= "function" then
-        return nil, "this firmware has no audio plugins (it needs FW_API 16)"
+    if type(_plugin_load) ~= "function" then
+        return nil, "this firmware has no plugin loader (it needs FW_API 17)"
     end
     local dev = _device_caps()
     if not dev.mic then return nil, "this device has no microphone" end
@@ -117,8 +117,8 @@ function M.open(opts)
         give_back()
         return nil, "push-to-talk: " .. tostring(aerr)
     end
-    local ok, err = _audio_plug_load(opts.plugin)
-    if not ok then
+    local plug, err = _plugin_load(opts.plugin)
+    if not plug then
         _mic_ptt_arm(false)
         give_back()
         return nil, tostring(err)
@@ -126,13 +126,14 @@ function M.open(opts)
     local ic = _input_caps()
     local d = {
         state = "loading", err = nil, status = "",
+        plug = plug,                   -- the plugin's name: every _plugin_* call takes it
         owner = opts.owner or "speech to text",
         mic_key = ic.mic_key == true,
         ble_borrowed = ble_borrowed,   -- BLE was on: close turns it back on
         mic_open = false, key_down = false, key_rec = false,
         rec = nil, mic_sink = nil,
     }
-    _audio_plug_write("model " .. opts.model)
+    _plugin_write(plug, "model " .. opts.model)
     M.active = d
     return d
 end
@@ -151,7 +152,7 @@ function M.record(d, sink)
     d.mic_open = true
     d.err = nil
     d.rec = { sink = sink, text = "" }
-    _audio_plug_write("start")
+    _plugin_write(d.plug, "start")
     d.state = "listening"
     return true
 end
@@ -159,7 +160,7 @@ end
 -- The speech has ended: the engine writes down what it heard.
 function M.stop(d)
     if d.state ~= "listening" then return end
-    _audio_plug_write("stop")
+    _plugin_write(d.plug, "stop")
     d.state = "working"
 end
 
@@ -168,13 +169,13 @@ end
 function M.cancel(d)
     if d.state ~= "listening" and d.state ~= "working" then return end
     if d.rec then d.rec.cancelled = true end
-    _audio_plug_write("cancel")
+    _plugin_write(d.plug, "cancel")
     d.state = "working"
 end
 
 function M.tick(d)
     if d.state == "closed" or d.state == "failed" then return end
-    if not _audio_plug_loaded() then
+    if not _plugin_loaded(d.plug) then
         -- An unload made outside this library took the engine away.
         if d.mic_open then _mic_close(); d.mic_open = false end
         d.state = "failed"
@@ -201,7 +202,7 @@ function M.tick(d)
         end
     end
     if d.state == "listening" or d.state == "working" then
-        d.status = tostring(_audio_plug_status() or "")
+        d.status = tostring(_plugin_status(d.plug) or "")
     else
         d.status = ""
     end
@@ -210,7 +211,7 @@ end
 function M.close(d)
     if d.state == "closed" then return end
     if d.mic_open then _mic_close(); d.mic_open = false end
-    _audio_plug_unload()
+    _plugin_unload(d.plug)
     _mic_ptt_arm(false)
     if d.ble_borrowed then _ble_set_enabled(true, false) end
     d.state = "closed"

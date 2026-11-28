@@ -1,4 +1,4 @@
-// kcheck.cpp — the kernel check (build.ps1 -Variant kcheck): an audio plugin
+// kcheck.cpp — the kernel check (build.ps1 -Variant kcheck): a plugin
 // for the ESP32-S3 that runs each of the engine's S3 kernels and its
 // portable version (tlib_kernels_c.h, dsp/fft4r.h, dsp/exact_angle.h) on the
 // same inputs and compares the outputs bit for bit. Command "kcheck": one
@@ -14,7 +14,7 @@
 #include <cstdio>
 #include <cstring>
 
-#include "../../../src/audio/audio_plugin_abi.h"
+#include "../../../src/plugin/plugin_abi.h"
 
 #include <tlib_kernels_c.h>
 #include <dsp/exact_angle.h>
@@ -72,7 +72,7 @@ namespace
         tlib_quantize_shift06_esp32s3, tlib_quantize_shift07_esp32s3,
     };
 
-    const AudioPlugHostApi *g_api = nullptr;
+    const PluginHostApi *g_api = nullptr;
 
     // ── Output ───────────────────────────────────────────────────────────────
 
@@ -482,21 +482,21 @@ namespace
 
     // ── Plugin entry points ──────────────────────────────────────────────────
 
-    bool kc_init(const AudioPlugHostApi *api, void *const *blocks)
+    bool kc_init(const PluginHostApi *api, void *const *blocks)
     {
         (void)blocks;
         g_api = api;
         return true;
     }
 
-    void kc_worker(const AudioPlugHostApi *api)
+    void kc_worker(const PluginHostApi *api)
     {
-        char cmd[AUDIOPLUG_CMD_MAX + 1];
+        char cmd[PLUGIN_CMD_MAX + 1];
         while (!api->should_stop())
         {
             api->wait(200);
             uint32_t n;
-            while (!api->should_stop() && (n = api->command(cmd, AUDIOPLUG_CMD_MAX)) != 0)
+            while (!api->should_stop() && (n = api->command(cmd, PLUGIN_CMD_MAX)) != 0)
             {
                 cmd[n] = 0;
                 if (strcmp(cmd, "kcheck") == 0)
@@ -517,7 +517,7 @@ namespace
         snprintf(out, n, "kernel check");
     }
 
-    void kc_deinit(const AudioPlugHostApi *api)
+    void kc_deinit(const PluginHostApi *api)
     {
         (void)api;
         g_api = nullptr;
@@ -535,13 +535,13 @@ extern "C" void __assert_func(const char *file, int line, const char *func, cons
     __builtin_trap();
 }
 
-extern "C" __attribute__((visibility("default"))) const AudioPlugDesc audioplug_ops = {
-    AUDIO_PLUGIN_ABI_VERSION,
+extern "C" __attribute__((visibility("default"))) const PluginDesc plugin_ops = {
+    PLUGIN_ABI_VERSION,
     "kcheck",
-    { { { 0, AUDIOPLUG_MEM_NONE },
-        { 0, AUDIOPLUG_MEM_NONE },
-        { 0, AUDIOPLUG_MEM_NONE },
-        { 0, AUDIOPLUG_MEM_NONE } },
+    { { { 0, PLUGIN_MEM_NONE },
+        { 0, PLUGIN_MEM_NONE },
+        { 0, PLUGIN_MEM_NONE },
+        { 0, PLUGIN_MEM_NONE } },
       8 * 1024 },
     kc_init,
     kc_worker,
