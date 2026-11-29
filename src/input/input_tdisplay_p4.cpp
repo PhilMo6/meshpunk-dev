@@ -805,66 +805,7 @@ static void kbd_backlight_set(uint8_t value) {
   ledcWrite(KBD_BL_GPIO, value);
 }
 
-// Diagnostic: the levels of GPIO 45-48 under the P4's pull-down and under its
-// pull-up, then an address scan of the keyboard bus with SDA 46 / SCL 45
-// (LilyGo v1 keyboard_expansion_config.h) and with SDA 45 / SCL 46 (LilyGo
-// v2). A scan stops at its first probe that neither ACKs nor NACKs. The four
-// pins end as inputs with pull-down.
-static void kbd_diag(void) {
-  static const uint8_t k_pins[4] = { 45, 46, 47, 48 };
-  for (int i = 0; i < 4; i++) {
-    pinMode(k_pins[i], INPUT_PULLDOWN);
-    delay(2);
-    const int dn = digitalRead(k_pins[i]);
-    pinMode(k_pins[i], INPUT_PULLUP);
-    delay(2);
-    const int up = digitalRead(k_pins[i]);
-    pinMode(k_pins[i], INPUT_PULLDOWN);
-    SLog.printf("[KBD DIAG] GPIO%u: pull-down %s, pull-up %s\n",
-                k_pins[i], dn ? "HIGH" : "LOW", up ? "HIGH" : "LOW");
-  }
-  static const int k_map[2][2] = { { 46, 45 }, { 45, 46 } };   // SDA, SCL
-  for (int m = 0; m < 2; m++) {
-    i2c_master_bus_config_t cfg = {};
-    cfg.i2c_port = KBD_I2C_PORT;
-    cfg.sda_io_num = (gpio_num_t)k_map[m][0];
-    cfg.scl_io_num = (gpio_num_t)k_map[m][1];
-    cfg.clk_source = I2C_CLK_SRC_DEFAULT;
-    cfg.glitch_ignore_cnt = 7;
-    cfg.flags.enable_internal_pullup = true;
-    i2c_master_bus_handle_t bus = NULL;
-    if (i2c_new_master_bus(&cfg, &bus) != ESP_OK) {
-      SLog.printf("[KBD DIAG] SDA %d / SCL %d: bus create FAILED\n", k_map[m][0], k_map[m][1]);
-      continue;
-    }
-    char line[160];
-    int len = snprintf(line, sizeof(line), "[KBD DIAG] SDA %d / SCL %d: ACK at", k_map[m][0], k_map[m][1]);
-    int acks = 0;
-    esp_err_t stop = ESP_OK;
-    uint8_t stop_at = 0;
-    for (uint8_t a = 0x08; a <= 0x77; a++) {
-      const esp_err_t r = i2c_master_probe(bus, a, 20);
-      if (r == ESP_OK) {
-        acks++;
-        if (len < (int)sizeof(line) - 6) len += snprintf(line + len, sizeof(line) - len, " 0x%02X", a);
-      } else if (r != ESP_ERR_NOT_FOUND) {
-        stop = r;
-        stop_at = a;
-        break;
-      }
-    }
-    if (stop != ESP_OK) {
-      SLog.printf("%s%s; scan stopped at 0x%02X: %s\n", line, acks ? "" : " none",
-                  stop_at, esp_err_to_name(stop));
-    } else {
-      SLog.printf("%s%s\n", line, acks ? "" : " none");
-    }
-    i2c_del_master_bus(bus);
-  }
-}
-
 static bool kbd_init(uint8_t backlight_boot) {
-  kbd_diag();
   pinMode(KBD_INT_GPIO, INPUT_PULLDOWN);
   const bool int_high = digitalRead(KBD_INT_GPIO) == HIGH;
 
