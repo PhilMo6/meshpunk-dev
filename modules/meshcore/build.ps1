@@ -9,13 +9,10 @@
 # audits below cross-check against proto_exports[] (src/elf_host.cpp) and
 # hard-fail on any symbol the firmware does not export.
 #
-# -Arch s3 (default) builds the Xtensa artifacts for the S3 boards' Arduino 2
-# firmware (toolchain-xtensa-esp32s3 8.4.0); -Arch s3idf5 builds them for the
-# S3 boards' ESP-IDF 5 firmware (s3/): the IDF 5 toolchain, ABI version 5 in
-# each elf's e_ident[EI_ABIVERSION] (../module_abi.ps1), the elfs written to
-# idf5/ and staged into s3/data_overlay/ (this folder and data/ keep the
-# Arduino 2 elfs, same file names, while both firmware generations are
-# built);
+# -Arch s3idf5 (default) builds the Xtensa artifacts for the S3 boards'
+# firmware (s3/): the IDF 5 toolchain, ABI version 5 in each elf's
+# e_ident[EI_ABIVERSION] (../module_abi.ps1), the elfs written to idf5/ and
+# staged into data/;
 # -Arch rv32 builds the RISC-V artifacts for the T-Display P4
 # (docs/DEVICE_EXPANSION_PLAN_2026-09-08.md 3.1 / 3.4): same sources, the
 # riscv32-esp toolchain, the P4 firmware's ISA and float ABI
@@ -32,8 +29,8 @@
 # reaches outside it PC-relatively. The rv32 elf and both companion elfs are
 # built without it.
 param(
-    [ValidateSet("s3", "s3idf5", "rv32")]
-    [string]$Arch = "s3"
+    [ValidateSet("s3idf5", "rv32")]
+    [string]$Arch = "s3idf5"
 )
 
 . (Join-Path $PSScriptRoot "..\module_abi.ps1")
@@ -50,14 +47,9 @@ if ($Arch -eq "rv32") {
     $LIBS = @()
     $HOT_FLAGS = @()
 } else {
-    if ($Arch -eq "s3idf5") {
-        $toolchain = $XTENSA_IDF5_BIN
-        $ABI_VERSION = $XTENSA_ABI_IDF5
-        $STAGE_ROOT = "..\..\s3\data_overlay"
-        $OUT_DIR = "idf5"
-    } else {
-        $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp32s3\bin"
-    }
+    $toolchain = $XTENSA_IDF5_BIN
+    $ABI_VERSION = $XTENSA_ABI_IDF5
+    $OUT_DIR = "idf5"
     $CXX     = "$toolchain\xtensa-esp32s3-elf-g++.exe"
     $READELF = "$toolchain\xtensa-esp32s3-elf-readelf.exe"
     $OBJDUMP = "$toolchain\xtensa-esp32s3-elf-objdump.exe"
@@ -71,11 +63,6 @@ if ($Arch -eq "rv32") {
     $HOT_LD = "meshcore_hot.ld"
     $HOT_FLAGS = @("-mtext-section-literals", "-Wl,-T,$HOT_LD")
 }
-# The ESP-IDF major version of the firmware this build loads into (s3: the
-# Arduino 2 / IDF 4.4 firmware; s3idf5 and rv32: IDF 5). The sources choose
-# between host APIs by it (shim/meshpunk_sync.h).
-$HOST_IDF_MAJOR = if ($Arch -eq "s3") { 4 } else { 5 }
-$ARCH_CFLAGS += @("-DMESHPUNK_HOST_IDF_MAJOR=$HOST_IDF_MAJOR")
 
 $NAME1 = "meshcore.loraproto$ARCH_EXT"
 $NAME2 = "meshcore_companion.bleproto$ARCH_EXT"
@@ -186,13 +173,6 @@ if (-not $tbl.Success) {
 $exported = @{}
 foreach ($em in [regex]::Matches($tbl.Groups[1].Value, '\{\s*"([^"]+)"')) {
     $exported[$em.Groups[1].Value] = $true
-}
-# Entries whose linkage name differs per toolchain: U32_MANGLED(j, m) in
-# src/elf_host.cpp (uint32_t mangles as 'j' with GCC 8.4.0 for Xtensa, 'm'
-# with the IDF 5 toolchains, Xtensa GCC 14.2.0 and RISC-V).
-$grp = if ($Arch -eq "s3") { 1 } else { 2 }
-foreach ($em in [regex]::Matches($tbl.Groups[1].Value, 'U32_MANGLED\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)')) {
-    $exported[$em.Groups[$grp].Value] = $true
 }
 
 $missing = @()

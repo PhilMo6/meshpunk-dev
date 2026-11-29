@@ -1,7 +1,7 @@
 // main_updater.cpp — MeshPunk updater firmware. Lives in the `updater`
 // factory partition of meshpunk_custom_16Mb.csv (envs meshpunk_updater,
-// meshpunk_heltec_updater and meshpunk_wio_l2_updater: Arduino 2 in the root
-// platformio.ini, ESP-IDF 5 in s3/updater/platformio.ini) and of
+// meshpunk_heltec_updater and meshpunk_wio_l2_updater in
+// s3/updater/platformio.ini) and of
 // p4/partitions_meshpunk_p4.csv (env meshpunk_p4_updater in
 // p4/updater/platformio.ini), and writes a staged app image into the `main`
 // (ota_0) partition, then boots it.
@@ -24,17 +24,13 @@
 //   main empty, or rolled back by the bootloader (ESP_OTA_IMG_ABORTED) -> halt
 //   write failure -> halt with the job kept: the next boot lands here and retries
 //
-// Each env extends its board's main env and compiles, besides this file, the
+// The S3 boards' envs are those of s3/updater/, a project of its own
+// (s3/updater/main/CMakeLists.txt). Each compiles, besides this file, the
 // main build's SD backend (storage/sd_spi.cpp or storage/sd_wio_l2.cpp,
 // contract storage/sd_dev.h) and SLog (meshpunk_sync.cpp), plus the board
-// layer on the Wio L2 (boards/wio_l2_board.cpp). The panel runs the main
-// build's configuration: TFT_eSPI on the T-Deck and Heltec, the LovyanGFX
-// device of boards/wio_l2_lgfx.h on the Wio L2. Nothing else comes up: no
-// WiFi, no BLE, no input. The S3 boards' ESP-IDF 5 builds are the envs of
-// s3/updater/, a project of its own (s3/updater/main/CMakeLists.txt), with
-// the same sources per board; there the T-Deck's panel is the LovyanGFX
-// device of boards/tdeck_lgfx.h and the Heltec's that of
-// boards/heltec_lgfx.h.
+// layer on the Wio L2 (boards/wio_l2_board.cpp). The panel is the main
+// build's LovyanGFX device: boards/tdeck_lgfx.h, boards/heltec_lgfx.h,
+// boards/wio_l2_lgfx.h. Nothing else comes up: no WiFi, no BLE, no input.
 //
 // The T-Display P4's env builds this file in an ESP-IDF project of its own,
 // p4/updater/ (p4/updater/main/CMakeLists.txt), with the board layer
@@ -55,7 +51,6 @@
 #include "esp_partition.h"
 #include "esp_system.h"
 #include "mbedtls/sha256.h"
-#include <esp_idf_version.h>
 #include "boards/board_pins.h"
 #include "storage/sd_dev.h"
 #include "ota_tag.h"
@@ -66,12 +61,10 @@
 #include "boards/tdisplay_p4_board.h"
 #include "display/display_dev.h"
 #include <Fonts/Font16.h>   // widtbl_f16, chrtbl_f16 (the header includes Font16.c)
-#elif defined(BOARD_TDECK) && ESP_IDF_VERSION_MAJOR >= 5
+#elif defined(BOARD_TDECK)
 #include "boards/tdeck_lgfx.h"
-#elif defined(BOARD_HELTEC_V4) && ESP_IDF_VERSION_MAJOR >= 5
+#elif defined(BOARD_HELTEC_V4)
 #include "boards/heltec_lgfx.h"
-#else
-#include <TFT_eSPI.h>
 #endif
 
 // The chip id in an app image's header (esp_image_header_t.chip_id) for the
@@ -97,23 +90,19 @@ static bool     s_sd_mounted = false;
 
 // The main build's panel driver, and its rotation number for the 320 x 240
 // landscape the main firmware uses (rotation 0 on the Wio L2: the
-// offset_rotation in boards/wio_l2_lgfx.h). The T-Deck's and the Heltec's
-// ESP-IDF 5 builds use the LovyanGFX devices of boards/tdeck_lgfx.h and
-// boards/heltec_lgfx.h, as those boards' IDF 5 firmware does
-// (display/display_tdeck.cpp, display/display_heltec.cpp, rotation 1). The
-// T-Display P4 has no driver object: its panel backend is
+// offset_rotation in boards/wio_l2_lgfx.h). The T-Deck and the Heltec use
+// the LovyanGFX devices of boards/tdeck_lgfx.h and boards/heltec_lgfx.h, as
+// their firmware does (display/display_tdeck.cpp, display/display_heltec.cpp,
+// rotation 1). The T-Display P4 has no driver object: its panel backend is
 // display/display_dev.h.
 #if defined(BOARD_WIO_L2)
 static WioL2Lgfx     tft;
 static const uint8_t kLandscape = 0;
-#elif defined(BOARD_TDECK) && ESP_IDF_VERSION_MAJOR >= 5
+#elif defined(BOARD_TDECK)
 static TDeckLgfx     tft;
 static const uint8_t kLandscape = 1;
-#elif defined(BOARD_HELTEC_V4) && ESP_IDF_VERSION_MAJOR >= 5
+#elif defined(BOARD_HELTEC_V4)
 static HeltecLgfx    tft;
-static const uint8_t kLandscape = 1;
-#elif !defined(BOARD_TDISPLAY_P4)
-static TFT_eSPI      tft;
 static const uint8_t kLandscape = 1;
 #endif
 
@@ -162,7 +151,6 @@ static void board_backlight_on(void) {
 
 #define HELTEC_VEXT_CTRL  40   // P-FET gate: LOW = Vext rail (panel + SD) on
 #define HELTEC_TFT_BL_PIN 44
-#define HELTEC_BL_LEDC_CH 1
 
 // The SD slot shares the panel's HSPI bus (SCK 16 / MISO 45 / MOSI 15); the
 // SD backend (storage/sd_spi.cpp) mounts the card on the bus returned here,
@@ -197,17 +185,10 @@ static void board_init(void) {
   board_sd_spi();
 }
 
-// Arduino 3 (ESP-IDF 5 builds) attaches LEDC by pin and picks the channel
-// itself; Arduino 2 takes the channel number.
+// Arduino 3 attaches LEDC by pin and picks the channel itself.
 static void board_backlight_on(void) {
-#if ESP_IDF_VERSION_MAJOR >= 5
   ledcAttach(HELTEC_TFT_BL_PIN, 44000, 8);
   ledcWrite(HELTEC_TFT_BL_PIN, 255);
-#else
-  ledcSetup(HELTEC_BL_LEDC_CH, 44000, 8);
-  ledcAttachPin(HELTEC_TFT_BL_PIN, HELTEC_BL_LEDC_CH);
-  ledcWrite(HELTEC_BL_LEDC_CH, 255);
-#endif
 }
 
 #elif defined(BOARD_WIO_L2)
@@ -335,7 +316,7 @@ static void ui_row(int row, const char* text) {
 #else
 
 static void ui_init(void) {
-#if defined(BOARD_HELTEC_V4) && ESP_IDF_VERSION_MAJOR >= 5
+#if defined(BOARD_HELTEC_V4)
   // The panel's SPI3 is the card's bus, begun in board_init(): LovyanGFX
   // uses that SPIClass's bus instead of starting SPI3 a second time.
   lgfx::spi::setArduinoSPI(SPI3_HOST, &board_sd_spi());

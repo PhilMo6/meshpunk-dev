@@ -1,11 +1,9 @@
 # module_abi.ps1 — dot-sourced by the modules' build.ps1 scripts.
 #
 # The firmware's ELF loader (lib/elf_loader/elf_loader.c) loads an Xtensa
-# module only when e_ident[EI_ABIVERSION] matches the C-library generation
-# the firmware was built with: 0 (what the linker writes) for the Arduino 2
-# builds (ESP-IDF 4.4, GCC 8.4.0: 32-bit time_t, uint32_t = unsigned int),
-# 5 for the ESP-IDF 5 builds (GCC 14.2.0: 64-bit time_t, uint32_t =
-# unsigned long). Set-ElfAbiVersion writes that byte after the link.
+# module only when e_ident[EI_ABIVERSION] is 5, the C-library generation of
+# the ESP-IDF 5 builds (GCC 14.2.0: 64-bit time_t, uint32_t = unsigned long);
+# the linker writes 0. Set-ElfAbiVersion writes that byte after the link.
 
 $XTENSA_ABI_IDF5 = 5
 
@@ -15,11 +13,9 @@ $XTENSA_IDF5_BIN = "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp-e
 
 # The names a module can import from one export table (host_exports,
 # proto_exports, driver_exports in src/elf_host.cpp; plugin_exports in
-# src/plugin/plugin.cpp: -Source, relative to the repo root) as the
-# firmware of -Arch links them: the plain { "name", ... } entries and, of
-# each U32_MANGLED("j", "m") entry, the spelling that firmware's toolchain
-# gives uint32_t ('j' with the Arduino 2 toolchain GCC 8.4.0 for Xtensa =
-# -Arch s3, 'm' with the IDF 5 toolchains = -Arch s3idf5 and rv32). Returns
+# src/plugin/plugin.cpp: -Source, relative to the repo root): its plain
+# { "name", ... } entries. $Arch is the caller's -Arch; every build links the
+# same names (the tables spell uint32_t as unsigned long, 'm'). Returns
 # $null when the table is not found.
 function Get-ExportNames([string]$Table, [string]$Arch, [string]$Source = "src\elf_host.cpp") {
     $hostSrc = Get-Content (Join-Path $PSScriptRoot "..\$Source") -Raw
@@ -29,10 +25,6 @@ function Get-ExportNames([string]$Table, [string]$Arch, [string]$Source = "src\e
     $names = New-Object System.Collections.Hashtable ([System.StringComparer]::Ordinal)
     foreach ($em in [regex]::Matches($tbl.Groups[1].Value, '\{\s*"([^"]+)"')) {
         $names[$em.Groups[1].Value] = $true
-    }
-    $grp = if ($Arch -eq "s3") { 1 } else { 2 }
-    foreach ($em in [regex]::Matches($tbl.Groups[1].Value, 'U32_MANGLED\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)')) {
-        $names[$em.Groups[$grp].Value] = $true
     }
     return $names
 }

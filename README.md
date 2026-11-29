@@ -249,8 +249,9 @@ Entries built for other hardware — another chip, or a feature this device lack
 
 ## Project Structure
 
-- `/src` - Main C++ code
+- `/src` - Main C++ code, shared by both firmware projects
   - `main.cpp` - Main application code
+- `/s3`, `/p4` - The ESP-IDF 5 firmware projects (ESP32-S3 boards, T-Display P4)
 - `/data` - Data files that get uploaded to the device filesystem
   - `/lua` - Lua scripts
     - `/apps` - Lua apps
@@ -258,7 +259,7 @@ Entries built for other hardware — another chip, or a feature this device lack
 ## Requirements for Development
 
 - PlatformIO
-- A supported device (T-Deck, Heltec V4 + Expansion Kit, or Wio Tracker L2)
+- A supported device (T-Deck, Heltec V4 + Expansion Kit, Wio Tracker L2, or T-Display P4)
 - Git (for submodules)
 
 ## Building and Development
@@ -269,47 +270,49 @@ Entries built for other hardware — another chip, or a feature this device lack
    ```
    git submodule update --init --recursive
    ```
-3. Open in PlatformIO
+3. The firmware is two ESP-IDF 5 projects: `s3/` (T-Deck, Heltec V4, Wio
+   Tracker L2) and `p4/` (T-Display P4), each with its updater project
+   (`s3/updater/`, `p4/updater/`). Open the one for your board in
+   PlatformIO. Run the builds from PowerShell or cmd, not Git Bash (the
+   platform's ESP-IDF tools refuse MSYSTEM shells).
 4. Edit Lua scripts in the `/data/lua` directory
-5. Build and upload to your device. The default env is the T-Deck; pass `-e`
-   for any other board:
+5. Build and upload to your device:
    ```
-   pio run --target upload                    # T-Deck
-   pio run -e meshpunk_heltec --target upload # Heltec V4
-   pio run -e meshpunk_wio_l2 --target upload # Wio Tracker L2
+   pio run -d s3 -e meshpunk_tdeck --target upload   # T-Deck
+   pio run -d s3 -e meshpunk_heltec --target upload  # Heltec V4
+   pio run -d s3 -e meshpunk_wio_l2 --target upload  # Wio Tracker L2
+   pio run -d p4 -e meshpunk_p4 --target upload      # T-Display P4
    ```
    This will upload only the firmware, not the filesystem data.
    Once per device, also upload the updater firmware that lives in its own
    partition and performs on-device updates (the Firmware settings page
    refuses to run until it is there):
    ```
-   pio run -e meshpunk_updater --target upload        # T-Deck
-   pio run -e meshpunk_heltec_updater --target upload # Heltec V4
-   pio run -e meshpunk_wio_l2_updater --target upload # Wio Tracker L2
+   pio run -d s3/updater -e meshpunk_updater --target upload         # T-Deck
+   pio run -d s3/updater -e meshpunk_heltec_updater --target upload  # Heltec V4
+   pio run -d s3/updater -e meshpunk_wio_l2_updater --target upload  # Wio Tracker L2
+   pio run -d p4/updater -e meshpunk_p4_updater --target upload      # T-Display P4
    ```
-6. To upload the filesystem data (when changing lua scripts)
-   ```
-   pio run --target uploadfs
-   pio run -e meshpunk_heltec --target uploadfs
-   pio run -e meshpunk_wio_l2 --target uploadfs
-   ```
+6. To upload the filesystem data (when changing lua scripts), the board's
+   env with `--target uploadfs`, e.g. `pio run -d s3 -e meshpunk_tdeck --target uploadfs`.
 7. To build release artifacts (written to `releases/`): the release envs embed
    the `data/` tree into the app so the published binaries are self-contained
    ```
-   pio run -e meshpunk_release        # T-Deck  -> meshpunk-tdeck-<ver>-*.bin + launcher
-   pio run -e meshpunk_heltec_release # Heltec  -> meshpunk-heltec_v4-<ver>-*.bin
-   pio run -e meshpunk_wio_l2_release # Wio L2  -> meshpunk-wio_l2-<ver>-*.bin + launcher
+   pio run -d s3 -e meshpunk_tdeck_release   # T-Deck  -> meshpunk-tdeck-<ver>-*.bin + launcher
+   pio run -d s3 -e meshpunk_heltec_release  # Heltec  -> meshpunk-heltec_v4-<ver>-*.bin
+   pio run -d s3 -e meshpunk_wio_l2_release  # Wio L2  -> meshpunk-wio_l2-<ver>-*.bin + launcher
+   pio run -d p4 -e meshpunk_p4_release      # P4      -> meshpunk-tdisplay_p4-<ver>-*.bin
    ```
-   Build the board's updater env first (`pio run -e meshpunk_updater`,
-   `pio run -e meshpunk_heltec_updater` or `pio run -e meshpunk_wio_l2_updater`):
-   the merged image includes it, and the artifact step refuses to run without it.
+   Build the board's updater env first (step 5's updater commands without
+   `--target upload`): the merged image includes it, and the artifact step
+   refuses to run without it.
    Each produces the board's `-merged`, `-firmware`, `-littlefs` and
    `-updater` binaries; the T-Deck and Wio L2 builds also produce the Launcher
    image, `meshpunk-<board>-<ver>-launcher.bin`. The `-firmware.bin` is also what the
    on-device updater downloads, by that exact name, so release builds must
    come from the clean tagged commit. If a build reports missing littlefs, run
-   `pio run [-e <env>] -t buildfs` first; if the firmware was already up to
-   date, force the artifact step with `pio run -e <release env> -t mergebin`.
+   `pio run -d <project> -e <env> -t buildfs` first; if the firmware was already up to
+   date, force the artifact step with `pio run -d <project> -e <release env> -t mergebin`.
 
 ## VSCode hints
 

@@ -1,10 +1,9 @@
 // panic_record.c — see panic_record.h.
 #include "panic_record.h"
 
-#include <esp_idf_version.h>
 #include <sdkconfig.h>
 
-#if ESP_IDF_VERSION_MAJOR >= 5 && CONFIG_IDF_TARGET_ESP32S3
+#if CONFIG_IDF_TARGET_ESP32S3
 
 #include <inttypes.h>
 #include <stdint.h>

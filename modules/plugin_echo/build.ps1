@@ -4,25 +4,19 @@
 # Template: modules/usbdrv_kbd/build.ps1. No entry point: the loader
 # elf_lookup()s the exported `plugin_ops`. The UND audit must show only
 # symbols in plugin_exports[] (src/plugin/plugin.cpp).
-# -Arch s3 (default) = the plugins for the S3 boards' Arduino 2 firmware;
-# -Arch s3idf5 = the same in idf5/ for the S3 boards' ESP-IDF 5 firmware
-# (s3/): the IDF 5 Xtensa toolchain (GCC 14.2.0) and ABI version 5 in
-# e_ident[EI_ABIVERSION] (../module_abi.ps1).
+# -Arch s3idf5 (the one build) = the plugins in idf5/ for the S3 boards'
+# firmware (s3/): the IDF 5 Xtensa toolchain (GCC 14.2.0) and ABI version 5
+# in e_ident[EI_ABIVERSION] (../module_abi.ps1).
 param(
-    [ValidateSet("s3", "s3idf5")]
-    [string]$Arch = "s3"
+    [ValidateSet("s3idf5")]
+    [string]$Arch = "s3idf5"
 )
 
 . (Join-Path $PSScriptRoot "..\module_abi.ps1")
 
-if ($Arch -eq "s3idf5") {
-    $toolchain = $XTENSA_IDF5_BIN
-    $DIR = "idf5\"
-    if (-not (Test-Path "idf5")) { New-Item -ItemType Directory "idf5" | Out-Null }
-} else {
-    $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp32s3\bin"
-    $DIR = ""
-}
+$toolchain = $XTENSA_IDF5_BIN
+$DIR = "idf5\"
+if (-not (Test-Path "idf5")) { New-Item -ItemType Directory "idf5" | Out-Null }
 $CC      = "$toolchain\xtensa-esp32s3-elf-gcc.exe"
 $READELF = "$toolchain\xtensa-esp32s3-elf-readelf.exe"
 
@@ -42,7 +36,7 @@ function Build-Plugin($out, $extra) {
         Write-Host "Compilation failed!"
         exit 1
     }
-    if ($Arch -eq "s3idf5") { Set-ElfAbiVersion $out $XTENSA_ABI_IDF5 }
+    Set-ElfAbiVersion $out $XTENSA_ABI_IDF5
     Write-Host "Undefined symbols (each must be in plugin_exports[]):"
     & $READELF --dyn-syms $out | Select-String "\bUND\b" | ForEach-Object {
         $parts = ($_ -replace '\s+', ' ').Trim().Split(' ')

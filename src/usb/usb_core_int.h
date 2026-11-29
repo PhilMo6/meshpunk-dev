@@ -11,7 +11,6 @@
 
 #include "usb_driver_abi.h"
 #include <usb/usb_host.h>
-#include <esp_idf_version.h>
 
 // ── Core accessors (usb_core.cpp) ────────────────────────────────────────────
 void usbcore_log(const char* fmt, ...);              // the ulog ring

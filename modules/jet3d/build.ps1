@@ -1,13 +1,10 @@
 # Build the Jet 3D engine (Jet rasteriser + private Lua 5.5) as a loadable ELF
 # module for ESP32-S3 T-Deck. Uses the Xtensa toolchain from PlatformIO.
 #
-# -Arch s3 (default) = the Xtensa artifact jet3d.app.elf for the S3 boards'
-# Arduino 2 firmware, unchanged.
-# -Arch s3idf5 = idf5/jet3d.app.elf for the S3 boards' ESP-IDF 5 firmware
+# -Arch s3idf5 (default) = idf5/jet3d.app.elf for the S3 boards' firmware
 # (s3/): the IDF 5 Xtensa toolchain (GCC 14.2.0), objects in obj-s3idf5/,
-# the Xtensa .iram.text flag and audit as for s3, ABI version 5 in
-# e_ident[EI_ABIVERSION] (../module_abi.ps1), and the UND audit below
-# hard-fails as for rv32.
+# the Xtensa .iram.text flag and audit, ABI version 5 in
+# e_ident[EI_ABIVERSION] (../module_abi.ps1).
 # -Arch rv32 = jet3d.app.rv32.elf for the T-Display P4 (the gameboy module's
 # pattern): the riscv32-esp toolchain, the P4 firmware's ISA and float ABI
 # (rv32imafc, ilp32f), -mno-relax, objects in obj-rv32/, and no -lgcc: the
@@ -18,8 +15,8 @@
 # flag and the l32r audit; it also leaves out CONFIG_IDF_TARGET_ESP32S3
 # (Jet's ESP32-S3 PIE assembly), so Jet compiles its portable C++ paths.
 param(
-    [ValidateSet("s3", "s3idf5", "rv32")]
-    [string]$Arch = "s3"
+    [ValidateSet("s3idf5", "rv32")]
+    [string]$Arch = "s3idf5"
 )
 
 . (Join-Path $PSScriptRoot "..\module_abi.ps1")
@@ -36,17 +33,11 @@ if ($Arch -eq "rv32") {
     $OUT = "jet3d.app.rv32.elf"
     $obj_dir = "obj-rv32"
 } else {
-    if ($Arch -eq "s3idf5") {
-        $toolchain = $XTENSA_IDF5_BIN
-        $ABI_VERSION = $XTENSA_ABI_IDF5
-        $OUT = "idf5\jet3d.app.elf"
-        $obj_dir = "obj-s3idf5"
-        if (-not (Test-Path "idf5")) { New-Item -ItemType Directory "idf5" | Out-Null }
-    } else {
-        $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp32s3\bin"
-        $OUT = "jet3d.app.elf"
-        $obj_dir = "obj"
-    }
+    $toolchain = $XTENSA_IDF5_BIN
+    $ABI_VERSION = $XTENSA_ABI_IDF5
+    $OUT = "idf5\jet3d.app.elf"
+    $obj_dir = "obj-s3idf5"
+    if (-not (Test-Path "idf5")) { New-Item -ItemType Directory "idf5" | Out-Null }
     $CC      = "$toolchain\xtensa-esp32s3-elf-gcc.exe"
     $CXX     = "$toolchain\xtensa-esp32s3-elf-g++.exe"
     $READELF = "$toolchain\xtensa-esp32s3-elf-readelf.exe"
@@ -343,9 +334,7 @@ if ($iram -and $Arch -eq "rv32") {
 
 # Every UND symbol must be resolvable from host_exports[] in src/elf_host.cpp,
 # or the module will fail to load on device. Audit at build time instead:
-# the table is parsed from the source; a miss is printed for every arch and
-# fails the rv32 and s3idf5 builds (the Arduino 2 Xtensa build keeps its
-# print-only behaviour).
+# the table is parsed from the source; a miss fails the build.
 $exported = Get-ExportNames "host_exports" $Arch
 if ($exported -eq $null) {
     Write-Host "WARNING: could not parse host_exports[] from src/elf_host.cpp"
@@ -369,7 +358,7 @@ Write-Host "resolves to NULL when unexported, lib/elf_loader/elf_loader.c):"
         }
     }
 }
-if ($missing.Count -gt 0 -and $Arch -ne "s3") {
+if ($missing.Count -gt 0) {
     Write-Host ""
     Write-Host "ERROR: $($missing.Count) symbol(s) missing from host_exports[] - the elf WILL fail to load:"
     $missing | ForEach-Object { Write-Host "  $_" }

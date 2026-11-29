@@ -5208,6 +5208,134 @@ CONFIG_ESP_HOSTED_MAX_CUSTOM_MSG_HANDLERS=3
 # end of ESP-Hosted config
 
 #
+# TinyUSB Stack
+#
+# default:
+CONFIG_TINYUSB_DEBUG_LEVEL=1
+
+#
+# TinyUSB DCD
+#
+# default:
+# CONFIG_TINYUSB_MODE_SLAVE is not set
+# default:
+CONFIG_TINYUSB_MODE_DMA=y
+# end of TinyUSB DCD
+
+#
+# TinyUSB callbacks
+#
+# default:
+# CONFIG_TINYUSB_SUSPEND_CALLBACK is not set
+# default:
+# CONFIG_TINYUSB_RESUME_CALLBACK is not set
+# end of TinyUSB callbacks
+
+#
+# Power management
+#
+# default:
+CONFIG_TINYUSB_SOC_PM_USB_WAKEUP_SUPPORTED=y
+# default:
+CONFIG_TINYUSB_SOC_USB_UTMI_PHY_SUPPORTED=y
+# end of Power management
+
+#
+# Descriptor configuration
+#
+
+#
+# You can provide your custom descriptors via tinyusb_driver_install()
+#
+# default:
+CONFIG_TINYUSB_DESC_USE_ESPRESSIF_VID=y
+# default:
+CONFIG_TINYUSB_DESC_USE_DEFAULT_PID=y
+# default:
+CONFIG_TINYUSB_DESC_BCD_DEVICE=0x0100
+CONFIG_TINYUSB_DESC_MANUFACTURER_STRING="MeshPunk"
+CONFIG_TINYUSB_DESC_PRODUCT_STRING="T-Display P4 SD"
+# default:
+CONFIG_TINYUSB_DESC_SERIAL_STRING="123456"
+CONFIG_TINYUSB_DESC_MSC_STRING="T-Display P4 SD"
+# end of Descriptor configuration
+
+#
+# Mass Storage Class (MSC)
+#
+CONFIG_TINYUSB_MSC_ENABLED=y
+# default:
+CONFIG_TINYUSB_MSC_BUFSIZE=8192
+# default:
+CONFIG_TINYUSB_MSC_MOUNT_PATH="/data"
+# end of Mass Storage Class (MSC)
+
+#
+# Media Transfer Protocol (MTP)
+#
+# default:
+# CONFIG_TINYUSB_MTP_ENABLED is not set
+# end of Media Transfer Protocol (MTP)
+
+#
+# Communication Device Class (CDC)
+#
+# default:
+# CONFIG_TINYUSB_CDC_ENABLED is not set
+# end of Communication Device Class (CDC)
+
+#
+# Musical Instrument Digital Interface (MIDI)
+#
+# default:
+CONFIG_TINYUSB_MIDI_COUNT=0
+# end of Musical Instrument Digital Interface (MIDI)
+
+#
+# Human Interface Device Class (HID)
+#
+# default:
+CONFIG_TINYUSB_HID_COUNT=0
+# end of Human Interface Device Class (HID)
+
+#
+# Device Firmware Upgrade (DFU)
+#
+# default:
+# CONFIG_TINYUSB_DFU_MODE_DFU is not set
+# default:
+# CONFIG_TINYUSB_DFU_MODE_DFU_RUNTIME is not set
+# default:
+CONFIG_TINYUSB_DFU_MODE_NONE=y
+# end of Device Firmware Upgrade (DFU)
+
+#
+# Bluetooth Host Class (BTH)
+#
+# default:
+# CONFIG_TINYUSB_BTH_ENABLED is not set
+# end of Bluetooth Host Class (BTH)
+
+#
+# Network driver (ECM/NCM/RNDIS)
+#
+# default:
+# CONFIG_TINYUSB_NET_MODE_ECM_RNDIS is not set
+# default:
+# CONFIG_TINYUSB_NET_MODE_NCM is not set
+# default:
+CONFIG_TINYUSB_NET_MODE_NONE=y
+# end of Network driver (ECM/NCM/RNDIS)
+
+#
+# Vendor Specific Interface
+#
+# default:
+CONFIG_TINYUSB_VENDOR_COUNT=0
+# end of Vendor Specific Interface
+# end of TinyUSB Stack
+
+#
 # cJSON
 #
 # default:
@@ -5663,134 +5791,6 @@ CONFIG_ESP_MODEM_USE_PPP_MODE=y
 # default:
 CONFIG_ESP_SCCB_TRANS_TIMEOUT_DEFAULT=500
 # end of Espressif SCCB Configurations
-
-#
-# TinyUSB Stack
-#
-# default:
-CONFIG_TINYUSB_DEBUG_LEVEL=1
-
-#
-# TinyUSB DCD
-#
-# default:
-# CONFIG_TINYUSB_MODE_SLAVE is not set
-# default:
-CONFIG_TINYUSB_MODE_DMA=y
-# end of TinyUSB DCD
-
-#
-# TinyUSB callbacks
-#
-# default:
-# CONFIG_TINYUSB_SUSPEND_CALLBACK is not set
-# default:
-# CONFIG_TINYUSB_RESUME_CALLBACK is not set
-# end of TinyUSB callbacks
-
-#
-# Power management
-#
-# default:
-CONFIG_TINYUSB_SOC_PM_USB_WAKEUP_SUPPORTED=y
-# default:
-CONFIG_TINYUSB_SOC_USB_UTMI_PHY_SUPPORTED=y
-# end of Power management
-
-#
-# Descriptor configuration
-#
-
-#
-# You can provide your custom descriptors via tinyusb_driver_install()
-#
-# default:
-CONFIG_TINYUSB_DESC_USE_ESPRESSIF_VID=y
-# default:
-CONFIG_TINYUSB_DESC_USE_DEFAULT_PID=y
-# default:
-CONFIG_TINYUSB_DESC_BCD_DEVICE=0x0100
-CONFIG_TINYUSB_DESC_MANUFACTURER_STRING="MeshPunk"
-CONFIG_TINYUSB_DESC_PRODUCT_STRING="T-Display P4 SD"
-# default:
-CONFIG_TINYUSB_DESC_SERIAL_STRING="123456"
-CONFIG_TINYUSB_DESC_MSC_STRING="T-Display P4 SD"
-# end of Descriptor configuration
-
-#
-# Mass Storage Class (MSC)
-#
-CONFIG_TINYUSB_MSC_ENABLED=y
-# default:
-CONFIG_TINYUSB_MSC_BUFSIZE=8192
-# default:
-CONFIG_TINYUSB_MSC_MOUNT_PATH="/data"
-# end of Mass Storage Class (MSC)
-
-#
-# Media Transfer Protocol (MTP)
-#
-# default:
-# CONFIG_TINYUSB_MTP_ENABLED is not set
-# end of Media Transfer Protocol (MTP)
-
-#
-# Communication Device Class (CDC)
-#
-# default:
-# CONFIG_TINYUSB_CDC_ENABLED is not set
-# end of Communication Device Class (CDC)
-
-#
-# Musical Instrument Digital Interface (MIDI)
-#
-# default:
-CONFIG_TINYUSB_MIDI_COUNT=0
-# end of Musical Instrument Digital Interface (MIDI)
-
-#
-# Human Interface Device Class (HID)
-#
-# default:
-CONFIG_TINYUSB_HID_COUNT=0
-# end of Human Interface Device Class (HID)
-
-#
-# Device Firmware Upgrade (DFU)
-#
-# default:
-# CONFIG_TINYUSB_DFU_MODE_DFU is not set
-# default:
-# CONFIG_TINYUSB_DFU_MODE_DFU_RUNTIME is not set
-# default:
-CONFIG_TINYUSB_DFU_MODE_NONE=y
-# end of Device Firmware Upgrade (DFU)
-
-#
-# Bluetooth Host Class (BTH)
-#
-# default:
-# CONFIG_TINYUSB_BTH_ENABLED is not set
-# end of Bluetooth Host Class (BTH)
-
-#
-# Network driver (ECM/NCM/RNDIS)
-#
-# default:
-# CONFIG_TINYUSB_NET_MODE_ECM_RNDIS is not set
-# default:
-# CONFIG_TINYUSB_NET_MODE_NCM is not set
-# default:
-CONFIG_TINYUSB_NET_MODE_NONE=y
-# end of Network driver (ECM/NCM/RNDIS)
-
-#
-# Vendor Specific Interface
-#
-# default:
-CONFIG_TINYUSB_VENDOR_COUNT=0
-# end of Vendor Specific Interface
-# end of TinyUSB Stack
 
 #
 # Espressif Video Configuration

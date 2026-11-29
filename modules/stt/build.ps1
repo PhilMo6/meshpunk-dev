@@ -1,13 +1,11 @@
 # Build the speech-to-text plugin.
-#   -Variant s3 (default)  stt.plugin.elf, the ESP32-S3 boards' Arduino 2
-#                          firmware: the engine with upstream's S3 assembly
-#                          kernels; not published (the catalog's
-#                          files_xtensa hold the ESP-IDF 5 build, behind
-#                          min_fw 17)
-#   -Variant s3idf5        idf5/stt.plugin.elf, the same for the S3 boards'
-#                          ESP-IDF 5 firmware (s3/): the IDF 5 Xtensa
-#                          toolchain (GCC 14.2.0), ABI version 5 in
-#                          e_ident[EI_ABIVERSION] (../module_abi.ps1)
+#   -Variant s3idf5 (default)  idf5/stt.plugin.elf, the ESP32-S3 boards'
+#                          firmware (s3/): the engine with upstream's S3
+#                          assembly kernels, the IDF 5 Xtensa toolchain
+#                          (GCC 14.2.0), ABI version 5 in
+#                          e_ident[EI_ABIVERSION] (../module_abi.ps1); the
+#                          s3c and kcheck variants take the same toolchain
+#                          and ABI version
 #   -Variant rv32          stt.plugin.rv32.elf, the T-Display P4: the
 #                          portable kernels (STT_KERNELS_C) with their int8
 #                          sums on the P4's 128-bit multiply-accumulate
@@ -55,8 +53,8 @@
 # (src/plugin/plugin.cpp). The stack summary lists each function's frame
 # (-fstack-usage); the worker's stack is 8 KB.
 param(
-    [ValidateSet("s3", "s3idf5", "rv32", "rv32prof", "s3c", "kcheck", "kcheck_p4")]
-    [string]$Variant = "s3"
+    [ValidateSet("s3idf5", "rv32", "rv32prof", "s3c", "kcheck", "kcheck_p4")]
+    [string]$Variant = "s3idf5"
 )
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -76,8 +74,7 @@ if ($RV32) {
     # The P4 kernels' assembler: the same ISA plus the PIE extension.
     $ARCH_PIE = @("-march=rv32imafc_zicsr_zifencei_xesppie", "-mabi=ilp32f", "-mno-relax")
 } else {
-    $toolchain = if ($Variant -eq "s3idf5") { $XTENSA_IDF5_BIN }
-                 else { "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp32s3\bin" }
+    $toolchain = $XTENSA_IDF5_BIN
     $CC      = "$toolchain\xtensa-esp32s3-elf-gcc.exe"
     $CXX     = "$toolchain\xtensa-esp32s3-elf-g++.exe"
     $READELF = "$toolchain\xtensa-esp32s3-elf-readelf.exe"
@@ -88,7 +85,6 @@ if ($RV32) {
 
 if ($Variant -eq "s3idf5" -and -not (Test-Path "idf5")) { New-Item -ItemType Directory "idf5" | Out-Null }
 $OUT = switch ($Variant) {
-    "s3"        { "stt.plugin.elf" }
     "s3idf5"    { "idf5\stt.plugin.elf" }
     "rv32"      { "stt.plugin.rv32.elf" }
     "rv32prof"  { "stt_prof.plugin.rv32.elf" }
@@ -140,7 +136,6 @@ foreach ($f in $all) {
     $p4Kernel = $rel.StartsWith("tlib_ops\kernels_p4\")
     $prof = $PROF_ONLY -contains $rel
     $take = switch ($Variant) {
-        "s3"        { -not $p4Kernel -and -not $prof -and -not ($C_IMPL -contains $rel) -and -not ($C_KERNELS -contains $rel) }
         "s3idf5"    { -not $p4Kernel -and -not $prof -and -not ($C_IMPL -contains $rel) -and -not ($C_KERNELS -contains $rel) }
         "rv32"      { -not $s3Kernel -and -not $prof -and -not ($S3_ONLY -contains $rel) }
         "rv32prof"  { -not $s3Kernel -and -not ($S3_ONLY -contains $rel) }
@@ -189,15 +184,14 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "Link failed!"
     exit 1
 }
-if ($Variant -eq "s3idf5") { Set-ElfAbiVersion $OUT $XTENSA_ABI_IDF5 }
+if (-not $RV32) { Set-ElfAbiVersion $OUT $XTENSA_ABI_IDF5 }
 Write-Host "Success: $OUT ($((Get-Item $OUT).Length) bytes)"
 
-# The host's export names, read from its table (U32_MANGLED entries as this
-# variant's toolchain spells them).
+# The host's export names, read from its table.
 $hostSrc = Get-Content "..\..\src\plugin\plugin.cpp" -Raw
 $block = [regex]::Match($hostSrc, 'plugin_exports\[\]\s*=\s*\{(.*?)\n\};', 'Singleline').Groups[1].Value
 $exports = @([regex]::Matches($block, '\{\s*"([A-Za-z_0-9]+)"') | ForEach-Object { $_.Groups[1].Value })
-$abiArch = if ($RV32) { "rv32" } elseif ($Variant -eq "s3idf5") { "s3idf5" } else { "s3" }
+$abiArch = if ($RV32) { "rv32" } else { "s3idf5" }
 $tableNames = Get-ExportNames "plugin_exports" $abiArch "src\plugin\plugin.cpp"
 if ($tableNames -ne $null) { $exports += @($tableNames.Keys) }
 

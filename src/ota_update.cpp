@@ -48,20 +48,11 @@ extern "C" {
 }
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
-#include "esp_idf_version.h"
-// Flash mapping of the updater partition (ota_layout below): IDF 5 gave
-// esp_partition_mmap its own memory enum, handle type and unmap call
-// (esp_partition.h); IDF 4.4 uses the spi_flash ones from esp_spi_flash.h.
-#if ESP_IDF_VERSION_MAJOR >= 5
+// Flash mapping of the updater partition (ota_layout below): esp_partition's
+// memory enum, handle type and unmap call (esp_partition.h).
 typedef esp_partition_mmap_handle_t ota_mmap_handle_t;
 #define OTA_MMAP_DATA  ESP_PARTITION_MMAP_DATA
 #define ota_munmap(h)  esp_partition_munmap(h)
-#else
-#include "esp_spi_flash.h"
-typedef spi_flash_mmap_handle_t ota_mmap_handle_t;
-#define OTA_MMAP_DATA  SPI_FLASH_MMAP_DATA
-#define ota_munmap(h)  spi_flash_munmap(h)
-#endif
 #include "esp_system.h"
 #include "esp_heap_caps.h"
 #include "mbedtls/sha256.h"

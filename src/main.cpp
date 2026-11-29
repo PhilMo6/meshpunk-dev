@@ -636,8 +636,9 @@ static WifiScanState wifi_scan_state() {
   return (ev & 0xFF) == 0 ? WS_DONE : WS_FAILED;
 }
 
-// How long a scan listens on each channel, in ms. What follows is the S3
-// boards' driver (ESP-IDF 4.4). Under its default country policy (auto),
+// How long a scan listens on each channel, in ms. What follows is ESP-IDF
+// 4.4's driver, as read for the S3 boards' Arduino 2 builds. Under its
+// default country policy (auto),
 // which is in force here, a station that is not connected scans 14
 // channels: 1 to 11 actively, 12 to 14 passively. For an active channel the
 // driver takes a min and a max time: it leaves the channel after min when
@@ -653,31 +654,16 @@ static const uint32_t WIFI_SCAN_LISTEN_MS = 300;
 // call arms a fresh 12 s deadline for the WA_SCANNING phase. While a scan
 // started here still waits for its done event no second one is started, and
 // that scan's done event is the one waited for.
-// Arduino core 2 (the S3 boards): the scan is started with the driver's
-// esp_wifi_scan_start(), with the active min, the active max and the
-// passive time all WIFI_SCAN_LISTEN_MS; that core's scanNetworks() fixes the
-// active min at 100 ms. Arduino's copy of the scan before is freed first, as
-// its scanNetworks() does.
-// Arduino core 3 (the T-Display P4): the scan is started with
-// WiFi.scanNetworks(), with the active min and max WIFI_SCAN_LISTEN_MS; that
-// core copies the records only of a scan its own scanNetworks() started.
+// The scan is started with WiFi.scanNetworks(), with the active min and max
+// WIFI_SCAN_LISTEN_MS; Arduino core 3 copies the records only of a scan its
+// own scanNetworks() started.
 // Returns true when a scan is running.
 static bool wifi_scan_begin() {
   if (wifi_scan_state() != WS_RUNNING) {
     wa_scan_mark = wa_scan_event >> 8;   // taken before the start: the next done event is this scan's
-#if ESP_ARDUINO_VERSION_MAJOR >= 3
     WiFi.setScanActiveMinTime(WIFI_SCAN_LISTEN_MS);
     wa_scan_started =
         WiFi.scanNetworks(true, false, false, WIFI_SCAN_LISTEN_MS) == WIFI_SCAN_RUNNING;
-#else
-    WiFi.scanDelete();
-    wifi_scan_config_t cfg = {};
-    cfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;
-    cfg.scan_time.active.min = WIFI_SCAN_LISTEN_MS;
-    cfg.scan_time.active.max = WIFI_SCAN_LISTEN_MS;
-    cfg.scan_time.passive = WIFI_SCAN_LISTEN_MS;
-    wa_scan_started = (esp_wifi_scan_start(&cfg, false) == ESP_OK);
-#endif
   }
   wa_deadline = millis() + 12000;
   return wa_scan_started;
@@ -719,7 +705,7 @@ static bool wifi_auto_kick() {
 }
 
 // True while this chip's Bluetooth controller is started (Arduino's
-// btStarted(): the controller's status, with Bluedroid or NimBLE). The S3
+// btStarted(): the controller's status). The S3
 // boards' controller is on the chip (SOC_BT_SUPPORTED). The T-Display P4's
 // controller is on its C6 radio chip and comes up with the BLE transport;
 // this reads false there.
@@ -3333,14 +3319,9 @@ static bool copyFile(fs::FS &srcFS, const char* srcPath, fs::FS &dstFS, const ch
 }
 
 // ROM tinfl: used by the release build's pack extraction below AND by the
-// _inflate Lua binding (every env). IDF 4.4 exposes the ROM's miniz through
-// the per-chip rom/miniz.h; IDF 5 through its generic miniz.h (the P4 ROM
-// carries tinfl too: esp32p4.rom.ld).
-#if __has_include("rom/miniz.h")
-#include "rom/miniz.h"
-#else
+// _inflate Lua binding (every env), through esp_rom's generic miniz.h (the
+// P4 ROM carries tinfl too: esp32p4.rom.ld).
 #include "miniz.h"
-#endif
 
 #ifdef MESHPUNK_EMBED_PACK
 // ==== Self-contained release build ==========================================
@@ -3356,21 +3337,11 @@ static bool copyFile(fs::FS &srcFS, const char* srcPath, fs::FS &dstFS, const ch
 #include "esp_partition.h"
 #include "esp_rom_md5.h"   // the ROM's MD5 under the names ESP-IDF 4.4 and 5 share
 
-// Symbol names. The root platformio.ini's Arduino 2 envs embed the file
-// with objcopy, which mangles the project-relative source path
-// ("pack/data_pack.bin"), directories included - verified with nm on the
-// generated .txt.o; if the pack file moves, these must change with it. The
-// IDF 5 projects' builder (p4/ and s3/, pioarduino's espidf) writes an
-// assembly file whose symbols carry the file's name alone (data_pack.bin.S
-// in its build directory).
-#include <esp_idf_version.h>
-#if ESP_IDF_VERSION_MAJOR >= 5
+// Symbol names. The projects' builder (p4/ and s3/, pioarduino's espidf)
+// writes an assembly file whose symbols carry the file's name alone
+// (data_pack.bin.S in its build directory).
 extern const uint8_t data_pack_start[] asm("_binary_data_pack_bin_start");
 extern const uint8_t data_pack_end[]   asm("_binary_data_pack_bin_end");
-#else
-extern const uint8_t data_pack_start[] asm("_binary_pack_data_pack_bin_start");
-extern const uint8_t data_pack_end[]   asm("_binary_pack_data_pack_bin_end");
-#endif
 
 static bool pack_inflate_to_file(const uint8_t *src, size_t stored, File &out, uint32_t raw_size) {
   tinfl_decompressor *inf =
@@ -7843,13 +7814,10 @@ void setup() {
                        rr == ESP_RST_INT_WDT  ? "interrupt WDT" :
                        rr == ESP_RST_BROWNOUT ? "brownout" :
                        rr == ESP_RST_SW       ? "software restart" :
-#if ESP_IDF_VERSION_MAJOR >= 5
                        // The chip's USB-UART or USB-Serial-JTAG reset
                        // (esp_system reset_reason.c), e.g. RTS on the
-                       // USB-Serial-JTAG port. ESP-IDF 4.4.7's
-                       // esp_reset_reason_t has no ESP_RST_USB.
+                       // USB-Serial-JTAG port.
                        rr == ESP_RST_USB      ? "USB peripheral" :
-#endif
                        rr == ESP_RST_POWERON  ? "power-on" : "other";
       bool in_standby = LittleFS.exists("/standby_bc");
       SLog.printf("[BOOT] reset reason: %d (%s)%s\n", (int)rr, rn,
@@ -7994,12 +7962,8 @@ void setup() {
   // BLE protocol slot (two-slot model, docs/PROTOCOL_ABI.md §6): selected
   // independently of the LoRa protocol. The companion protocol declares
   // requires_lora="meshcore" and the selector enforces it loudly. This loads
-  // and inits the protocol module and, on the Bluedroid builds (the S3
-  // boards' Arduino 2 firmware), brings up the BLE controller and host
-  // (ble_transport_stack_up) so their internal-RAM allocations are made
-  // before the Lua session (on the NimBLE builds, the ESP-IDF 5 S3 boards and
-  // the P4, controller and host come up with the transport in
-  // ble_proto_start()); the protocol's start() opens the GATT service in
+  // and inits the protocol module; the controller and host come up with the
+  // transport when the protocol's start() opens the GATT service in
   // ble_proto_start() below. On a boot that unpacks the data pack
   // (pack_unpack_ahead) the slot stays at its initial "none", as for a
   // "none" selection, and the boot restarts after the unpack.
@@ -8593,9 +8557,9 @@ static void standby_run() {
       // The button additionally wakes through ext0 — the RTC-domain path the
       // shutdown wake already proved on this exact pin. DIO1 (GPIO45) is not
       // an RTC pad, so it can only use the digital gpio wake + the timer net.
-      // Only where the chip has EXT0 (soc_caps: SOC_PM_SUPPORT_EXT_WAKEUP in
-      // IDF 4.4, SOC_PM_SUPPORT_EXT0_WAKEUP in IDF 5; the P4 has EXT1 only).
-#if defined(SOC_PM_SUPPORT_EXT0_WAKEUP) || defined(SOC_PM_SUPPORT_EXT_WAKEUP)
+      // Only where the chip has EXT0 (soc_caps SOC_PM_SUPPORT_EXT0_WAKEUP; the
+      // P4 has EXT1 only).
+#if defined(SOC_PM_SUPPORT_EXT0_WAKEUP)
       esp_sleep_enable_ext0_wakeup((gpio_num_t)PIN_BOOT_BTN, 0);
 #endif
       esp_sleep_enable_timer_wakeup(15ULL * 1000000ULL);

@@ -21,12 +21,9 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <esp_task_wdt.h>
-#include <esp_idf_version.h>
-// IDF 5 changes the running task watchdog through a config struct whose
+// The running task watchdog changes through a config struct whose
 // idle_core_mask re-subscribes the idle tasks; these are the ones sdkconfig
-// subscribed at boot (CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPUx). IDF 4.4
-// keeps its subscriptions across esp_task_wdt_init(timeout, panic).
-#if ESP_IDF_VERSION_MAJOR >= 5
+// subscribed at boot (CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPUx).
 #ifdef CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0
 #define ELF_TWDT_IDLE0 (1u << 0)
 #else
@@ -38,7 +35,6 @@
 #define ELF_TWDT_IDLE1 0u
 #endif
 #define ELF_TWDT_IDLE_CORE_MASK (ELF_TWDT_IDLE0 | ELF_TWDT_IDLE1)
-#endif
 #include <esp_rom_sys.h>   // esp_rom_printf — safe to call from exception context
 #include <esp_attr.h>      // IRAM_ATTR — the ELF fault handler runs from IRAM
 #include <soc/timer_group_reg.h>  // TG1 MWDT (interrupt watchdog) register access
@@ -1142,15 +1138,12 @@ extern "C" void mcs_append_extra_path(const char* msg_log_path,
 extern "C" int  mcs_read_one_stored_msg(const char* path, uint32_t offset,
                                         StoredMsg* m);
 
-// C++ exports whose signatures carry uint32_t: the toolchain types it as
-// unsigned int (mangled 'j': the Xtensa GCC 8.4.0 of the Arduino 2 builds)
-// or as unsigned long ('m': the IDF 5 toolchains, Xtensa GCC 14.2.0 and
-// RISC-V), so the same function has a different linkage name per toolchain,
-// and a module built with this firmware's toolchain imports its spelling.
-// The name follows the type this build gives uint32_t.
+// C++ exports whose signatures carry uint32_t are listed by their 'm'
+// spelling: the IDF 5 toolchains (Xtensa GCC 14.2.0 and RISC-V) type
+// uint32_t as unsigned long, and a module built with them imports that name.
 #include <type_traits>
-#define U32_MANGLED(j_name, m_name) \
-    (std::is_same<uint32_t, unsigned long>::value ? (m_name) : (j_name))
+static_assert(std::is_same<uint32_t, unsigned long>::value,
+              "proto_exports[] spells uint32_t as unsigned long ('m')");
 
 static const elf_symbol_t proto_exports[] = {
     { "memcpy",    (void*)memcpy },
@@ -1263,12 +1256,9 @@ static const elf_symbol_t proto_exports[] = {
     { "xQueueGenericSend",  (void*)xQueueGenericSend },
     { "xQueueReceive",      (void*)xQueueReceive },
     { "xQueueGenericCreate",(void*)xQueueGenericCreate },
-#if ESP_IDF_VERSION_MAJOR >= 5
-    // IDF 5's pvPortMalloc() takes internal RAM only (freertos/heap_idf.c),
-    // so a queue whose storage belongs in PSRAM is made with caps. IDF 4.4's
-    // pvPortMalloc() was malloc(), which put requests over 4 KB in PSRAM.
+    // pvPortMalloc() takes internal RAM only (freertos/heap_idf.c), so a
+    // queue whose storage belongs in PSRAM is made with caps.
     { "xQueueCreateWithCaps", (void*)xQueueCreateWithCaps },
-#endif
     { "emoji_compose",      (void*)emoji_compose },
     { "emoji_decompose",    (void*)emoji_decompose },
     // mstore + capture + text utils, exported by MANGLED name (both sides
@@ -1283,10 +1273,8 @@ static const elf_symbol_t proto_exports[] = {
     { "_ZN4rcap10pop_oldestEP10PktCapture", (void*)&rcap::pop_oldest },
     { "_ZN4rcap12take_droppedEv",           (void*)&rcap::take_dropped },
     { "_ZN6mstore16set_max_messagesEi",     (void*)&mstore::set_max_messages },
-    { U32_MANGLED("_ZN6mstore22append_channel_messageEPKciS1_S1_jffhbtPKhS3_j",
-                  "_ZN6mstore22append_channel_messageEPKciS1_S1_mffhbtPKhS3_m"), (void*)&mstore::append_channel_message },
-    { U32_MANGLED("_ZN6mstore17append_dm_messageEPKcS1_S1_jffhbtPKhS3_S3_j",
-                  "_ZN6mstore17append_dm_messageEPKcS1_S1_mffhbtPKhS3_S3_m"),    (void*)&mstore::append_dm_message },
+    { "_ZN6mstore22append_channel_messageEPKciS1_S1_mffhbtPKhS3_m", (void*)&mstore::append_channel_message },
+    { "_ZN6mstore17append_dm_messageEPKcS1_S1_mffhbtPKhS3_S3_m",    (void*)&mstore::append_dm_message },
     { "_ZN6mstore19unread_bump_channelEPKc",  (void*)&mstore::unread_bump_channel },
     { "_ZN6mstore14unread_bump_dmEPKc",       (void*)&mstore::unread_bump_dm },
     { "_ZN6mstore14unread_channelEPKc",       (void*)&mstore::unread_channel },
@@ -1297,22 +1285,17 @@ static const elf_symbol_t proto_exports[] = {
     { "_ZN6mstore21push_channel_messagesEP9lua_StatePKci", (void*)&mstore::push_channel_messages },
     { "_ZN6mstore16push_dm_messagesEP9lua_StatePKci",      (void*)&mstore::push_dm_messages },
     { "_ZN6mstore20push_dm_thread_namesEP9lua_State",      (void*)&mstore::push_dm_thread_names },
-    { U32_MANGLED("_ZN6mstore22push_chat_page_channelEP9lua_StatePKciji",
-                  "_ZN6mstore22push_chat_page_channelEP9lua_StatePKcimi"), (void*)&mstore::push_chat_page_channel },
-    { U32_MANGLED("_ZN6mstore17push_chat_page_dmEP9lua_StatePKciji",
-                  "_ZN6mstore17push_chat_page_dmEP9lua_StatePKcimi"),      (void*)&mstore::push_chat_page_dm },
+    { "_ZN6mstore22push_chat_page_channelEP9lua_StatePKcimi", (void*)&mstore::push_chat_page_channel },
+    { "_ZN6mstore17push_chat_page_dmEP9lua_StatePKcimi",      (void*)&mstore::push_chat_page_dm },
     { "_ZN6mstore18push_msg_summariesEP9lua_StatePK13MStoreChanRefi", (void*)&mstore::push_msg_summaries },
-    { U32_MANGLED("_ZN6mstore18push_routing_queryEP9lua_StatePKcjj",
-                  "_ZN6mstore18push_routing_queryEP9lua_StatePKcmm"),   (void*)&mstore::push_routing_query },
+    { "_ZN6mstore18push_routing_queryEP9lua_StatePKcmm",   (void*)&mstore::push_routing_query },
     { "_ZN6mstore20push_routing_sendersEP9lua_StatePKci",  (void*)&mstore::push_routing_senders },
     { "_ZN6mstore15push_path_tableEP9lua_StatetPKh",       (void*)&mstore::push_path_table },
     { "_ZN6mstore22lookup_persisted_pathsEP9lua_StatePKcS3_S3_", (void*)&mstore::lookup_persisted_paths },
-    { U32_MANGLED("_ZN6mstore21read_stored_msgs_fromEPKcjP9StoredMsgPjiS4_S4_",
-                  "_ZN6mstore21read_stored_msgs_fromEPKcmP9StoredMsgPmiS4_S4_"), (void*)&mstore::read_stored_msgs_from },
+    { "_ZN6mstore21read_stored_msgs_fromEPKcmP9StoredMsgPmiS4_S4_", (void*)&mstore::read_stored_msgs_from },
     { "_ZN6mstore20read_all_stored_msgsEPKcP9StoredMsgi",  (void*)&mstore::read_all_stored_msgs },
     { "_ZN6mstore23enumerate_message_filesEP11MsgFileInfoi", (void*)&mstore::enumerate_message_files },
-    { U32_MANGLED("_ZN6mstore24offset_of_newest_recordsEPKcji",
-                  "_ZN6mstore24offset_of_newest_recordsEPKcmi"),        (void*)&mstore::offset_of_newest_records },
+    { "_ZN6mstore24offset_of_newest_recordsEPKcmi",        (void*)&mstore::offset_of_newest_records },
     // Type-boundary bridges (definitions above the table).
     { "mcs_channel_msg_path",     (void*)mcs_channel_msg_path },
     { "mcs_dm_msg_path",          (void*)mcs_dm_msg_path },
@@ -3252,16 +3235,12 @@ int elf_host_run_pending(void) {
     lvgl_ticker.detach();
     // Widen the task watchdog timeout so long module init doesn't trip it.
     // Also set panic=false so even if it triggers, it just warns instead of rebooting.
-#if ESP_IDF_VERSION_MAJOR >= 5
     {
         esp_task_wdt_config_t wdt = { .timeout_ms = 120000,
                                       .idle_core_mask = ELF_TWDT_IDLE_CORE_MASK,
                                       .trigger_panic = false };
         esp_task_wdt_reconfigure(&wdt);
     }
-#else
-    esp_task_wdt_init(120, false);
-#endif
     // Disable the interrupt watchdog (TG1 MWDT). The first 3D frame from PSRAM
     // with cold caches can exceed the default 300ms timeout.
     {
@@ -3480,16 +3459,12 @@ int elf_host_run_pending(void) {
     REG_SET_BIT(TIMG_WDTCONFIG0_REG(1), (1U << 31));
     REG_WRITE(TIMG_WDTWPROTECT_REG(1), 0);
     // restore normal watchdog (5s timeout, panic on trigger)
-#if ESP_IDF_VERSION_MAJOR >= 5
     {
         esp_task_wdt_config_t wdt = { .timeout_ms = 5000,
                                       .idle_core_mask = ELF_TWDT_IDLE_CORE_MASK,
                                       .trigger_panic = true };
         esp_task_wdt_reconfigure(&wdt);
     }
-#else
-    esp_task_wdt_init(5, true);
-#endif
     lvgl_ticker.attach_ms(5, []() { lv_tick_inc(5); });
     // Force full redraw — LVGL doesn't know the display was wiped
     lv_obj_invalidate(lv_screen_active());

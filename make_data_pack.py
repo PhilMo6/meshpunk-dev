@@ -63,10 +63,6 @@ def build_pack(source, target, env):
     files = [("/.pack_version", git_version(project_dir).encode("utf-8"))]
     arch  = data_filter.arch_of(env.BoardConfig().get("build.mcu", ""))
     board = env.get("BOARD", "")
-    # An ESP-IDF 5 Xtensa build ships its Xtensa modules from its project's
-    # data_overlay/ (data_filter.module_overlay); None everywhere else.
-    overlay = data_filter.module_overlay(project_dir, env.get("PIOFRAMEWORK", []), arch)
-    data_filter.check_overlay(data_dir, overlay)
     skipped = 0
     for root, dirs, names in os.walk(data_dir):
         dirs.sort()
@@ -77,8 +73,7 @@ def build_pack(source, target, env):
                 skipped += 1
                 continue
             # .version markers gain this board's target= line (data_filter).
-            src = data_filter.source_path(rel, full, overlay)
-            files.append((rel, data_filter.shipped_bytes(rel, src, arch)))
+            files.append((rel, data_filter.shipped_bytes(rel, full, arch)))
     if skipped:
         print("make_data_pack: %s/%s skips %d file(s) the board does not ship"
               % (board, arch, skipped))

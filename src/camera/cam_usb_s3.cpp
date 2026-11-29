@@ -22,9 +22,8 @@
 // JPEG encoder: a picture file is the camera's own image, or a BMP.
 
 #include <sdkconfig.h>
-#include <esp_idf_version.h>
 
-#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+#if CONFIG_IDF_TARGET_ESP32S3
 
 #include <Arduino.h>
 #include <stdarg.h>
@@ -338,4 +337,4 @@ bool cam_hw_scale(const CamFrame* f, uint8_t* dst, size_t dst_bytes, int dst_w, 
   return true;
 }
 
-#endif // CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+#endif // CONFIG_IDF_TARGET_ESP32S3

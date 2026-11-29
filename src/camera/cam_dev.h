@@ -4,9 +4,8 @@
 // the P4's MIPI-CSI port, powered by an SGM38121 regulator), cam_usb_p4.cpp
 // (a USB camera on the P4's host port), cam_pictures_p4.cpp (the P4's JPEG
 // encoder and scaler, for frames of either camera), cam_none.cpp (T-Deck,
-// Heltec, Wio L2: no sensor; on their Arduino 2 builds no USB camera either),
-// cam_usb_s3.cpp (those boards' ESP-IDF 5 builds: a USB camera, decoded and
-// scaled in software, and the pictures).
+// Heltec, Wio L2: no sensor), cam_usb_s3.cpp (those boards: a USB camera,
+// decoded and scaled in software, and the pictures).
 
 #pragma once
 

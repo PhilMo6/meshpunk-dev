@@ -1,6 +1,6 @@
 // panic_record.h — where the last panic happened, kept across the restart.
 //
-// ESP-IDF 5 S3 builds (panic_record.c): a handler registered with Arduino's
+// The S3 builds (panic_record.c): a handler registered with Arduino's
 // set_arduino_panic_handler() stores the faulting address, the exception
 // cause and address and the backtrace in RTC memory, which a panic restart
 // leaves as it is. Arduino's hook is its __wrap_esp_panic_handler, which the

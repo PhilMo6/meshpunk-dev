@@ -14,7 +14,6 @@
 
 #include <Arduino.h>
 #include <esp_heap_caps.h>
-#include <esp_idf_version.h>
 
 #include "audio_dev.h"
 #include "Audio.h"
@@ -23,30 +22,16 @@
 #define HELTEC_BUZZER_PIN       4    // hw-identified: SD-probe CS toggles on 4
                                      // clicked the piezo, and the mid pitch of
                                      // the 3-tone probe was the audible one
-#define HELTEC_BUZZ_LEDC_CH     2    // Arduino 2: display backlight uses channel 1
 
 static bool s_ledc_ready = false;
 
-// Arduino 3 (the ESP-IDF 5 build) attaches LEDC by pin and picks the channel
-// and a timer of its own; ledcWriteTone retunes only that timer, which is
-// not the backlight's (display_heltec.cpp).
+// Arduino 3 attaches LEDC by pin and picks the channel and a timer of its
+// own; ledcWriteTone retunes only that timer, which is not the backlight's
+// (display_heltec.cpp).
 static void buzzer_attach(int pin) {
-#if ESP_IDF_VERSION_MAJOR >= 5
   s_ledc_ready = ledcAttach(pin, 2000, 10);
   if (!s_ledc_ready) SLog.println("[AUDIO] FAIL: LEDC attach for the buzzer (GPIO4)");
-#else
-  ledcSetup(HELTEC_BUZZ_LEDC_CH, 2000, 10);
-  ledcAttachPin(pin, HELTEC_BUZZ_LEDC_CH);
-  s_ledc_ready = true;
-#endif
 }
-
-// The LEDC target of a tone: the pin on Arduino 3, the channel on Arduino 2.
-#if ESP_IDF_VERSION_MAJOR >= 5
-#define HELTEC_BUZZ_LEDC_TARGET HELTEC_BUZZER_PIN
-#else
-#define HELTEC_BUZZ_LEDC_TARGET HELTEC_BUZZ_LEDC_CH
-#endif
 
 Audio* audio_dev_init(void) {
   buzzer_attach(HELTEC_BUZZER_PIN);
@@ -59,12 +44,12 @@ AudioDevKind audio_dev_kind(void) { return AUDIO_DEV_BUZZER; }
 // the board makes, notifications included, arrives as mixer note changes.
 void audio_dev_buzzer_tone(uint32_t freq_hz) {
   if (!s_ledc_ready) return;
-  ledcWriteTone(HELTEC_BUZZ_LEDC_TARGET, freq_hz);
+  ledcWriteTone(HELTEC_BUZZER_PIN, freq_hz);
 }
 
 void audio_dev_buzzer_off(void) {
   if (!s_ledc_ready) return;
-  ledcWriteTone(HELTEC_BUZZ_LEDC_TARGET, 0);
+  ledcWriteTone(HELTEC_BUZZER_PIN, 0);
 }
 
 // ── Decode-only player ─────────────────────────────────────────────────────

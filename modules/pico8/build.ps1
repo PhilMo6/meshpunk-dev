@@ -4,13 +4,10 @@
 # (meshpunk-apps-dev/apps/PICO-8, then the stable catalog through that repo's
 # promote script), not the firmware data tree.
 #
-# -Arch s3 (default) = the Xtensa artifact pico8.app.elf for the S3 boards'
-# Arduino 2 firmware, unchanged.
-# -Arch s3idf5 = idf5/pico8.app.elf for the S3 boards' ESP-IDF 5 firmware
+# -Arch s3idf5 (default) = idf5/pico8.app.elf for the S3 boards' firmware
 # (s3/): the IDF 5 Xtensa toolchain (GCC 14.2.0) with its esp32s3 newlib
 # no-rtti libstdc++, objects in obj-s3idf5/, ABI version 5 in
-# e_ident[EI_ABIVERSION] (../module_abi.ps1), and the UND audit below
-# hard-fails as for rv32.
+# e_ident[EI_ABIVERSION] (../module_abi.ps1).
 # -Arch rv32 = pico8.app.rv32.elf for the T-Display P4 (the gameboy module's
 # pattern): the riscv32-esp toolchain, the P4 firmware's ISA and float ABI
 # (rv32imafc, ilp32f), -mno-relax, objects in obj-rv32/, and no libraries:
@@ -18,8 +15,8 @@
 # import comes from host_exports[] (src/elf_host.cpp) and the UND audit below
 # hard-fails on anything else.
 param(
-    [ValidateSet("s3", "s3idf5", "rv32")]
-    [string]$Arch = "s3"
+    [ValidateSet("s3idf5", "rv32")]
+    [string]$Arch = "s3idf5"
 )
 
 # Ensure all relative paths resolve from the script's own directory,
@@ -40,19 +37,12 @@ if ($Arch -eq "rv32") {
     $OUT = "pico8.app.rv32.elf"
     $obj_dir = "obj-rv32"
 } else {
-    if ($Arch -eq "s3idf5") {
-        $toolchain = $XTENSA_IDF5_BIN
-        $ABI_VERSION = $XTENSA_ABI_IDF5
-        $NO_RTTI = "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp-elf\xtensa-esp-elf\lib\esp32s3\no-rtti"
-        $OUT = "idf5\pico8.app.elf"
-        $obj_dir = "obj-s3idf5"
-        if (-not (Test-Path "idf5")) { New-Item -ItemType Directory "idf5" | Out-Null }
-    } else {
-        $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp32s3\bin"
-        $NO_RTTI = "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp32s3\xtensa-esp32s3-elf\lib\no-rtti"
-        $OUT = "pico8.app.elf"
-        $obj_dir = "obj"
-    }
+    $toolchain = $XTENSA_IDF5_BIN
+    $ABI_VERSION = $XTENSA_ABI_IDF5
+    $NO_RTTI = "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp-elf\xtensa-esp-elf\lib\esp32s3\no-rtti"
+    $OUT = "idf5\pico8.app.elf"
+    $obj_dir = "obj-s3idf5"
+    if (-not (Test-Path "idf5")) { New-Item -ItemType Directory "idf5" | Out-Null }
     $CXX = "$toolchain\xtensa-esp32s3-elf-g++.exe"
     $SIZE = "$toolchain\xtensa-esp32s3-elf-size.exe"
     $READELF = "$toolchain\xtensa-esp32s3-elf-readelf.exe"
@@ -222,8 +212,7 @@ if ($LASTEXITCODE -eq 0) {
 
 # Every UND symbol must be resolvable from host_exports[] in src/elf_host.cpp,
 # or the module will fail to load on device. The table is parsed from the
-# source; a miss is printed for every arch and fails the rv32 and s3idf5
-# builds (the Arduino 2 Xtensa build only prints).
+# source; a miss fails the build.
 $exported = Get-ExportNames "host_exports" $Arch
 if ($exported -eq $null) {
     Write-Host "WARNING: could not parse host_exports[] from src/elf_host.cpp"
@@ -243,7 +232,7 @@ Write-Host "Undefined symbols (each must be a host export):"
         }
     }
 }
-if ($missing.Count -gt 0 -and $Arch -ne "s3") {
+if ($missing.Count -gt 0) {
     Write-Host ""
     Write-Host "ERROR: $($missing.Count) symbol(s) missing from host_exports[] - the elf WILL fail to load:"
     $missing | ForEach-Object { Write-Host "  $_" }

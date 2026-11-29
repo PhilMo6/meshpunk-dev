@@ -1,12 +1,11 @@
 // heltec_lgfx.h — LovyanGFX device for the Heltec V4-R8 Expansion Kit V2
 // panel: ST7789, 240x320 native portrait, 4-wire SPI on HSPI (SPI3), the bus
 // the kit's microSD slot shares (SD CS 3). Header-only so the display backend
-// and the updater build can share one definition. The ESP-IDF 5 builds use
-// it; the Arduino 2 envs keep TFT_eSPI.
+// and the updater build can share one definition.
 //
-// Bus and panel values: the TFT_eSPI configuration this panel ran on until
-// now (the root platformio.ini [env:meshpunk_heltec] USER_SETUP_LOADED
-// flags: MOSI 15, SCLK 16, CS 47, DC 48, RST 21, no panel MISO, 40 MHz,
+// Bus and panel values: those of the TFT_eSPI configuration the Arduino 2
+// Heltec env used (its USER_SETUP_LOADED flags: MOSI 15, SCLK 16, CS 47,
+// DC 48, RST 21, no panel MISO, 40 MHz,
 // TFT_INVERSION_ON, TFT_RGB_ORDER=TFT_BGR, USE_HSPI_PORT). MISO 45 is the SD
 // card's line on this bus (board_sd_spi() begins HSPI on 16/45/15); the panel
 // does not drive it. The bus runs without DMA, as on the T-Deck

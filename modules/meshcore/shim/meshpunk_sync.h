@@ -46,24 +46,17 @@ BaseType_t    xQueueReceive(QueueHandle_t q, void* buf, TickType_t wait);
 QueueHandle_t xQueueGenericCreate(UBaseType_t len, UBaseType_t item_size,
                                   uint8_t type);
 void          vTaskDelay(TickType_t ticks);
-#ifndef MESHPUNK_HOST_IDF_MAJOR
-#error "MESHPUNK_HOST_IDF_MAJOR is not defined (build.ps1 sets it per -Arch)"
-#endif
-#if MESHPUNK_HOST_IDF_MAJOR >= 5
-// IDF 5 (freertos/idf_additions.h): the queue and its storage from heap_caps
-// memory with the given capabilities.
+// freertos/idf_additions.h: the queue and its storage from heap_caps memory
+// with the given capabilities.
 QueueHandle_t xQueueCreateWithCaps(UBaseType_t len, UBaseType_t item_size,
                                    UBaseType_t caps);
-#endif
 }
 
-#if MESHPUNK_HOST_IDF_MAJOR >= 5
 // The host's caps for xQueueCreateWithCaps(): MALLOC_CAP_SPIRAM (1 << 10) |
 // MALLOC_CAP_8BIT (1 << 2) of the firmware's esp_heap_caps.h. A name of its
 // own, because shim/esp_heap_caps.h defines the MALLOC_CAP_* names as 0 (its
 // heap_caps_* calls take the protocol pool).
 #define HOST_CAPS_PSRAM_8BIT ((UBaseType_t)((1u << 10) | (1u << 2)))
-#endif
 
 #define pdTRUE  1
 #define pdFALSE 0

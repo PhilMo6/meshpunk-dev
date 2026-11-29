@@ -24,7 +24,7 @@ BOOTLOADER_OFFSET = {
 }
 OFFSETS = {
     "partitions": "0x8000",
-    "otadata":    "0xE000",     # boot_app0.bin: otadata selecting main (ota_0)
+    "otadata":    "0xE000",     # otadata selecting main (ota_0)
     "firmware":   "0x10000",    # main (ota_0)
     "updater":    "0x590000",   # updater (factory)
     "littlefs":   "0x610000",   # assets
@@ -55,9 +55,7 @@ RELEASES_DIR_NAME = "releases"
 # builds its download URL from the git tag as meshpunk-<tag>-launcher.bin, with
 # no slug, so a stable release carrying only this name 404s in that entry.
 BOARD_SLUG = {
-    "meshpunk":               "tdeck",
-    "meshpunk_release":       "tdeck",
-    "meshpunk_tdeck":         "tdeck",       # s3/ (ESP-IDF 5)
+    "meshpunk_tdeck":         "tdeck",
     "meshpunk_tdeck_release": "tdeck",
     "meshpunk_heltec":        "heltec_v4",
     "meshpunk_heltec_release": "heltec_v4",
@@ -66,13 +64,11 @@ BOARD_SLUG = {
     "meshpunk_p4":            "tdisplay_p4",
     "meshpunk_p4_release":    "tdisplay_p4",
 }
-# The s3/ project's (ESP-IDF 5) Heltec and L2 envs carry the root project's
-# names (meshpunk_heltec[_release], meshpunk_wio_l2[_release]); its T-Deck's
-# are meshpunk_tdeck[_release].
-RELEASE_ENVS  = {"meshpunk_release", "meshpunk_tdeck_release", "meshpunk_heltec_release",
+# The s3/ project's envs: meshpunk_tdeck[_release], meshpunk_heltec[_release],
+# meshpunk_wio_l2[_release]; the p4/ project's: meshpunk_p4[_release].
+RELEASE_ENVS  = {"meshpunk_tdeck_release", "meshpunk_heltec_release",
                  "meshpunk_wio_l2_release", "meshpunk_p4_release"}
-LAUNCHER_ENVS = {"meshpunk_release",   # bmorcelli Launcher exists for these boards
-                 "meshpunk_tdeck_release",
+LAUNCHER_ENVS = {"meshpunk_tdeck_release",   # bmorcelli Launcher exists for these boards
                  "meshpunk_wio_l2_release"}
 
 # The updater firmware of each board (src/updater/main_updater.cpp), built by
@@ -80,8 +76,6 @@ LAUNCHER_ENVS = {"meshpunk_release",   # bmorcelli Launcher exists for these boa
 # no entry has no updater yet: merge_bin produces no artifacts for it (another
 # board's updater must never land in its image).
 UPDATER_ENV = {
-    "meshpunk":                "meshpunk_updater",
-    "meshpunk_release":        "meshpunk_updater",
     "meshpunk_tdeck":          "meshpunk_updater",   # s3/updater's T-Deck env
     "meshpunk_tdeck_release":  "meshpunk_updater",
     "meshpunk_heltec":         "meshpunk_heltec_updater",
@@ -93,38 +87,21 @@ UPDATER_ENV = {
 }
 
 def updater_image(project_dir, build_dir, updater_env):
-    """The updater env's firmware.bin and the command that builds it. A
-    project with an updater/ project of its own (p4/updater) builds the
-    updater there; otherwise the updater env is a sibling env of this one."""
+    """The updater env's firmware.bin and the command that builds it: the
+    project's own updater/ project (s3/updater, p4/updater) builds it."""
     updater_project = os.path.join(project_dir, "updater")
-    if os.path.isfile(os.path.join(updater_project, "platformio.ini")):
-        path = os.path.join(updater_project, ".pio", "build", updater_env, "firmware.bin")
-        command = "pio run -d %s -e %s" % (os.path.relpath(updater_project, REPO_DIR),
-                                           updater_env)
-    else:
-        path = os.path.join(os.path.dirname(build_dir), updater_env, "firmware.bin")
-        command = "pio run -e %s" % updater_env
+    path = os.path.join(updater_project, ".pio", "build", updater_env, "firmware.bin")
+    command = "pio run -d %s -e %s" % (os.path.relpath(updater_project, REPO_DIR),
+                                       updater_env)
     return path, command
 
-def is_idf_project(env):
-    """True for the ESP-IDF projects (p4/, s3/, framework espidf on the
-    pioarduino platform), False for the root project's Arduino 2 envs."""
-    return "espidf" in env.get("PIOFRAMEWORK", [])
-
 def esptool_merge(env, mcu, output, parts):
-    """esptool's merge of (offset, file) pairs into one image starting at 0."""
-    if is_idf_project(env):
-        # pioarduino installs esptool 5 into the Python environment the build
-        # runs in; its tool-esptoolpy package folder holds no script.
-        cmd = [sys.executable, "-m", "esptool", "--chip", mcu, "merge-bin",
-               "--target-offset", "0x0000", "--output", output,
-               "--flash-mode", "keep", "--flash-freq", "keep", "--flash-size", "keep"]
-    else:
-        esptool = os.path.join(
-            env.PioPlatform().get_package_dir("tool-esptoolpy"), "esptool.py")
-        cmd = [sys.executable, esptool, "--chip", mcu, "merge_bin",
-               "--target-offset", "0x0000", "--output", output,
-               "--flash_mode", "keep", "--flash_freq", "keep", "--flash_size", "keep"]
+    """esptool's merge of (offset, file) pairs into one image starting at 0.
+    pioarduino installs esptool 5 into the Python environment the build runs
+    in; its tool-esptoolpy package folder holds no script."""
+    cmd = [sys.executable, "-m", "esptool", "--chip", mcu, "merge-bin",
+           "--target-offset", "0x0000", "--output", output,
+           "--flash-mode", "keep", "--flash-freq", "keep", "--flash-size", "keep"]
     for offset, path in parts:
         cmd += [offset, path]
     subprocess.check_call(cmd)
@@ -132,26 +109,23 @@ def esptool_merge(env, mcu, output, parts):
 def otadata_image(env, mcu, build_dir):
     """An otadata image that selects ota_0 (main): the bootloader then starts
     main, not the factory partition (the updater)."""
-    if is_idf_project(env):
-        # The ESP-IDF projects (p4/, s3/) have the Arduino core as an ESP-IDF
-        # managed component, which comes without the core's tools/ folder, so
-        # the image is written here: the 8192 bytes of the core's
-        # tools/partitions/boot_app0.bin.
-        # One esp_ota_select_entry_t per sector: the first has ota_seq 1 and
-        # the bootloader's CRC of it (bootloader_common_ota_select_crc: CRC-32
-        # of the four ota_seq bytes, seed 0xFFFFFFFF); the second has ota_seq 0
-        # and no CRC, which the bootloader does not take as a valid entry.
-        first  = struct.pack("<I", 1) + b"\xFF" * 24
-        first += struct.pack("<I", zlib.crc32(first[:4], 0xFFFFFFFF) & 0xFFFFFFFF)
-        second = struct.pack("<I", 0)
-        sector = OTADATA_SIZE // 2
-        path = os.path.join(build_dir, "otadata_main.bin")
-        with open(path, "wb") as f:
-            f.write(first + b"\xFF" * (sector - len(first)))
-            f.write(second + b"\xFF" * (sector - len(second)))
-        return path
-    framework_dir = env.PioPlatform().get_package_dir("framework-arduinoespressif32")
-    return os.path.join(framework_dir, "tools", "partitions", "boot_app0.bin")
+    # The projects (p4/, s3/) have the Arduino core as an ESP-IDF managed
+    # component, which comes without the core's tools/ folder, so the image
+    # is written here: the 8192 bytes of the core's
+    # tools/partitions/boot_app0.bin.
+    # One esp_ota_select_entry_t per sector: the first has ota_seq 1 and
+    # the bootloader's CRC of it (bootloader_common_ota_select_crc: CRC-32
+    # of the four ota_seq bytes, seed 0xFFFFFFFF); the second has ota_seq 0
+    # and no CRC, which the bootloader does not take as a valid entry.
+    first  = struct.pack("<I", 1) + b"\xFF" * 24
+    first += struct.pack("<I", zlib.crc32(first[:4], 0xFFFFFFFF) & 0xFFFFFFFF)
+    second = struct.pack("<I", 0)
+    sector = OTADATA_SIZE // 2
+    path = os.path.join(build_dir, "otadata_main.bin")
+    with open(path, "wb") as f:
+        f.write(first + b"\xFF" * (sector - len(first)))
+        f.write(second + b"\xFF" * (sector - len(second)))
+    return path
 
 # Launcher build (bmorcelli/Launcher): a merged image of bootloader + table +
 # the RELEASE app + the littlefs payload. The table declares the data partition
@@ -219,8 +193,7 @@ def littlefs_image_idf(src_dir, out_path, size):
     4096-byte blocks, read and prog size 1, lookahead 32, name_max 64 (the
     firmware's CONFIG_LITTLEFS_OBJ_NAME_LEN), disk version 2.1, and every entry's
     modification time in its 't' attribute (CONFIG_LITTLEFS_USE_MTIME, seconds).
-    That platform carries no tool-mklittlefs, which the root project's Arduino 2
-    envs use."""
+    That platform carries no tool-mklittlefs."""
     from pathlib import Path
     from littlefs import LittleFS
     block = 4096
@@ -355,33 +328,17 @@ def merge_bin(source, target, env):
     # and copies the payloads that exist in the file. The declared size must
     # equal the littlefs image size -- see the note at the constants above.
     # data/ filtered for this board (data_filter.ships): the files the board
-    # does not ship, such as the other architecture's ELF modules, are left out;
-    # an ESP-IDF 5 Xtensa build takes its Xtensa modules from its project's
-    # data_overlay/ (data_filter.module_overlay).
+    # does not ship, such as the other architecture's ELF modules, are left out.
     arch = data_filter.arch_of(env.BoardConfig().get("build.mcu", ""))
     launcher_data = os.path.join(build_dir, "data_launcher")
-    overlay = data_filter.module_overlay(env.subst("$PROJECT_DIR"),
-                                         env.get("PIOFRAMEWORK", []), arch)
     kept, skipped = data_filter.stage(os.path.join(REPO_DIR, "data"),
-                                      launcher_data, arch, env.get("BOARD", ""),
-                                      overlay)
+                                      launcher_data, arch, env.get("BOARD", ""))
     print("merge_bin: Launcher payload = %d files for %s; left out: %s"
           % (kept, arch, ", ".join(skipped) if skipped else "-"))
     launcher_fs = os.path.join(build_dir, "littlefs_launcher.bin")
     print("merge_bin: building %s (0x%X) for the Launcher image"
           % (launcher_fs, LAUNCHER_FS_SIZE))
-    if is_idf_project(env):
-        littlefs_image_idf(launcher_data, launcher_fs, LAUNCHER_FS_SIZE)
-    else:
-        mklittlefs = os.path.join(
-            env.PioPlatform().get_package_dir("tool-mklittlefs"), "mklittlefs"
-        )
-        if os.path.isfile(mklittlefs + ".exe"):
-            mklittlefs += ".exe"
-        subprocess.check_call([
-            mklittlefs, "-c", launcher_data,
-            "-s", str(LAUNCHER_FS_SIZE), "-p", "256", "-b", "4096", launcher_fs,
-        ])
+    littlefs_image_idf(launcher_data, launcher_fs, LAUNCHER_FS_SIZE)
     fs_size = os.path.getsize(launcher_fs)
     if fs_size != LAUNCHER_FS_SIZE:
         print("merge_bin: Launcher fs image is %d bytes, expected %d" % (fs_size, LAUNCHER_FS_SIZE))

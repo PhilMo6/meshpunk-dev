@@ -36,7 +36,6 @@
 #include <Arduino.h>
 #include <usb/usb_host.h>
 #include <esp_heap_caps.h>
-#include <esp_idf_version.h>
 #if CONFIG_IDF_TARGET_ESP32S3
 #include <soc/rtc_cntl_struct.h>    // the S3's PHY select (restore_serial_jtag_phy)
 #include <soc/usb_serial_jtag_struct.h>
@@ -52,7 +51,6 @@
 
 extern void sd_spi_release();       // main.cpp (take is inline in meshpunk_sync.h)
 
-#if ESP_IDF_VERSION_MAJOR >= 5
 // The host library's port switch-off, declared in its private header
 // (private_include/hub.h), not in usb_host.h. It is to be called from the task
 // that runs usb_host_lib_handle_events: usb_task. The S3 and the T-Display P4
@@ -61,7 +59,6 @@ extern void sd_spi_release();       // main.cpp (take is inline in meshpunk_sync
 // enqueued: with ESP-IDF's own copy this call on an idle host aborts
 // (their MESHPUNK.md).
 extern "C" esp_err_t hub_port_disable(usb_device_handle_t parent_dev_hdl, uint8_t parent_port_num);
-#endif
 
 extern "C" {
 #include <lua.h>
@@ -134,7 +131,7 @@ static usb_host_client_handle_t s_client     = NULL;
 static TaskHandle_t             s_usb_task_handle = nullptr;
 static bool                     s_installed  = false;   // usb_host_install succeeded, not uninstalled
 
-#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+#if CONFIG_IDF_TARGET_ESP32S3
 // The S3's host FIFO: 200 lines of 4 bytes, split between receive (every IN
 // packet), non-periodic transmit (control and bulk OUT) and periodic
 // transmit (interrupt and isochronous OUT). The split is fixed when the host
@@ -1032,8 +1029,6 @@ static void core_pipe_cancel(UsbPipe* p) {
 // its last packet's (micro)frame has passed; nothing here halts or flushes
 // the endpoint.
 
-#if ESP_IDF_VERSION_MAJOR >= 5
-
 static uint32_t core_in_packet_max(void) {
 #if CONFIG_IDF_TARGET_ESP32S3
     return fifo_in_limit(s_split);
@@ -1130,18 +1125,6 @@ static uint32_t core_iso_packet(UsbPipe* p, uint8_t i, UsbXferResult* res) {
     }
     return (uint32_t)d->actual_num_bytes;
 }
-
-#else   // ESP-IDF 4.4 (the S3 boards' Arduino 2 firmware): no isochronous pipe for drivers
-
-static uint32_t core_in_packet_max(void) { return 0; }
-static UsbPipe* core_iso_open(uint8_t, uint16_t, uint8_t) { return NULL; }
-static bool     core_iso_submit(UsbPipe*, void (*)(UsbPipe*, UsbXferResult, void*), void*) { return false; }
-static uint32_t core_iso_packet(UsbPipe*, uint8_t, UsbXferResult* res) {
-    if (res) *res = USB_XFER_ERROR;
-    return 0;
-}
-
-#endif
 
 // ── Dual-context control transfer (api->control) ────────────────────────────
 // Serialized by a mutex (control transactions are short); its own waiter so a
@@ -1352,8 +1335,6 @@ static void sock_block_unregister(void) { s_block_ops = NULL; }
 // answer. A driver that unregisters under an open stream (its camera was
 // unplugged) leaves the stream dead: reads fail, and the consumer's
 // usbcam_close frees the buffers.
-
-#if ESP_IDF_VERSION_MAJOR >= 5
 
 #define CAM_BUFS 3
 enum { CAM_REQ_NONE = 0, CAM_REQ_OPEN, CAM_REQ_CLOSE };
@@ -1633,18 +1614,6 @@ void usbcam_close(void) {
     xSemaphoreGive(s_cam_user);
 }
 
-#else   // ESP-IDF 4.4 (the S3 boards' Arduino 2 firmware): no camera socket
-
-static bool     sock_cam_register(const UsbCamOps*, const UsbCamMode*, int) { return false; }
-static void     sock_cam_unregister(void) {}
-static uint8_t* sock_cam_frame_begin(uint32_t* cap) {
-    if (cap) *cap = 0;
-    return NULL;
-}
-static void     sock_cam_frame_end(uint32_t, bool) {}
-
-#endif
-
 // ── Microphone socket ────────────────────────────────────────────────────────
 // One binding, registered by a microphone driver; the consumer's side is
 // ../usb_mic.h (the capture engine). Open, close and a gain change are the
@@ -1667,8 +1636,6 @@ static void     sock_cam_frame_end(uint32_t, bool) {}
 static bool s_mic_holds_audio = false;
 
 bool usbcore_audio_held(void) { return s_mic_holds_audio; }
-
-#if ESP_IDF_VERSION_MAJOR >= 5
 
 enum { MIC_REQ_NONE = 0, MIC_REQ_OPEN, MIC_REQ_CLOSE, MIC_REQ_GAIN };
 
@@ -1885,24 +1852,6 @@ int usbmic_set_gain(uint8_t step) {
     xSemaphoreGive(s_mic_user);
     return r;
 }
-
-#else   // ESP-IDF 4.4 (the S3 boards' Arduino 2 firmware): no microphone socket
-
-static bool sock_mic_register(const UsbMicOps*) { return false; }
-static void sock_mic_unregister(void) {}
-static void sock_mic_push(const int16_t*, uint32_t) {}
-static void sock_mic_gap(uint32_t) {}
-static void sock_mic_lost(void) {}
-
-bool        usbmic_supported(void)              { return false; }
-bool        usbmic_present(void)                { return false; }
-uint32_t    usbmic_seq(void)                    { return 0; }
-bool        usbmic_open(UsbMicSink, UsbMicGap)  { return false; }
-const char* usbmic_lost(void)                   { return NULL; }
-void        usbmic_close(void)                  {}
-int         usbmic_set_gain(uint8_t)            { return -1; }
-
-#endif
 
 // ── Misc api glue ────────────────────────────────────────────────────────────
 
@@ -2208,7 +2157,7 @@ static void hid_top_usage(const uint8_t* d, int n, uint16_t* page, uint16_t* usa
     }
 }
 
-#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+#if CONFIG_IDF_TARGET_ESP32S3
 // The FIFO split device ud needs (see s_split), `bound` = a driver serves
 // it; the usb_task loop makes a change before any driver starts.
 static void fifo_note(const UsbDev* ud, bool bound) {
@@ -2249,18 +2198,14 @@ static void describe_device(UsbDev* ud, uint8_t addr) {
 #if CONFIG_IDF_TARGET_ESP32P4
     bool behind_hub = true;             // unknown counts as behind a hub: full-speed-only mode is kept
 #endif
-#if ESP_IDF_VERSION_MAJOR >= 5
     bool full_speed = false;            // the device runs at full speed (the walk below)
-#endif
     usb_device_info_t info;
     if (usb_host_device_info(dev, &info) == ESP_OK) {
         char mfg[32];
         str_desc_ascii(info.str_desc_manufacturer, mfg, sizeof(mfg));
         str_desc_ascii(info.str_desc_product, ud->info.product, sizeof(ud->info.product));
-#if ESP_IDF_VERSION_MAJOR >= 5
         ud->port   = info.parent.dev_hdl ? info.parent.port_num : 0;
         full_speed = info.speed == USB_SPEED_FULL;
-#endif
 #if CONFIG_IDF_TARGET_ESP32P4
         behind_hub = info.parent.dev_hdl != NULL;
         ulog("speed: %s", info.speed == USB_SPEED_HIGH ? "high (480M)" :
@@ -2321,9 +2266,7 @@ static void describe_device(UsbDev* ud, uint8_t addr) {
     IfTriple triples[DYN_MAX_TRIPLES];
     int ntriples = 0;
     uint8_t  walk_class = 0;                    // class of the interface the walk is in
-#if ESP_IDF_VERSION_MAJOR >= 5
     uint8_t  walk_sub   = 0, walk_proto = 0;    //   its subclass and protocol
-#endif
     UsbIface* walk_if   = NULL;                 // its entry in ud->ifs, when it got one
     uint16_t hid_len[USB_DEV_IFACES] = {0};     // length of each kept HID interface's report descriptor
     const usb_standard_desc_t* d = (const usb_standard_desc_t*)ud->cfg;
@@ -2333,7 +2276,6 @@ static void describe_device(UsbDev* ud, uint8_t addr) {
         // the walk: the iterator answers for the descriptor's first bytes only.
         if (offset + 2 > (int)ud->cfg->wTotalLength || d->bLength < 2 ||
             offset + d->bLength > (int)ud->cfg->wTotalLength) break;
-#if ESP_IDF_VERSION_MAJOR >= 5
         if (d->bDescriptorType == USB_B_DESCRIPTOR_TYPE_ENDPOINT && d->bLength >= 7 && walk_class == USB_CLASS_VIDEO) {
             const usb_ep_desc_t* e = (const usb_ep_desc_t*)d;
             if (USB_EP_DESC_GET_XFERTYPE(e) == USB_TRANSFER_TYPE_ISOCHRONOUS && USB_EP_DESC_GET_EP_DIR(e)) {
@@ -2357,7 +2299,6 @@ static void describe_device(UsbDev* ud, uint8_t addr) {
                 e->bInterval = 1;
             }
         }
-#endif
         // The HID descriptor that follows a HID interface descriptor: its
         // first class descriptor entry, when that is a report descriptor
         // (type 0x22), gives the report descriptor's length.
@@ -2368,10 +2309,8 @@ static void describe_device(UsbDev* ud, uint8_t addr) {
         if (d->bDescriptorType != USB_B_DESCRIPTOR_TYPE_INTERFACE || d->bLength < 9) continue;
         const usb_intf_desc_t* i = (const usb_intf_desc_t*)d;
         walk_class = i->bInterfaceClass;
-#if ESP_IDF_VERSION_MAJOR >= 5
         walk_sub   = i->bInterfaceSubClass;
         walk_proto = i->bInterfaceProtocol;
-#endif
         walk_if    = NULL;
         ulog("IF %u alt %u: class %02X/%02X (%s) eps %u",
              i->bInterfaceNumber, i->bAlternateSetting,
@@ -2467,7 +2406,7 @@ static void describe_device(UsbDev* ud, uint8_t addr) {
             ulog(">>> Device kind: %s (no driver yet).", kind_name(ud->info.kind));
     }
 
-#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+#if CONFIG_IDF_TARGET_ESP32S3
     fifo_note(ud, any);
 #endif
 }
@@ -2517,7 +2456,7 @@ static void rescan_device(UsbDev* ud) {
     for (int i = 0; i < s_ndrv; i++)
         bound = bound || (s_drv[i].builtin && s_drv[i].probed && s_drv[i].dev == di);
     dyn_unload_unprobed();
-#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+#if CONFIG_IDF_TARGET_ESP32S3
     fifo_note(ud, bound);
 #endif
 }
@@ -2543,7 +2482,7 @@ static void offer_builtin(int i) {
         s_drv[i].dev     = (int8_t)k;
         s_drv[i].running = false;
         ulog("drv: %s now serves the device at addr %u", s_drv[i].d->name, ud->addr);
-#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+#if CONFIG_IDF_TARGET_ESP32S3
         fifo_note(ud, true);
 #endif
         return;
@@ -2590,7 +2529,6 @@ static void driver_gave_up(const int8_t* gave, int n) {
     }
 }
 
-#if ESP_IDF_VERSION_MAJOR >= 5
 // Switches off the hub port of the device at addr (_usb_port_off), in
 // usb_task. The host library disables the port (hub_port_disable: no more
 // resets of it, ClearPortFeature PORT_ENABLE to the hub) and reports the
@@ -2635,7 +2573,6 @@ static void port_off(uint8_t addr) {
     ulog("Switched off: %s, hub port %u (back after a replug or a host restart)",
          o->product[0] ? o->product : "device", o->port);
 }
-#endif
 
 // ── Host task ────────────────────────────────────────────────────────────────
 
@@ -2646,7 +2583,7 @@ static esp_err_t host_install(void) {
     usb_host_config_t host_cfg = {};
     host_cfg.skip_phy_setup = false;
     host_cfg.intr_flags     = 0;
-#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+#if CONFIG_IDF_TARGET_ESP32S3
     host_cfg.fifo_settings_custom.rx_fifo_lines = fifo_rx_lines(s_split);
     if (s_split == SPLIT_CAMERA) {
         host_cfg.fifo_settings_custom.nptx_fifo_lines = 16;
@@ -2666,7 +2603,7 @@ static esp_err_t host_install(void) {
     }
     s_installed = true;
     s_iso_in_flight = 0;                // a library just installed holds no transfer
-#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+#if CONFIG_IDF_TARGET_ESP32S3
     const auto& f = host_cfg.fifo_settings_custom;   // an unnamed struct in usb_host.h
     ulog("FIFO %s: IN <= %u B, OUT <= %u B, periodic OUT <= %u B", split_name(s_split),
          (unsigned)fifo_in_limit(s_split), (unsigned)(f.nptx_fifo_lines * 4),
@@ -2735,7 +2672,7 @@ static esp_err_t host_release(void) {
     return err;
 }
 
-#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+#if CONFIG_IDF_TARGET_ESP32S3
 // The host library installed again with the split `sp`: the attached devices
 // enumerate again under it. A failed install ends host mode.
 static void host_reinstall(FifoSplit sp) {
@@ -2840,7 +2777,7 @@ static void usb_task(void*) {
                 else if (nfreed < USB_MAX_DRIVERS) freed_builtin[nfreed++] = i;
             }
             device_release(&s_devs[k], false);
-#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+#if CONFIG_IDF_TARGET_ESP32S3
             if (dev_count() == 0) s_split_changed = false;   // the next device may change the split
 #endif
 #if CONFIG_IDF_TARGET_ESP32P4
@@ -2865,7 +2802,7 @@ static void usb_task(void*) {
             s_new_count--;
             memmove(s_new_addrs, s_new_addrs + 1, (size_t)s_new_count);
             describe_device(ud, addr);
-#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+#if CONFIG_IDF_TARGET_ESP32S3
             if (s_split_change) break;
 #endif
 #if CONFIG_IDF_TARGET_ESP32P4
@@ -2877,14 +2814,12 @@ static void usb_task(void*) {
             for (int k = 0; k < USB_MAX_DEVICES; k++)
                 if (s_devs[k].dev && !s_devs[k].gone) rescan_device(&s_devs[k]);
         }
-#if ESP_IDF_VERSION_MAJOR >= 5
         if (s_off_req >= 0) {
             const int addr = s_off_req;
             s_off_req = -1;
             port_off((uint8_t)addr);
         }
-#endif
-#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+#if CONFIG_IDF_TARGET_ESP32S3
         // The device just described needs the other FIFO split: reinstall
         // before any driver starts (host_release clears the probes).
         if (s_split_change) {
@@ -2936,19 +2871,15 @@ static void usb_task(void*) {
         }
         if (ngave) driver_gave_up(gave, ngave);
 
-#if ESP_IDF_VERSION_MAJOR >= 5
         cam_service();
         mic_service();
-#endif
     }
 
     // Teardown in the order usb_host.h requires. The host library is not
     // installed here only after a FIFO change whose install failed.
     const esp_err_t uerr = s_installed ? host_release() : ESP_ERR_INVALID_STATE;
-#if ESP_IDF_VERSION_MAJOR >= 5
     cam_service();                      // a request still waiting: every driver has stopped
     mic_service();
-#endif
     restore_serial_jtag_phy();
     power_dev_usb_host_end();
     ulog("Host stopped (%s). USB serial restored", uerr == ESP_OK ? "clean" : esp_err_to_name(uerr));
@@ -2968,12 +2899,10 @@ void usb_manager_init(void (*prefs_save_fn)()) {
     s_flash_mux   = xSemaphoreCreateRecursiveMutex();
     s_ctrlx_mutex = xSemaphoreCreateMutex();          // priority inheritance
     s_ctrlx_sem   = xSemaphoreCreateBinary();
-#if ESP_IDF_VERSION_MAJOR >= 5
     s_cam_done    = xSemaphoreCreateBinary();
     s_cam_user    = xSemaphoreCreateMutex();
     s_mic_done    = xSemaphoreCreateBinary();
     s_mic_user    = xSemaphoreCreateMutex();
-#endif
 
     // Built-ins, in lifecycle order (start/stop/DEV_GONE iterate forward).
     usb_registry_add_builtin(usbaud_desc());
@@ -3019,7 +2948,7 @@ bool usb_manager_start() {
     s_wait_logged = false;
     s_cur      = NULL;
     s_cur_slot = -1;
-#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
+#if CONFIG_IDF_TARGET_ESP32S3
     s_split_change  = false;
     s_split_changed = false;
 #endif
@@ -3215,7 +3144,6 @@ void usb_manager_register_lua(lua_State* L) {
         return 1;
     });
 
-#if ESP_IDF_VERSION_MAJOR >= 5
     // _usb_port_off(addr) -> true | nil, err: has the usb task switch off the
     // hub port the device at addr is on (port_off). The device goes as on an
     // unplug, is listed in _usb_device().off, and comes back when it is
@@ -3246,7 +3174,6 @@ void usb_manager_register_lua(lua_State* L) {
         lua_pushboolean(L, 1);
         return 1;
     });
-#endif
 
     lua_register(L, "_usb_audio_get", [](lua_State* L) -> int { lua_pushboolean(L, usb_audio_pref_get()); return 1; });
     lua_register(L, "_usb_audio_set", [](lua_State* L) -> int {

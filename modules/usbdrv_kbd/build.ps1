@@ -10,26 +10,20 @@
 #  - UND audit at the end must show ONLY driver_exports[] symbols
 #    (src/elf_host.cpp): mem*/str*/snprintf/vsnprintf
 #
-# -Arch s3 (default) = the driver for the S3 boards' Arduino 2 firmware,
-# unchanged; -Arch s3idf5 = idf5/kbd.drv.elf for the S3 boards' ESP-IDF 5
+# -Arch s3idf5 (the one build) = idf5/kbd.drv.elf for the S3 boards'
 # firmware (s3/): the IDF 5 Xtensa toolchain (GCC 14.2.0), ABI version 5 in
 # e_ident[EI_ABIVERSION] (../module_abi.ps1), and the UND list checked
 # against driver_exports[] (a miss fails the build).
 param(
-    [ValidateSet("s3", "s3idf5")]
-    [string]$Arch = "s3"
+    [ValidateSet("s3idf5")]
+    [string]$Arch = "s3idf5"
 )
 
 . (Join-Path $PSScriptRoot "..\module_abi.ps1")
 
-if ($Arch -eq "s3idf5") {
-    $toolchain = $XTENSA_IDF5_BIN
-    $OUT = "idf5\kbd.drv.elf"
-    if (-not (Test-Path "idf5")) { New-Item -ItemType Directory "idf5" | Out-Null }
-} else {
-    $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp32s3\bin"
-    $OUT = "kbd.drv.elf"
-}
+$toolchain = $XTENSA_IDF5_BIN
+$OUT = "idf5\kbd.drv.elf"
+if (-not (Test-Path "idf5")) { New-Item -ItemType Directory "idf5" | Out-Null }
 $CXX     = "$toolchain\xtensa-esp32s3-elf-g++.exe"
 $READELF = "$toolchain\xtensa-esp32s3-elf-readelf.exe"
 
@@ -53,14 +47,14 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "Compilation failed!"
     exit 1
 }
-if ($Arch -eq "s3idf5") { Set-ElfAbiVersion $OUT $XTENSA_ABI_IDF5 }
+Set-ElfAbiVersion $OUT $XTENSA_ABI_IDF5
 
 $size = (Get-Item $OUT).Length
 Write-Host "Success: $OUT ($([math]::Round($size / 1KB)) KB)"
 
 Write-Host ""
 Write-Host "Undefined symbols (each must be in driver_exports[], src/elf_host.cpp):"
-$exported = if ($Arch -eq "s3idf5") { Get-ExportNames "driver_exports" $Arch } else { $null }
+$exported = Get-ExportNames "driver_exports" $Arch
 $missing = @()
 & $READELF -W --dyn-syms $OUT | Select-String "\bUND\b" | ForEach-Object {
     $parts = ($_ -replace '\s+', ' ').Trim().Split(' ')

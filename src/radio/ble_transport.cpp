@@ -1,7 +1,6 @@
 // BleHostApi serial transport — the firmware half of the BLE slot's module
 // seam. Wraps its OWN PunkBLEInterface instance (the BLE stack stays
-// firmware: Bluedroid on the S3 boards' Arduino 2 builds, NimBLE on the
-// ESP-IDF 5 builds, with the S3's own controller or the P4's C6 over
+// firmware: NimBLE, with the S3's own controller or the P4's C6 over
 // esp-hosted).
 // Polled + frame-based, one-to-one with MeshCore's BaseSerialInterface: the
 // ported companion's McBleSerial calls straight through these.
@@ -16,25 +15,15 @@
 
 #include "../punk_ble_interface.h"
 #include <BLEDevice.h>
-#if defined(CONFIG_BLUEDROID_ENABLED)
-#include <esp_bt_main.h>        // esp_bluedroid_*
-#endif
-#if defined(CONFIG_NIMBLE_ENABLED) && defined(CONFIG_BT_CONTROLLER_ENABLED)
+#if defined(CONFIG_BT_CONTROLLER_ENABLED)
 #include <esp_bt.h>             // esp_bt_controller_*
 #endif
 
 static PunkBLEInterface* s_bt = nullptr;
 
-#if defined(CONFIG_NIMBLE_ENABLED)
-
-// NimBLE (the ESP-IDF 5 builds): BLEDevice::init(), called by begin() in
-// ble_transport_open(), brings the controller (the S3's own; on the P4 the
-// C6 over esp-hosted) and the host up together, so there is no earlier
-// stage to run here. Reports whether that has happened.
-bool ble_transport_stack_up(void) {
-    return BLEDevice::getInitialized();
-}
-
+// NimBLE: BLEDevice::init(), called by begin() in ble_transport_open(),
+// brings the controller (the S3's own; on the P4 the C6 over esp-hosted)
+// and the host up together. Reports whether that has happened.
 bool ble_transport_stack_running(void) {
     return BLEDevice::getInitialized();
 }
@@ -76,39 +65,6 @@ void ble_transport_boot_controller_cycle(void) {}
 
 #endif  // CONFIG_BT_CONTROLLER_ENABLED
 
-#else
-
-// The controller, then the Bluedroid host. The order and status checks are
-// BLEDevice::init()'s own; ble_transport_open()'s begin() calls it, and it
-// skips both layers once they are up. Returns at once when both are up.
-bool ble_transport_stack_up(void) {
-    if (btStarted() &&
-        esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_ENABLED)
-        return true;
-    if (!btStarted() && !btStart()) {
-        SLog.println("[BLE] FAIL: controller start (btStart)");
-        return false;
-    }
-    esp_err_t err = ESP_OK;
-    if (esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_UNINITIALIZED)
-        err = esp_bluedroid_init();
-    if (err == ESP_OK &&
-        esp_bluedroid_get_status() != ESP_BLUEDROID_STATUS_ENABLED)
-        err = esp_bluedroid_enable();
-    if (err != ESP_OK)
-        SLog.printf("[BLE] FAIL: Bluedroid host bring-up: %s\n", esp_err_to_name(err));
-    return err == ESP_OK;
-}
-
-bool ble_transport_stack_running(void) {
-    return btStarted();
-}
-
-// The Bluedroid builds (the S3 boards' Arduino 2 firmware): nothing.
-void ble_transport_boot_controller_cycle(void) {}
-
-#endif  // backend
-
 bool ble_transport_open(const char* name_prefix, const char* dev_name,
                         uint32_t pin) {
     if (s_bt) return true;
@@ -119,7 +75,6 @@ bool ble_transport_open(const char* name_prefix, const char* dev_name,
     snprintf(name_buf, sizeof(name_buf), "%s",
              dev_name ? dev_name : "@@MAC");
 
-    ble_transport_stack_up();
     s_bt = new PunkBLEInterface();
     s_bt->begin(name_prefix ? name_prefix : "", name_buf, pin);
     s_bt->enable();
@@ -159,7 +114,6 @@ int ble_transport_read(uint8_t* buf) {
 
 #else  // !BLE_COMPANION_ENABLED
 
-bool ble_transport_stack_up(void) { return false; }
 bool ble_transport_stack_running(void) { return false; }
 void ble_transport_boot_controller_cycle(void) {}
 bool ble_transport_open(const char*, const char*, uint32_t) { return false; }

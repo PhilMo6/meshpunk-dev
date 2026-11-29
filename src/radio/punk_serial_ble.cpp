@@ -1,6 +1,6 @@
 #include "punk_serial_ble.h"
 
-#if BLE_COMPANION_ENABLED && defined(CONFIG_NIMBLE_ENABLED)
+#if BLE_COMPANION_ENABLED
 
 #include <esp_mac.h>
 
@@ -218,4 +218,4 @@ bool PunkSerialBLE::isConnected() const {
   return deviceConnected;
 }
 
-#endif  // BLE_COMPANION_ENABLED && CONFIG_NIMBLE_ENABLED
+#endif  // BLE_COMPANION_ENABLED

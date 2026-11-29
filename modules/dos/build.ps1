@@ -2,13 +2,10 @@
 # Uses the Xtensa toolchain from PlatformIO. See tiny386-src/VENDOR.md for the
 # vendoring rules and every MESHPUNK-tagged local edit.
 #
-# -Arch s3 (default) = the Xtensa artifact dos.app.elf for the S3 boards'
-# Arduino 2 firmware, unchanged.
-# -Arch s3idf5 = idf5/dos.app.elf for the S3 boards' ESP-IDF 5 firmware
+# -Arch s3idf5 (default) = idf5/dos.app.elf for the S3 boards' firmware
 # (s3/): the IDF 5 Xtensa toolchain (GCC 14.2.0), objects in obj-s3idf5/,
-# the Xtensa .iram.text flags and audit as for s3, ABI version 5 in
-# e_ident[EI_ABIVERSION] (../module_abi.ps1), and the UND audit below
-# hard-fails as for rv32.
+# the Xtensa .iram.text flags and audit, ABI version 5 in
+# e_ident[EI_ABIVERSION] (../module_abi.ps1).
 # -Arch rv32 = dos.app.rv32.elf for the T-Display P4 (the gameboy module's
 # pattern): the riscv32-esp toolchain, the P4 firmware's ISA and float ABI
 # (rv32imafc, ilp32f), -mno-relax, objects in obj-rv32/, and no -lgcc: the
@@ -18,8 +15,8 @@
 # (lib/elf_loader/elf_loader.c), so the rv32 build drops the Xtensa section
 # flags and the l32r audit.
 param(
-    [ValidateSet("s3", "s3idf5", "rv32")]
-    [string]$Arch = "s3"
+    [ValidateSet("s3idf5", "rv32")]
+    [string]$Arch = "s3idf5"
 )
 
 . (Join-Path $PSScriptRoot "..\module_abi.ps1")
@@ -35,17 +32,11 @@ if ($Arch -eq "rv32") {
     $OUT  = "dos.app.rv32.elf"
     $obj_dir = "obj-rv32"
 } else {
-    if ($Arch -eq "s3idf5") {
-        $toolchain = $XTENSA_IDF5_BIN
-        $ABI_VERSION = $XTENSA_ABI_IDF5
-        $OUT  = "idf5\dos.app.elf"
-        $obj_dir = "obj-s3idf5"
-        if (-not (Test-Path "idf5")) { New-Item -ItemType Directory "idf5" | Out-Null }
-    } else {
-        $toolchain = "$env:USERPROFILE\.platformio\packages\toolchain-xtensa-esp32s3\bin"
-        $OUT  = "dos.app.elf"
-        $obj_dir = "obj"
-    }
+    $toolchain = $XTENSA_IDF5_BIN
+    $ABI_VERSION = $XTENSA_ABI_IDF5
+    $OUT  = "idf5\dos.app.elf"
+    $obj_dir = "obj-s3idf5"
+    if (-not (Test-Path "idf5")) { New-Item -ItemType Directory "idf5" | Out-Null }
     $CC  = "$toolchain\xtensa-esp32s3-elf-gcc.exe"
     $CXX = "$toolchain\xtensa-esp32s3-elf-g++.exe"
     $READELF = "$toolchain\xtensa-esp32s3-elf-readelf.exe"
@@ -219,9 +210,7 @@ Write-Host "Built $OUT"
 Get-Item $OUT | Select-Object Name, Length
 
 # Undefined symbols must all be host exports (see src/elf_host.cpp). The table
-# is parsed from the source; a miss is printed for every arch and fails the
-# rv32 and s3idf5 builds (the Arduino 2 Xtensa build keeps its print-only
-# behaviour).
+# is parsed from the source; a miss fails the build.
 $exported = Get-ExportNames "host_exports" $Arch
 if ($exported -eq $null) {
     Write-Host "WARNING: could not parse host_exports[] from src/elf_host.cpp"
@@ -252,7 +241,7 @@ if ($ours) {
     $ours | ForEach-Object { Write-Host "         $_" }
     exit 1
 }
-if ($missing.Count -gt 0 -and $Arch -ne "s3") {
+if ($missing.Count -gt 0) {
     Write-Host ""
     Write-Host "ERROR: $($missing.Count) symbol(s) missing from host_exports[] - the elf WILL fail to load:"
     $missing | ForEach-Object { Write-Host "  $_" }

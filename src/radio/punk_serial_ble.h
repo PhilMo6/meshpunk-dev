@@ -4,12 +4,12 @@
 // esp-hosted, HCI over SDIO). The service, characteristics, pairing
 // requirements and frame queues are those of MeshCore's SerialBLEInterface
 // (lib/MeshCore/src/helpers/esp32/), which is written against the Bluedroid
-// callback types and remains the class of the S3 boards' Arduino 2 builds.
+// callback types.
 #pragma once
 
 #include <sdkconfig.h>
 
-#if BLE_COMPANION_ENABLED && defined(CONFIG_NIMBLE_ENABLED)
+#if BLE_COMPANION_ENABLED
 
 #include <helpers/BaseSerialInterface.h>
 #include <BLEDevice.h>
@@ -83,4 +83,4 @@ public:
   size_t checkRecvFrame(uint8_t dest[]) override;
 };
 
-#endif  // BLE_COMPANION_ENABLED && CONFIG_NIMBLE_ENABLED
+#endif  // BLE_COMPANION_ENABLED

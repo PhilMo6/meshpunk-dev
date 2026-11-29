@@ -16,22 +16,12 @@
 //   3. emoji_font_reload(true) — the extended emoji set can hold an SD file
 //      open across sessions; close-only release before the PC takes over.
 //
-// Two transports, one per USB stack:
-//   - The S3 boards' Arduino 2 builds (ESP-IDF 4.4): the Arduino USB/USBMSC
-//     classes on the full-speed OTG port; sectors move through
-//     sd_dev_read_raw/sd_dev_write_raw. This TinyUSB has no device-stack
-//     uninstall (tud_disconnect only, no tud_deinit): USB.begin() runs once
-//     per boot and later sessions reconnect the resident stack, so after
-//     drive mode has run the OTG controller can't be handed to the host
-//     library — usb_manager_start() refuses until reboot
-//     (usbdrive_used_this_boot).
-//   - The ESP-IDF 5 builds: esp_tinyusb (p4/libraries/esp_tinyusb), which
-//     uninstalls at session end, so host mode may follow without a reboot.
-//     On the T-Display P4 (the OTG high-speed port, USB-C USB1) its MSC class
-//     moves the sectors itself through the SDMMC card handle
-//     (sd_dev_native_handle). On the S3 boards (the full-speed OTG port) it
-//     serves the MESHPUNK application medium, whose reads and writes are
-//     sd_dev_read_raw/sd_dev_write_raw as on the Arduino 2 builds.
+// Transport: esp_tinyusb (p4/libraries/esp_tinyusb), which uninstalls at
+// session end, so host mode may follow without a reboot. On the T-Display P4
+// (the OTG high-speed port, USB-C USB1) its MSC class moves the sectors
+// itself through the SDMMC card handle (sd_dev_native_handle). On the S3
+// boards (the full-speed OTG port) it serves the MESHPUNK application
+// medium, whose reads and writes are sd_dev_read_raw/sd_dev_write_raw.
 // On the S3 boards the OTG peripheral owns the USB pads while a session
 // runs, so Serial-JTAG (SLog, link cable, flashing) is dead — identical to
 // host mode; HWCDC writes drop non-blocking when the pins are gone, so SLog
@@ -53,18 +43,8 @@
 #include "../storage/sd_dev.h"
 
 #include "sdkconfig.h"
-#include <esp_idf_version.h>
 #if CONFIG_TINYUSB_MSC_ENABLED
 
-#if ESP_IDF_VERSION_MAJOR < 5
-#include "USB.h"
-#include "USBMSC.h"
-#include "esp32-hal-tinyusb.h"     // tud_connect/tud_disconnect/tud_mounted
-                                   // (public core header; orders tusb.h +
-                                   // tusb_option.h + tusb_config.h correctly)
-#include <soc/usb_serial_jtag_struct.h>
-#include <soc/rtc_cntl_struct.h>
-#else
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
 #include "tinyusb_msc.h"
@@ -73,7 +53,6 @@
 #include "sdmmc_cmd.h"             // sdmmc_card_t
 #else
 #include "../boards/board_pins.h"  // MESHPUNK_BOARD_LABEL (the drive's name)
-#endif
 #endif
 
 extern bool sd_mounted;            // main.cpp
@@ -90,90 +69,7 @@ static const char*       s_fail       = "";
 
 #define USBDRIVE_PING_TIMEOUT_MS 3000
 
-#if ESP_IDF_VERSION_MAJOR < 5
-// ── Transport: Arduino USB/USBMSC (the S3 boards' Arduino 2 builds) ────────
-
-static USBMSC s_msc;
-static bool   s_used_boot = false;   // OTG device stack resident
-
-// ── MSC callbacks (TinyUSB device task context) ─────────────────────────────
-// The core hands sector-aligned bursts (CONFIG_TINYUSB_MSC_BUFSIZE = 4096 →
-// 8 sectors); anything unaligned is refused rather than guessed at. SD access
-// shares the TFT/radio SPI bus — same take/release pair as every SD user.
-
-static int32_t on_msc_read(uint32_t lba, uint32_t offset, void* buffer, uint32_t bufsize) {
-    if (!s_active || offset != 0 || (bufsize % 512) != 0) return -1;
-    uint8_t* p = (uint8_t*)buffer;
-    uint32_t sectors = bufsize / 512;
-    sd_spi_take();
-    for (uint32_t i = 0; i < sectors; i++) {
-        if (!sd_dev_read_raw(p + i * 512, lba + i)) { sd_spi_release(); return -1; }
-    }
-    sd_spi_release();
-    s_reads += sectors;
-    s_bytes += bufsize;
-    return (int32_t)bufsize;
-}
-
-static int32_t on_msc_write(uint32_t lba, uint32_t offset, uint8_t* buffer, uint32_t bufsize) {
-    if (!s_active || offset != 0 || (bufsize % 512) != 0) return -1;
-    uint32_t sectors = bufsize / 512;
-    sd_spi_take();
-    for (uint32_t i = 0; i < sectors; i++) {
-        if (!sd_dev_write_raw(buffer + i * 512, lba + i)) { sd_spi_release(); return -1; }
-    }
-    sd_spi_release();
-    s_writes += sectors;
-    s_bytes += bufsize;
-    return (int32_t)bufsize;
-}
-
-static bool on_msc_start_stop(uint8_t power_condition, bool start, bool load_eject) {
-    (void)power_condition;
-    if (load_eject && !start) s_ejected = true;   // PC-side "safely remove"
-    return true;
-}
-
-// ── PHY claim (mirror of restore_serial_jtag_phy in usb_core.cpp) ───────────
-// Re-entry path only: USB.begin()'s HAL does this itself on first start. Same
-// hand-inlined register pokes, opposite direction — hand the pads to the OTG
-// PHY (RTC-domain, survives warm reset).
-static void claim_otg_phy() {
-    USB_SERIAL_JTAG.conf0.usb_pad_enable = 0;
-    RTCCNTL.usb_conf.sw_hw_usb_phy_sel = 1;
-    RTCCNTL.usb_conf.sw_usb_phy_sel    = 1;
-}
-
-static bool transport_start(uint32_t sectors, uint16_t secsize) {
-    if (!s_used_boot) {
-        s_msc.vendorID("MeshPnk");
-        s_msc.productID("T-Deck SD");
-        s_msc.productRevision("1.0");
-        s_msc.onRead(on_msc_read);
-        s_msc.onWrite(on_msc_write);
-        s_msc.onStartStop(on_msc_start_stop);
-        s_msc.mediaPresent(true);
-        s_msc.begin(sectors, secsize);
-        USB.begin();                            // HAL muxes the pads to OTG
-        s_used_boot = true;
-    } else {
-        claim_otg_phy();
-        tud_connect();
-    }
-    return true;
-}
-
-static void transport_stop(void) {
-    tud_disconnect();
-    restore_serial_jtag_phy();                  // pads back to Serial-JTAG
-}
-
-static bool transport_connected(void) { return tud_mounted(); }
-static bool transport_latched(void)   { return s_used_boot; }
-static const char* const k_start_note = " (USB serial off until stop)";
-
-#else
-// ── Transport: esp_tinyusb MSC (the ESP-IDF 5 builds) ──────────────────────
+// ── Transport: esp_tinyusb MSC ─────────────────────────────────────────────
 // auto_mount_off keeps the component from mounting its own FAT view of the
 // card when the PC disconnects: the firmware remounts the card at session
 // end.
@@ -305,8 +201,6 @@ static bool transport_latched(void)   { return false; }
 static const char* const k_start_note = " (USB serial off until stop)";
 #else
 static const char* const k_start_note = "";
-#endif
-
 #endif
 
 // ── Session lifecycle (Lua-binding context, Core 0) ─────────────────────────
