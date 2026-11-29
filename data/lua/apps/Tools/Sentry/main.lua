@@ -374,6 +374,14 @@ local function watch_noise()
     if not watching("noise") or st.alarm then return end
     if not st.mic.open and not mic_open() then return end
     local peak = _mic_level() or 0
+    if _mic_owner() ~= NAME then
+        -- The session was closed under the app (its USB microphone went, or
+        -- standby): it is opened again after 5 s, as after a refused open.
+        st.mic.open = false
+        st.mic.err = "session ended; opening it again"
+        st.mic.retry_at = st.ticks + 5 * TPS
+        return
+    end
     st.mic.peak = peak
     if st.ticks < st.mic.ignore_until then return end
     local hist = st.mic.hist

@@ -16,9 +16,11 @@
   no dates). The folder defaults to S:/meshpunk/recordings and is chosen
   with lib/filepick; it and the gain step live in L:/recorder.cfg.
 
-  On a board with more than one microphone input (the T-Deck) the Mic
-  button picks the input, for every app until reboot, from the next
-  recording on.
+  With more than one microphone input (the T-Deck; a USB microphone adds
+  one while it is attached, FW_API 17) the Mic button picks the input, for
+  every app until reboot, from the next recording on. On a USB microphone
+  the gain steps move the microphone's own volume control, so the label
+  shows the step ("Gain 4 of 7") instead of dB.
 ]]
 
 local lvgl     = require("lvgl")
@@ -58,7 +60,16 @@ if not dev.mic or type(_mic_open) ~= "function" then
     return root
 end
 
-local MIC_INPUTS = select(2, _mic_input())   -- > 1: the Record view has a Mic button
+-- The inputs a recording can take (_mic_input; one more while a USB
+-- microphone is attached, FW_API 17) and the one it takes, as the Mic button
+-- names it: "Mic n", or "USB" for the USB microphone. The Record view has a
+-- Mic button while there is more than one input, and is built again when
+-- their number changes.
+local function mic_inputs() return select(2, _mic_input()) end
+local function mic_label()
+    local n, _, usb = _mic_input()
+    return (usb and n == usb) and "USB" or ("Mic " .. n)
+end
 
 -- The microphone hardware stays up while the app is open or a recording
 -- runs (_mic_hold), so a recording starts on settled hardware.
@@ -456,8 +467,12 @@ local function refresh_record()
     ui.rec_lbl.text = rec and "Stop" or "Record"
     ui.status.text  = record_status()
     ui.time.text    = rec and mmss(wavrec.seconds(st.session)) or "0:00"
-    ui.gain.text    = "Gain " .. (cfg.gain * 6) .. " dB"
-    if ui.mic_lbl then ui.mic_lbl.text = "Mic " .. (_mic_input()) end
+    ui.gain.text    = (mic_label() == "USB") and ("Gain " .. cfg.gain .. " of 7")
+                      or ("Gain " .. (cfg.gain * 6) .. " dB")
+    if ui.mic_lbl then
+        ui.mic_text = mic_label()
+        ui.mic_lbl.text = ui.mic_text
+    end
     ui.where.text   = "Save to " .. elide(cfg.dir, 30)
     ui.space.text   = space_text()
     if not rec then ui.level.fill:set { w = 0 } end
@@ -474,11 +489,11 @@ local function set_gain(g)
 end
 
 local function next_input()
-    local n = _mic_input()
-    _mic_set_input(n % MIC_INPUTS + 1)
+    local n, count = _mic_input()
+    if count > 1 then _mic_set_input(n % count + 1) end
     refresh_record()
     if st.session then
-        ui.status.text = "Mic " .. (_mic_input()) .. " from the next recording."
+        ui.status.text = mic_label() .. " from the next recording."
     end
 end
 
@@ -518,7 +533,8 @@ show_record = function()
     space.fresh = false
     swap_view(function(v)
         local c = content_of(v)
-        if MIC_INPUTS > 1 then
+        ui.inputs = mic_inputs()
+        if ui.inputs > 1 then
             c:Label { text = "Recorder", w = lvgl.PCT(38), h = 22 }
             ui.mic_btn, ui.mic_lbl = button(c, "", lvgl.PCT(28), 22, next_input)
         else
@@ -534,11 +550,9 @@ show_record = function()
         ui.level = bar(c, 14, "#44cc44")
         ui.status = c:Label { text = "", w = lvgl.PCT(100) }
         ui.rec_btn, ui.rec_lbl = button(c, "Record", lvgl.PCT(100), 40, toggle_record)
-        button(c, "Gain -", lvgl.PCT(30), 26, function() set_gain(cfg.gain - 1) end)
-        local gbox = c:Object { w = lvgl.PCT(36), h = 26, bg_opa = 0, border_width = 0, pad_all = 0 }
-        gbox:clear_flag(lvgl.FLAG.SCROLLABLE)
-        ui.gain = gbox:Label { text = "", align = lvgl.ALIGN.CENTER }
-        button(c, "Gain +", lvgl.PCT(30), 26, function() set_gain(cfg.gain + 1) end)
+        ui.gain = c:Label { text = "", w = lvgl.PCT(100) }
+        button(c, "Gain -", lvgl.PCT(48), 26, function() set_gain(cfg.gain - 1) end)
+        button(c, "Gain +", lvgl.PCT(48), 26, function() set_gain(cfg.gain + 1) end)
         ui.where = c:Label { text = "", w = lvgl.PCT(70) }
         button(c, "Change", lvgl.PCT(28), 26, choose_folder)
         ui.space = c:Label { text = "", w = lvgl.PCT(100) }
@@ -690,8 +704,12 @@ apps.add_timer { period = 200, cb = function()
                 bg_color = (peak >= 32000) and "#ff4444" or "#44cc44",
             }
         elseif ui.was_recording then
-            space.fresh = false                    -- it ended (storage, standby, the X)
+            space.fresh = false                    -- it ended (storage, standby, the X, the USB microphone gone)
             refresh_record()
+        elseif mic_inputs() ~= ui.inputs then
+            show_record()                          -- a USB microphone came or went
+        elseif ui.mic_lbl and mic_label() ~= ui.mic_text then
+            refresh_record()                       -- the input recordings take changed
         end
     end
     if ui.prog and player.obj and player.path == ui.path then

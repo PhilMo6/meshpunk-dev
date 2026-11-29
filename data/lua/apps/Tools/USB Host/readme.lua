@@ -3,7 +3,8 @@ local p4 = dev.name == "tdisplay_p4"
 -- Firmware level 17: several devices at once and hubs on every board, USB
 -- cameras on the ESP32-S3 boards, the T-Display P4's driver downloads, the
 -- webcam driver as a download (on the T-Display P4 it comes with the
--- device) and this app's driver offer.
+-- device) and this app's driver offer. dev.usb_mic: the firmware takes USB
+-- microphones (the USB microphone driver, a download).
 local fw17 = (dev.fw_api or 0) >= 17
 
 local body = [[
@@ -49,7 +50,7 @@ Each driver serves one device at a time, so a second keyboard or a second gamepa
     if p4 then
         body = body .. [[
 
-A keyboard, mouse or gamepad behind a high-speed hub is reached through the hub: the first one restarts host mode once (the list empties and fills again), and while one of them is attached, webcams and audio adapters do not work. Once every accessory is unplugged, a webcam or audio adapter that is plugged in restarts host mode once more and works. With no such device behind the hub, everything works as usual.
+A keyboard, mouse or gamepad behind a high-speed hub is reached through the hub: the first one restarts host mode once (the list empties and fills again), and while one of them is attached, webcams, audio adapters and USB microphones do not work. Once every accessory is unplugged, a webcam or audio adapter that is plugged in restarts host mode once more and works. With no such device behind the hub, everything works as usual. Most USB microphones and audio adapters are such devices themselves: behind a high-speed hub they do not work; plug them into the device directly.
 ]]
     else
         body = body .. [[
@@ -99,6 +100,11 @@ elseif p4 then
 ]]
 end
 
+if dev.usb_mic then
+    body = body .. [[- Microphone (a desk microphone, a headset, a webcam's microphone): while it is attached, recordings in Recorder, Voice to Text and Sentry take it. Its driver, USB microphone, is in the App Library. A headset's earphones are an audio adapter, served at the same time.
+]]
+end
+
 if p4 and not fw17 then
     body = body .. [[
 
@@ -107,7 +113,8 @@ elseif fw17 then
     body = body .. [[
 
 DRIVERS
-The keyboard, audio adapter and thumb drive drivers are part of the firmware. The gamepad, mouse, link cable and webcam drivers are downloads from the App Library. An app that needs one installs it along with the app. When an accessory is plugged in whose driver is missing, an "Install driver" button appears under the device list (WiFi must be on): press it, and the accessory works without being plugged in again. When its driver is installed in an older version that no longer serves it, the button offers the update ("Update driver") instead. USB drivers lists the installed drivers and the ones in the App Library; a driver removed or disabled there stops serving at the next plug.]]
+The keyboard, audio adapter and thumb drive drivers are part of the firmware. The gamepad, mouse, link cable and webcam drivers]] ..
+        (dev.usb_mic and [[, and the USB microphone driver,]] or "") .. [[ are downloads from the App Library. An app that needs one installs it along with the app. When an accessory is plugged in whose driver is missing, an "Install driver" button appears under the device list (WiFi must be on): press it, and the accessory works without being plugged in again. When its driver is installed in an older version that no longer serves it, the button offers the update ("Update driver") instead. USB drivers lists the installed drivers and the ones in the App Library; a driver removed or disabled there stops serving at the next plug.]]
 else
     body = body .. [[
 

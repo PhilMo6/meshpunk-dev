@@ -758,6 +758,34 @@
 //                  app decodes with its own plugin (`qr.plugin.elf`).
 //                  `_usb_tone` (the USB audio adapter's test tone) and
 //                  `_sound_debug` (the sound pump's counters) are gone.
+//                  ALSO this level, USB microphones (ESP-IDF 5 builds): a
+//                  USB microphone is served by a driver module (the
+//                  catalog's driver "uacmic") through the driver ABI's
+//                  microphone socket, appended to the end of UsbHostApi
+//                  (`mic_register`, `mic_unregister`, `mic_push`,
+//                  `mic_gap`, `mic_lost`; UsbMicOps open, close,
+//                  set_gain); the driver hands over 16 kHz mono
+//                  (USB_MIC_RATE_HZ). While its stream is open the USB
+//                  audio adapter's playback pauses (a session mutes
+//                  playback anyway) and goes on when the stream closes.
+//                  While attached it is one more
+//                  capture input, the last, and the one sessions take from
+//                  its arrival until it goes (then the input chosen before
+//                  it is taken again). `_mic_input()` returns a third
+//                  value, the USB microphone's input number (nil without
+//                  one), and its count includes it; `_mic_set_gain` on it
+//                  moves the microphone's own volume control (nil: none).
+//                  A session on it ends when it goes or its stream fails
+//                  (closed at the next `_mic_read`, `_mic_level` or
+//                  `_mic_owner`; for a session being read, once its ring
+//                  is empty), and `_mic_owner()` then returns nil and the
+//                  reason. "No microphone" from
+//                  `_mic_open`, `_mic_hold` and `_mic_ptt_arm` means none
+//                  on the board and no USB microphone attached.
+//                  `_device_caps().mic` is "usb" on a board without a
+//                  microphone whose build takes USB microphones (the
+//                  Heltec's), and `_device_caps().usb_mic` is true on every
+//                  build that takes them. No ELF host_export.
 #define MESHPUNK_FW_API 17
 
 // BLE companion protocol identity (reported in the DEVICE_INFO frame — see

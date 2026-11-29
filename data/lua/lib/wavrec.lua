@@ -19,7 +19,9 @@
   teardown, a reset or a power loss still opens, up to that point.
 
   A recording ends on its own (tick returns false, s.ended set) when the
-  session is closed by someone else (standby closes it), when a write comes
+  session is closed by someone else (standby closes it; the firmware closes
+  it when its USB microphone goes or the microphone's stream fails, once the
+  file has every sample captured before, and s.ended says why), when a write comes
   up short (the storage is full or gone) or at MAX_BYTES of audio (about 17 h; this
   Lua's integers are 32-bit). A caller may end it the same way by setting
   s.ended. The audio written so far stays in the file; stop() is still
@@ -92,8 +94,12 @@ end
 -- Move the ring into the file. True while recording, false once ended.
 function M.tick(s)
     if s.ended or not s.f then return false end
-    if _mic_owner() ~= s.owner then
-        s.ended = "the microphone was closed"
+    -- why (FW_API 17): the firmware ended the session itself because its USB
+    -- microphone went or its stream failed. It does that once this has read
+    -- every sample captured before, so the file keeps them.
+    local owner, why = _mic_owner()
+    if owner ~= s.owner then
+        s.ended = why or "the microphone was closed"
         return false
     end
     for _ = 1, 16 do                          -- up to 128 KB (4 s) per call

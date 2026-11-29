@@ -17,6 +17,12 @@
 // creates it ahead of the sessions and keeps it parked between them, so a
 // session start needs no new memory (its stack must be internal RAM, the
 // scarcest pool); mic_capture_reserve(false) lets it end.
+//
+// A session on a USB microphone (mic_dev.h) has no reader task: the USB
+// host core's microphone socket calls usb_sink with the stream's audio and
+// usb_gap for what the stream lost, in usb_task (core 1), between
+// usbmic_open and usbmic_close, and those two write the ring as the reader
+// task does: the same single producer.
 
 #include "mic_dev.h"
 
@@ -27,6 +33,7 @@
 
 #include "../meshpunk_sync.h"   // SLog
 #include "../sound.h"           // sound_suspend / sound_resume
+#include "../usb_mic.h"         // the USB microphone's stream
 
 #define MIC_CHUNK_FRAMES 256    // stereo frames per i2s_read: 1 KB at 16-bit slots, 2 KB at 32-bit
 
@@ -53,6 +60,14 @@ static TaskHandle_t      s_task     = NULL;
 static volatile bool     s_go       = false;  // a session asks the reader to read; the reader clears it when it stops
 static volatile bool     s_exit_req = false;  // the parked reader ends
 static bool              s_reserved = false;  // mic_capture_reserve(true): the reader stays between sessions
+
+// The USB microphone (mic_dev.h).
+static bool              s_usb_session  = false;  // the running session reads the USB microphone
+static bool              s_usb_seen     = false;  // one was attached at the engine's previous look (usb_track)
+static uint32_t          s_usb_seq      = 0;      //   and usbmic_seq() then
+static uint8_t           s_input_before = 1;      // the input chosen before the USB microphone came
+static volatile uint32_t s_gap          = 0;      // samples of silence put in for the stream's gaps, this session
+static volatile bool     s_was_read     = false;  // mic_capture_read was called this session
 
 #define MIC_READER_STACK 4096
 
@@ -137,6 +152,7 @@ static void reader_end(void) {
 
 bool mic_capture_reserve(bool on) {
   if (on) {
+    if (mic_hw_kind() == MIC_DEV_NONE) return true;   // no I2S port to read: a USB session has no reader task
     if (!s_task && !reader_create()) return false;
     s_reserved = true;
     return true;
@@ -156,7 +172,7 @@ static bool s_held   = false;
 static bool s_asleep = false;
 
 bool mic_capture_hold(bool on) {
-  if (mic_hw_kind() == MIC_DEV_NONE) return !on;
+  if (mic_hw_kind() == MIC_DEV_NONE) return true;     // nothing to hold: a USB microphone's stream opens with each session
   if (on == s_held) return true;
   if (on && !s_asleep && !mic_hw_hold(true)) return false;
   s_held = on;
@@ -208,16 +224,103 @@ static void ring_free(void) {
   if (ring) heap_caps_free(ring);
 }
 
+// A USB microphone that arrives (a registration this has not seen) becomes
+// the input sessions take, and the input chosen before it came is kept; when
+// it goes, that input is taken again. Run by the engine's own calls.
+static void usb_track(void) {
+  const bool     present = usbmic_present();
+  const uint32_t seq     = usbmic_seq();
+  const uint8_t  board   = mic_hw_inputs();
+  if (present && (!s_usb_seen || seq != s_usb_seq)) {
+    if (!s_usb_seen) s_input_before = s_input;
+    s_input = (uint8_t)(board + 1);
+  } else if (!present && s_usb_seen && s_input > board) {
+    s_input = (s_input_before >= 1 && s_input_before <= board) ? s_input_before : 1;
+  }
+  s_usb_seen = present;
+  s_usb_seq  = seq;
+}
+
+// The USB microphone is the input sessions take now.
+static bool usb_selected(void) {
+  return usbmic_present() && s_input == (uint8_t)(mic_hw_inputs() + 1);
+}
+
+// usb_task: n samples of the USB microphone's stream. The socket calls this
+// only while the session's stream is open, which is inside the session: the
+// ring is there.
+static void usb_sink(const int16_t* samples, uint32_t n) {
+  int16_t* ring = s_ring;
+  if (!ring) return;
+  uint32_t       head = s_head;
+  const uint32_t tail = s_tail;
+  int32_t        peak = s_peak;
+  for (uint32_t i = 0; i < n; i++) {
+    const int16_t s = samples[i];
+    const int32_t a = s < 0 ? -(int32_t)s : s;
+    if (a > s_sess_peak[0]) s_sess_peak[0] = a;
+    s_sess_sq[0] += (uint32_t)(a * a);             // <= 2^30
+    s_sess_n++;
+    if (a > peak) peak = a;
+    if (head - tail >= MIC_RING_SAMPLES) { s_dropped = s_dropped + 1; continue; }
+    ring[head % MIC_RING_SAMPLES] = s;
+    head++;
+  }
+  if (peak > 32767) peak = 32767;
+  s_peak = (int16_t)peak;
+  s_head = head;
+}
+
+// usb_task: n samples the USB microphone's stream lost. Silence goes into
+// their place, as far as the ring has room, and all n count as dropped.
+static void usb_gap(uint32_t n) {
+  int16_t* ring = s_ring;
+  if (!ring) return;
+  uint32_t       head = s_head;
+  const uint32_t tail = s_tail;
+  for (uint32_t i = 0; i < n && head - tail < MIC_RING_SAMPLES; i++) {
+    ring[head % MIC_RING_SAMPLES] = 0;
+    head++;
+  }
+  s_dropped = s_dropped + n;
+  s_gap     = s_gap + n;
+  s_head    = head;
+}
+
+// The rest of mic_capture_start for a session on the USB microphone: its
+// stream writes the ring (usb_sink) until mic_capture_stop.
+static bool usb_start(void) {
+  s_n_inputs = 1;                                  // the session's levels are the microphone's
+  sound_suspend();                                 // playback muted for the session, as on every input
+  s_usb_session = true;
+  if (!usbmic_open(usb_sink, usb_gap)) {
+    s_usb_session = false;
+    sound_resume();
+    ring_free();
+    SLog.println("[MIC] FAIL: the USB microphone's stream did not start (the USB log says why)");
+    return false;
+  }
+  s_running = true;
+  SLog.printf("[MIC] capture on: %u Hz mono s16 from the USB microphone, input %u of %u, ring %u samples\n",
+              (unsigned)MIC_RATE_HZ, (unsigned)s_input, (unsigned)(mic_hw_inputs() + 1),
+              (unsigned)MIC_RING_SAMPLES);
+  return true;
+}
+
 bool mic_capture_start(void) {
   if (s_running) return true;
-  if (mic_hw_kind() == MIC_DEV_NONE) {
-    SLog.println("[MIC] no microphone on this board");
+  usb_track();
+  const bool usb = usb_selected();
+  if (!usb && mic_hw_kind() == MIC_DEV_NONE) {
+    SLog.println("[MIC] no microphone: none on this board, and no USB microphone attached");
     return false;
   }
   if (!ring_alloc()) return false;
-  s_head = 0; s_tail = 0; s_peak = 0; s_dropped = 0; s_stop_req = false;
+  s_head = 0; s_tail = 0; s_peak = 0; s_dropped = 0; s_gap = 0; s_stop_req = false;
+  s_was_read = false;
   s_sess_n = 0;
   for (uint8_t k = 0; k < MIC_MAX_INPUTS; k++) { s_sess_sq[k] = 0; s_sess_peak[k] = 0; }
+  if (usb) return usb_start();
   s_n_inputs = mic_hw_inputs();
   if (s_n_inputs < 1 || s_n_inputs > MIC_MAX_INPUTS || s_input > s_n_inputs) {
     SLog.printf("[MIC] FAIL: input %u of %u (the engine takes 1..%u inputs)\n",
@@ -251,19 +354,27 @@ bool mic_capture_start(void) {
 
 void mic_capture_stop(void) {
   if (!s_running) return;
-  s_stop_req = true;
-  // The reader leaves its session within one i2s_read timeout (then parks,
-  // or ends when not reserved); the port is torn down only after that.
-  for (int i = 0; i < 100 && s_go; i++) vTaskDelay(pdMS_TO_TICKS(10));
-  if (s_go) SLog.println("[MIC] reader task did not stop within 1 s");
-  if (!s_reserved) {
-    for (int i = 0; i < 100 && s_task; i++) vTaskDelay(pdMS_TO_TICKS(10));
-    if (s_task) SLog.println("[MIC] reader task did not end within 1 s");
+  const bool usb = s_usb_session;
+  if (usb) {
+    usbmic_close();                                // no usb_sink or usb_gap call after it returns
+    s_usb_session = false;
+    s_running = false;
+    sound_resume();
+  } else {
+    s_stop_req = true;
+    // The reader leaves its session within one i2s_read timeout (then parks,
+    // or ends when not reserved); the port is torn down only after that.
+    for (int i = 0; i < 100 && s_go; i++) vTaskDelay(pdMS_TO_TICKS(10));
+    if (s_go) SLog.println("[MIC] reader task did not stop within 1 s");
+    if (!s_reserved) {
+      for (int i = 0; i < 100 && s_task; i++) vTaskDelay(pdMS_TO_TICKS(10));
+      if (s_task) SLog.println("[MIC] reader task did not end within 1 s");
+    }
+    s_running = false;
+    mic_hw_stop();
+    sound_resume();
+    if (s_go) SLog.println("[MIC] ring kept: the reader task has not left the session");
   }
-  s_running = false;
-  mic_hw_stop();
-  sound_resume();
-  if (s_go) SLog.println("[MIC] ring kept: the reader task has not left the session");
   ring_free();
   uint32_t n = s_sess_n;
   char     lv[200];
@@ -271,17 +382,28 @@ void mic_capture_stop(void) {
   lv[0] = 0;
   for (uint8_t k = 0; k < s_n_inputs && len < sizeof(lv); k++) {
     long rms = n ? (long)(sqrt((double)s_sess_sq[k] / n) + 0.5) : 0;
-    len += (size_t)snprintf(lv + len, sizeof(lv) - len, "%sinput %u RMS %ld peak %ld",
-                            k ? ", " : "", (unsigned)(k + 1), rms, (long)s_sess_peak[k]);
+    if (usb) {
+      len += (size_t)snprintf(lv + len, sizeof(lv) - len, "USB microphone RMS %ld peak %ld",
+                              rms, (long)s_sess_peak[k]);
+    } else {
+      len += (size_t)snprintf(lv + len, sizeof(lv) - len, "%sinput %u RMS %ld peak %ld",
+                              k ? ", " : "", (unsigned)(k + 1), rms, (long)s_sess_peak[k]);
+    }
   }
-  SLog.printf("[MIC] capture off: %lu samples captured, %lu dropped; over %lu frames: %s\n",
-              (unsigned long)s_head, (unsigned long)s_dropped, (unsigned long)n, lv);
+  if (usb) {
+    SLog.printf("[MIC] capture off: %lu samples captured, %lu dropped (%lu of them silence for the stream's gaps); over %lu frames: %s\n",
+                (unsigned long)s_head, (unsigned long)s_dropped, (unsigned long)s_gap, (unsigned long)n, lv);
+  } else {
+    SLog.printf("[MIC] capture off: %lu samples captured, %lu dropped; over %lu frames: %s\n",
+                (unsigned long)s_head, (unsigned long)s_dropped, (unsigned long)n, lv);
+  }
 }
 
 bool mic_capture_running(void) { return s_running; }
 
 size_t mic_capture_read(int16_t* out, size_t max_samples) {
   if (!s_ring_lock) return 0;
+  s_was_read = true;
   size_t n = 0;
   xSemaphoreTake(s_ring_lock, portMAX_DELAY);
   if (s_ring) {
@@ -304,10 +426,46 @@ int16_t mic_capture_peak(void) {
 
 uint32_t mic_capture_dropped(void) { return s_dropped; }
 
+uint8_t mic_capture_inputs(void) {
+  usb_track();
+  return (uint8_t)(mic_hw_inputs() + (usbmic_present() ? 1 : 0));
+}
+
+uint8_t mic_capture_usb_input(void) {
+  usb_track();
+  return usbmic_present() ? (uint8_t)(mic_hw_inputs() + 1) : 0;
+}
+
+bool mic_capture_available(void) {
+  return mic_hw_kind() != MIC_DEV_NONE || usbmic_present();
+}
+
 bool mic_capture_set_input(uint8_t n) {
-  if (n < 1 || n > mic_hw_inputs()) return false;
+  if (n < 1 || n > mic_capture_inputs()) return false;   // mic_capture_inputs runs usb_track
   s_input = n;
   return true;
 }
 
-uint8_t mic_capture_input(void) { return s_input; }
+uint8_t mic_capture_input(void) {
+  usb_track();
+  return s_input;
+}
+
+int mic_capture_set_gain(uint8_t step) {
+  usb_track();
+  const bool usb = s_running ? s_usb_session : usb_selected();
+  if (usb) return usbmic_set_gain(step);
+  if (mic_hw_kind() == MIC_DEV_NONE) return -1;
+  return mic_hw_set_gain_step(step);
+}
+
+const char* mic_capture_lost(void) {
+  return (s_running && s_usb_session) ? usbmic_lost() : NULL;
+}
+
+bool mic_capture_was_read(void) { return s_running && s_was_read; }
+
+size_t mic_capture_pending(void) {
+  if (!s_running || !s_ring) return 0;
+  return (size_t)(s_head - s_tail);
+}

@@ -39,6 +39,25 @@ void mic_lua_close_session(const char* reason) {
   session_close(reason);
 }
 
+// Why the firmware ended the last session itself (its USB microphone went or
+// its stream failed): _mic_owner's second value until a session opens or the
+// app closes one.
+static char s_lost_why[72] = "";
+
+// A session whose USB microphone gives no more audio ends here, on the Lua
+// side, at the next call that reads the session: the owner is cleared as for
+// any close. A session an app reads (_mic_read, or a plugin's reads) ends
+// once the ring is empty, so the reader gets every sample captured before.
+static void close_if_lost(void) {
+  if (!s_owner[0]) return;
+  const char* why = mic_capture_lost();
+  if (!why) return;
+  if (mic_capture_was_read() && mic_capture_pending() > 0) return;
+  strncpy(s_lost_why, why, sizeof(s_lost_why) - 1);
+  s_lost_why[sizeof(s_lost_why) - 1] = 0;
+  session_close(why);
+}
+
 void mic_lua_close_all(const char* reason) {
   session_close(reason);
   if (s_ptt_armed) {
@@ -62,7 +81,7 @@ static int l_mic_open(lua_State* L) {
     lua_pushfstring(L, "in use by %s", s_owner);
     return 2;
   }
-  if (mic_hw_kind() == MIC_DEV_NONE) {
+  if (!mic_capture_available()) {
     lua_pushboolean(L, 0);
     lua_pushstring(L, "no microphone");
     return 2;
@@ -72,6 +91,7 @@ static int l_mic_open(lua_State* L) {
     lua_pushstring(L, "capture start failed (see the log)");
     return 2;
   }
+  s_lost_why[0] = 0;
   strncpy(s_owner, name, sizeof(s_owner) - 1);
   s_owner[sizeof(s_owner) - 1] = 0;
   lua_pushboolean(L, 1);
@@ -82,6 +102,7 @@ static int l_mic_open(lua_State* L) {
 // alignment promise and the samples are 16-bit.
 static int l_mic_read(lua_State* L) {
   size_t max_bytes = (size_t)luaL_optinteger(L, 1, 4096);
+  close_if_lost();
   if (!mic_capture_running()) { lua_pushnil(L); return 1; }
   size_t max_samples = max_bytes / 2;
   if (max_samples == 0) max_samples = 1;
@@ -109,6 +130,7 @@ static int l_mic_read(lua_State* L) {
 }
 
 static int l_mic_level(lua_State* L) {
+  close_if_lost();
   lua_pushinteger(L, mic_capture_running() ? mic_capture_peak() : 0);
   lua_pushinteger(L, (lua_Integer)mic_capture_dropped());
   return 2;
@@ -118,21 +140,23 @@ static int l_mic_set_gain(lua_State* L) {
   lua_Integer step = luaL_checkinteger(L, 1);
   if (step < 0) step = 0;
   if (step > 7) step = 7;
-  int r = mic_hw_set_gain_step((uint8_t)step);
+  int r = mic_capture_set_gain((uint8_t)step);
   if (r < 0) lua_pushnil(L); else lua_pushinteger(L, r);
   return 1;
 }
 
 static int l_mic_input(lua_State* L) {
-  uint8_t count = mic_hw_inputs();
+  uint8_t count = mic_capture_inputs();
+  uint8_t usb   = mic_capture_usb_input();
   lua_pushinteger(L, count ? mic_capture_input() : 0);
   lua_pushinteger(L, count);
-  return 2;
+  if (usb) lua_pushinteger(L, usb); else lua_pushnil(L);
+  return 3;
 }
 
 static int l_mic_set_input(lua_State* L) {
   lua_Integer n = luaL_checkinteger(L, 1);
-  if (n < 1 || n > (lua_Integer)mic_hw_inputs() || !mic_capture_set_input((uint8_t)n)) {
+  if (n < 1 || n > (lua_Integer)mic_capture_inputs() || !mic_capture_set_input((uint8_t)n)) {
     lua_pushnil(L);
     return 1;
   }
@@ -145,7 +169,7 @@ static int l_mic_set_input(lua_State* L) {
 static int l_mic_hold(lua_State* L) {
   const char* name = luaL_checkstring(L, 1);
   bool on = lua_toboolean(L, 2);
-  if (on && mic_hw_kind() == MIC_DEV_NONE) {
+  if (on && !mic_capture_available()) {
     lua_pushboolean(L, 0);
     lua_pushstring(L, "no microphone");
     return 2;
@@ -180,12 +204,22 @@ static int l_mic_hold(lua_State* L) {
 static int l_mic_close(lua_State* L) {
   (void)L;
   session_close("closed by the app");
+  s_lost_why[0] = 0;
   return 0;
 }
 
+// The owner; without one, nil and, when the firmware ended the last session
+// itself (a USB microphone went or its stream failed), why.
 static int l_mic_owner(lua_State* L) {
-  if (s_owner[0]) lua_pushstring(L, s_owner); else lua_pushnil(L);
-  return 1;
+  close_if_lost();
+  if (s_owner[0]) {
+    lua_pushstring(L, s_owner);
+    return 1;
+  }
+  lua_pushnil(L);
+  if (!s_lost_why[0]) return 1;
+  lua_pushstring(L, s_lost_why);
+  return 2;
 }
 
 static int l_mic_ptt(lua_State* L) {
@@ -196,7 +230,7 @@ static int l_mic_ptt(lua_State* L) {
 static int l_mic_ptt_arm(lua_State* L) {
   bool on = lua_toboolean(L, 1);
   if (on == s_ptt_armed) { lua_pushboolean(L, 1); return 1; }
-  if (mic_hw_kind() == MIC_DEV_NONE) {
+  if (!mic_capture_available()) {
     lua_pushboolean(L, 0);
     lua_pushstring(L, "no microphone");
     return 2;

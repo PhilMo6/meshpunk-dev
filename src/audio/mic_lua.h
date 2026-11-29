@@ -4,10 +4,14 @@
 //   _mic_open(owner_name) -> ok, err   one owner at a time; err names the holder
 //   _mic_read(max_bytes) -> string|nil little-endian s16 mono at 16 kHz; nil = ring empty
 //   _mic_level() -> peak, dropped       |sample| peak since the previous call, ring overflow count
-//   _mic_set_gain(step) -> step|nil     0..7, 6 dB per step
-//   _mic_input() -> n, count            the input sessions take (1..count) and how many
-//                                       there are to choose from: 2 on the T-Deck, 1 on the
-//                                       other boards with a microphone, 0 (n 0) without one
+//   _mic_set_gain(step) -> step|nil     0..7, 6 dB per step on a board's microphone; on a USB
+//                                       microphone the steps spread over its own volume
+//                                       control (nil: it has none)
+//   _mic_input() -> n, count, usb       the input sessions take (1..count), how many there
+//                                       are to choose from (2 on the T-Deck, 1 on the other
+//                                       boards with a microphone, 0 (n 0) without one; one
+//                                       more while a USB microphone is attached), and the
+//                                       USB microphone's input number (nil without one)
 //   _mic_set_input(n) -> n|nil          from the next session on, until reboot, for every
 //                                       app; nil out of range
 //   _mic_hold(owner, on) -> ok, err     an app that records holds the microphone while it
@@ -20,7 +24,10 @@
 //                                       takes the hardware down and the wake brings it
 //                                       back; Lua teardown releases every hold
 //   _mic_close()
-//   _mic_owner() -> name|nil
+//   _mic_owner() -> name|nil, why       why (FW_API 17): when the firmware ended the last
+//                                       session itself because its USB microphone went or
+//                                       its stream failed, the reason (until a session
+//                                       opens or the app calls _mic_close)
 //   _mic_ptt() -> held                  the mic key (T-Deck) / Record key (P4 keyboard) is down
 //                                       while push-to-talk is armed or a session is open
 //   _mic_ptt_arm(on) -> ok, err         arm push-to-talk without a session: the capture
@@ -33,6 +40,15 @@
 // Playback is suspended for the whole session (mic_dev.h). Lua teardown
 // closes the session and disarms push-to-talk; standby and _mic_close()
 // close only the session, so push-to-talk stays armed through standby.
+//
+// A USB microphone (FW_API 17, mic_dev.h) is an input while it is attached,
+// and the one sessions take from when it arrives until it goes. "No
+// microphone" means none on the board and no USB microphone attached. A
+// session on a USB microphone that goes, or whose stream fails, is closed at
+// the next _mic_read, _mic_level or _mic_owner, which then answer as after
+// any close (_mic_owner with the reason); a session that is being read
+// (_mic_read) is closed once its ring is empty, so the reader gets every
+// sample captured before.
 
 #pragma once
 

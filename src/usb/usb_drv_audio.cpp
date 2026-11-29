@@ -225,8 +225,9 @@ static void fill_xfer(usb_transfer_t* t) {
 
 static void iso_xfer_cb(usb_transfer_t* t) {
     // Stop resubmitting while a flash write is pending so the transfers drain
-    // to zero in-flight before the cache stall.
-    if (s_stream_on && !usbcore_flash_pause_req()
+    // to zero in-flight before the cache stall, and while a USB microphone's
+    // stream holds playback (usbcore_audio_held; aud_resume restarts it).
+    if (s_stream_on && !usbcore_flash_pause_req() && !usbcore_audio_held()
                     && t->status != USB_TRANSFER_STATUS_NO_DEVICE
                     && t->status != USB_TRANSFER_STATUS_CANCELED) {
         fill_xfer(t);
@@ -270,7 +271,12 @@ static void audio_stream_stop(bool dev_present) {
 
 // Returns true when the stream is up (registry `running`); false = retry on
 // a later pass (the monolith's audio never invalidated its profile on a
-// transient claim/alloc failure, so neither do we).
+// transient claim/alloc failure, so neither do we). A claim the host
+// refuses with ESP_ERR_NOT_SUPPORTED (no host channel left, a packet larger
+// than the FIFO takes, or the T-Display P4's split mode, which serves no
+// isochronous pipe) is refused again on every pass: the profile is dropped,
+// so want() turns false and the core takes it as the driver giving up on
+// the device.
 static bool audio_stream_start() {
     if (!usbcore_dev() || !s_prof.valid) return false;
     int ch = s_prof.channels ? s_prof.channels : 2;
@@ -284,6 +290,10 @@ static bool audio_stream_start() {
                                              s_prof.ifnum, s_prof.alt);
     if (err != ESP_OK) {
         ulog("claim IF%u alt%u failed: %s", s_prof.ifnum, s_prof.alt, esp_err_to_name(err));
+        if (err == ESP_ERR_NOT_SUPPORTED) {
+            s_prof.valid = false;
+            ulog("Audio: the host refuses this stream; the audio driver gives up on the device.");
+        }
         return false;
     }
     if (!usbcore_ctrl_req(0x01, 11 /*SET_INTERFACE*/, s_prof.alt, s_prof.ifnum, NULL, 0))
@@ -482,7 +492,7 @@ static void aud_stop(const UsbHostApi*, bool present)  { audio_stream_stop(prese
 static int  aud_busy(void)                             { return s_xf_busy; }
 
 static void aud_resume(void) {
-    if (s_stream_on) resume_iso();
+    if (s_stream_on && !usbcore_audio_held()) resume_iso();
 }
 
 static void aud_status(char* out, uint32_t n) {

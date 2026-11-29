@@ -59,7 +59,7 @@ your hardware.
 - DOS emulator! A full 386 PC with VGA, Adlib, Sound Blaster and a PS/2 mouse, running real DOS from .img disk images — or point it at a folder of games on your SD card and it becomes a writable C: drive. No disks yet? The app's **Download DOS** button fetches ready-made FreeDOS boot disks straight to the device over WiFi. The trackball works as a mouse (with a DOS mouse driver loaded) or as arrow keys.
 - MP3 music player with a tag-based library, playlists, and auto-organizing by artist/album
 - Background apps — music keeps playing while you use the rest of the device
-- USB host support (Tools > USB Host): plug devices in — a USB-C audio adapter (routes all device audio), a gamepad (map it to controls for any game via the Games > Gamepad app), a mouse (moves focus, click selects), a keyboard, a thumb drive (browsable as the `U:` drive) or a webcam (photos with the Camera app, QR codes with the QR Scanner app) — several at once through a USB hub. Gamepad, mouse, link-cable and webcam drivers are downloads from the App Library: an app that needs one brings it, and Tools > USB Host offers the driver of an accessory that has none. **Whether the device powers the accessory depends on the board — see [USB accessories](#usb-accessories).**
+- USB host support (Tools > USB Host): plug devices in — a USB-C audio adapter (routes all device audio), a gamepad (map it to controls for any game via the Games > Gamepad app), a mouse (moves focus, click selects), a keyboard, a thumb drive (browsable as the `U:` drive), a webcam (photos with the Camera app, QR codes with the QR Scanner app) or a microphone (for Recorder, Voice to Text and Sentry) — several at once through a USB hub. Gamepad, mouse, link-cable, webcam and microphone drivers are downloads from the App Library: an app that needs one brings it, and Tools > USB Host offers the driver of an accessory that has none. **Whether the device powers the accessory depends on the board — see [USB accessories](#usb-accessories).**
 - Themes! make Meshpunk look the way you want. 15 themes are included!
 - File manager (Tools > Files) for both internal flash and SD
 - App Library — browse and install apps and themes straight from GitHub over WiFi, and update the ones you already have, no reflash needed
@@ -368,7 +368,7 @@ For full function, the keyboard MCU can be reflashed with [LilyGo's keyboard fir
 
 ### USB accessories
 
-The device can act as a USB host (Tools → USB Host → **Start**), so you can attach an audio adapter, keyboard, mouse, gamepad, thumb drive or webcam, several at once through a USB hub. Press **Stop** when finished — host mode runs background tasks the whole time it is on.
+The device can act as a USB host (Tools → USB Host → **Start**), so you can attach an audio adapter, microphone, keyboard, mouse, gamepad, thumb drive or webcam, several at once through a USB hub. Press **Stop** when finished — host mode runs background tasks the whole time it is on.
 
 Power depends on the board:
 
@@ -383,7 +383,7 @@ Power depends on the board:
 | Keyboard, mouse, gamepad, thumb drive | **USB-C OTG splitter Y-cable with PD** — USB-C plug into the device, USB-A socket for the accessory, second USB-C socket for a charger or power bank | Search for "USB-C OTG splitter" + "PD". Common ones do 100W charging and USB 2.0 at up to 480 Mbps, no drivers. **Plug the charger in as well as the accessory** — a plain OTG adapter with no power input does nothing |
 | Headphones or speakers | **USB-C to 3.5mm adapter with its own USB-C charging port** — sold as a 2-in-1 audio-and-charge adapter, typically PD 60W | Has a DAC and enumerates as a USB audio device. Carries no data, which does not matter for audio. **Does not need the OTG Y-cable** — it brings its own charging port |
 
-An accessory with its own power supply or battery works without any adapter.
+An accessory with its own power supply or battery works without any adapter. So does a powered USB hub that also feeds power back into the device through its USB-C plug (some do, some do not): on the T-Deck such a hub needs no adapter.
 
 **USB hubs** work: several accessories at once, one line each in Tools → USB Host with the driver serving it. Use a hub with its own power supply — a hub that loses power drops every device on it. Each driver serves one device at a time, so a second keyboard or gamepad gets no driver; if an accessory carries more than one kind, such as a gamepad dongle with a keyboard part, plug the keyboard in first.
 
@@ -392,7 +392,9 @@ An accessory with its own power supply or battery works without any adapter.
 
 **Webcams** work with the Camera app (photos) and the QR Scanner app (QR codes), through the webcam driver. The T-Display P4, which has a camera of its own, comes with the two apps and the driver installed. The ESP32-S3 boards have no camera, so there all three are downloads: installing either app from the App Library (Tools) brings the driver with it. A webcam needs the MJPEG format, which nearly every webcam has. On the ESP32-S3 boards a webcam offers only its smaller picture sizes (for example up to 800x600), some webcams send only uncompressed pictures there and cannot be used, plugging one in restarts host mode once, and a webcam and an audio adapter do not work at the same time.
 
-**Drivers.** The keyboard, audio adapter and thumb drive drivers are part of the firmware. The gamepad, mouse, link cable and webcam drivers are downloads from the App Library: an app that needs one installs it along with the app, and when an accessory is plugged in whose driver is missing, Tools → USB Host shows an **Install driver** button (WiFi must be on); after the install the accessory works without being plugged in again.
+**USB microphones** — a desk microphone, a headset's or a webcam's (USB Audio 1.0, 16-bit) — work with Recorder, Voice to Text and Sentry, through the microphone driver. While one is attached it is the microphone those apps use; unplugged, they go back to the one chosen before. While it records, a USB audio adapter's sound on the same device pauses and comes back afterwards. On the T-Display P4 plug it straight into the USB-A socket: behind a high-speed hub it cannot stream. A microphone with its own mute button records silence while muted (on many, a blinking light means muted).
+
+**Drivers.** The keyboard, audio adapter and thumb drive drivers are part of the firmware. The gamepad, mouse, link cable, webcam and microphone drivers are downloads from the App Library: an app that needs one installs it along with the app, and when an accessory is plugged in whose driver is missing, Tools → USB Host shows an **Install driver** button (WiFi must be on); after the install the accessory works without being plugged in again.
 
 ### USB drive mode
 

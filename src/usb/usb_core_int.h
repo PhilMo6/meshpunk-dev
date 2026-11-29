@@ -19,6 +19,10 @@ usb_host_client_handle_t usbcore_client(void);
 usb_device_handle_t      usbcore_dev(void);
 const UsbHostApi*        usbcore_api(void);
 bool usbcore_flash_pause_req(void);
+// True while a USB microphone's stream is open: the audio driver submits no
+// playback transfer (usb_core.cpp, audio_hold) and leaves its interface as
+// it is; the core resumes it (its resume hook) when the stream closes.
+bool usbcore_audio_held(void);
 
 // EP0 control request — usb_task context ONLY (self-pumps both event
 // handlers). Drivers off usb_task use api->control instead.

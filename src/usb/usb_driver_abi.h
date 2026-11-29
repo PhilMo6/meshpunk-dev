@@ -99,6 +99,23 @@ typedef struct {
     void (*close)(void);
 } UsbCamOps;
 
+// Microphone socket: a microphone driver registers these operations; the
+// firmware's capture engine (src/audio/mic_capture.cpp, through
+// src/usb_mic.h) opens one stream at a time through them. One binding at a
+// time. open() starts the microphone's stream, close() stops it, and
+// set_gain() sets the gain step 0..7 and returns the step applied, -1 when
+// the microphone has no gain control; the core calls all three in usb_task.
+// While a stream is open the driver hands its audio over through mic_push
+// at USB_MIC_RATE_HZ, mono, signed 16-bit: converting from the microphone's
+// own rate and channels is the driver's.
+#define USB_MIC_RATE_HZ 16000
+
+typedef struct {
+    bool (*open)(void);
+    void (*close)(void);
+    int  (*set_gain)(uint8_t step);
+} UsbMicOps;
+
 // Host services passed to every driver call. All function pointers valid
 // for the lifetime of the USB session; descriptor pointers valid from
 // probe until the stop(dev_present=false)/detach that follows DEV_GONE.
@@ -243,6 +260,12 @@ typedef struct UsbHostApi {
     // device. Each of its transfers is `packets` packets of `packet_bytes`
     // bytes: the endpoint's wMaxPacketSize times its transactions per
     // microframe. Packet i's data starts at pipe_buf(p) + i * packet_bytes.
+    // A transfer spans `packets` times the endpoint's interval, a packet
+    // every 1 << (bInterval - 1) (micro)frames, and may span 61 at most: the
+    // host schedules one descriptor per (micro)frame of it from a list of 64
+    // and keeps 3 as a start margin; iso_submit refuses a longer one. So an
+    // endpoint with bInterval 1 takes up to 61 packets a transfer, one with
+    // bInterval 4 (high speed: every 8 microframes) 7.
     // pipe_close closes it and waits for a transfer in flight to end by
     // itself; pipe_xfer, pipe_submit and pipe_cancel are not for this pipe.
     UsbPipe* (*iso_open)(uint8_t ep_addr, uint16_t packet_bytes, uint8_t packets);
@@ -270,6 +293,22 @@ typedef struct UsbHostApi {
     void     (*cam_unregister)(void);
     uint8_t* (*cam_frame_begin)(uint32_t* cap);
     void     (*cam_frame_end)(uint32_t len, bool ok);
+
+    // ── Microphone socket ───────────────────────────────────────────────────
+    // Present from FW_API 17, on the ESP-IDF 5 firmwares (elsewhere
+    // mic_register returns false). mic_register in start(), mic_unregister
+    // in stop(). mic_push(): n samples of the open stream. mic_gap(): n
+    // samples the stream lost (its transfers stopped around a guarded flash
+    // write), which the capture engine replaces with silence and counts as
+    // dropped. mic_lost(): the open stream has stopped for good (a transfer
+    // ended in an error, or one was not taken back): the session using it
+    // ends with that reason. All three in usb_task, from the registered
+    // driver; while no stream is open they are dropped.
+    bool     (*mic_register)(const UsbMicOps* ops);
+    void     (*mic_unregister)(void);
+    void     (*mic_push)(const int16_t* samples, uint32_t n);
+    void     (*mic_gap)(uint32_t n);
+    void     (*mic_lost)(void);
 } UsbHostApi;
 
 // A class driver. Built-ins register this via the core; modules export it

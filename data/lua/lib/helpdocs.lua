@@ -84,7 +84,10 @@ local function dev_snapshot()
         screen_w  = d.screen_w or 0,
         screen_h  = d.screen_h or 0,
         usb_power = d.usb_power or false, -- host mode powers the accessory (FW_API 15)
-        mic       = d.mic ~= nil,         -- the board has a microphone (FW_API 16)
+        mic       = d.mic ~= nil,         -- the board has a microphone (FW_API 16); on a board
+                                          --   without one, a build that takes USB ones (FW_API 17)
+        mic_kind  = d.mic,                -- its chip's name, or "usb": none on the board (FW_API 17)
+        usb_mic   = d.usb_mic == true,    -- the firmware takes USB microphones (FW_API 17)
         plugin    = d.plugin ~= nil,      -- the firmware loads plugins (FW_API 17)
         camera    = d.camera,             -- nil = no camera, "usb" = USB cameras only, else the
                                           --   built-in sensor's name (FW_API 16)

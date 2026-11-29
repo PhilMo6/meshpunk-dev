@@ -31,6 +31,7 @@
 #include "usb_driver_abi.h"
 #include "usb_core_int.h"
 #include "../usb_cam.h"             // the camera socket's consumer side
+#include "../usb_mic.h"             // the microphone socket's consumer side
 
 #include <Arduino.h>
 #include <usb/usb_host.h>
@@ -242,6 +243,10 @@ struct UsbDev {
     UsbIface                 ifs[USB_DEV_IFACES];
     uint8_t                  nifs;
     uint32_t                 video_in_max;   // largest isochronous IN packet of a video interface
+    // Isochronous endpoints whose pipe a transfer error has halted in the
+    // host library (iso_ep_bit): core_pipe_close flushes the transfers that
+    // wait behind the error.
+    uint32_t                 iso_halted;
     // The drivers that gave up on this device (driver_gave_up), by the first
     // 11 characters of their names: none of them is offered it again while
     // it stays attached.
@@ -841,6 +846,8 @@ struct UsbPipe {
     bool              closing;        // core_pipe_close runs: no new submit
     bool              given_up;       // core_pipe_close returned with the transfer in flight: its completion frees the pipe
     uint8_t           iso_packets;    // an isochronous pipe: packets a transfer (mps = bytes a packet); else 0
+    bool              iso_err_said;   // an isochronous transfer's error status was logged (once a pipe)
+    bool              iso_sub_said;   // a refused isochronous submit was logged (once a pipe)
     void (*acb)(UsbPipe*, UsbXferResult, uint32_t, void*);
     void (*icb)(UsbPipe*, UsbXferResult, void*);   // isochronous completion
     void* actx;
@@ -855,6 +862,26 @@ static UsbXferResult map_status(usb_transfer_status_t st) {
         case USB_TRANSFER_STATUS_CANCELED:  return USB_XFER_CANCELED;
         default:                            return USB_XFER_ERROR;
     }
+}
+
+// The host library's transfer status by name, for the log.
+static const char* xfer_status_name(usb_transfer_status_t st) {
+    switch (st) {
+        case USB_TRANSFER_STATUS_COMPLETED: return "completed";
+        case USB_TRANSFER_STATUS_ERROR:     return "error";
+        case USB_TRANSFER_STATUS_TIMED_OUT: return "timed out";
+        case USB_TRANSFER_STATUS_CANCELED:  return "canceled";
+        case USB_TRANSFER_STATUS_STALL:     return "stall";
+        case USB_TRANSFER_STATUS_NO_DEVICE: return "no device";
+        case USB_TRANSFER_STATUS_OVERFLOW:  return "overflow";
+        case USB_TRANSFER_STATUS_SKIPPED:   return "skipped";
+        default:                            return "?";
+    }
+}
+
+// An endpoint address as a bit of UsbDev.iso_halted: its number, + 16 for IN.
+static inline uint32_t iso_ep_bit(uint8_t ep) {
+    return 1u << ((ep & 0x0F) + ((ep & 0x80) ? 16 : 0));
 }
 
 // The pipe's transfer, semaphore and object (no transfer in flight).
@@ -906,8 +933,17 @@ static void core_pipe_close(UsbPipe* p) {
     if (!p) return;
     p->closing = true;
     // An isochronous transfer in flight ends by itself within its packets'
-    // (micro)frames; every other kind is forced to complete.
-    if (p->in_flight && !p->iso_packets) {
+    // (micro)frames, unless a transfer error has halted the endpoint's pipe:
+    // the transfers queued behind it never run, and the flush hands them back
+    // as canceled (on a pipe that runs, the host library refuses the flush).
+    // Every other kind is forced to complete.
+    if (p->in_flight && p->iso_packets) {
+        UsbDev* ud = dev_by_handle(p->dev);
+        if (ud && (ud->iso_halted & iso_ep_bit(p->ep))) {
+            usb_host_endpoint_flush(p->dev, p->ep);
+            ud->iso_halted &= ~iso_ep_bit(p->ep);
+        }
+    } else if (p->in_flight) {
         usb_host_endpoint_halt(p->dev, p->ep);
         usb_host_endpoint_flush(p->dev, p->ep);
     }
@@ -1014,6 +1050,18 @@ static void pipe_iso_cb(usb_transfer_t* t) {
         pipe_free(p);
         return;
     }
+    // A transfer that ended in a channel error has halted the endpoint's
+    // pipe in the host library: a resubmit is refused from here on, and the
+    // transfers queued behind it wait until core_pipe_close flushes them.
+    if (t->status != USB_TRANSFER_STATUS_COMPLETED && t->status != USB_TRANSFER_STATUS_NO_DEVICE &&
+        t->status != USB_TRANSFER_STATUS_CANCELED) {
+        UsbDev* ud = dev_by_handle(p->dev);
+        if (ud) ud->iso_halted |= iso_ep_bit(p->ep);
+        if (!p->iso_err_said) {
+            p->iso_err_said = true;
+            ulog("iso ep %02X: a transfer ended: %s", p->ep, xfer_status_name(t->status));
+        }
+    }
     if (!p->icb) return;
     CallCtx c(slot_index_by_desc(p->owner), dev_by_handle(p->dev));
     p->icb(p, map_status(t->status), p->actx);
@@ -1051,8 +1099,13 @@ static bool core_iso_submit(UsbPipe* p, void (*cb)(UsbPipe*, UsbXferResult, void
     p->xf->callback         = pipe_iso_cb;
     p->xf->context          = p;
     p->in_flight = 1;
-    if (usb_host_transfer_submit(p->xf) != ESP_OK) {
+    const esp_err_t err = usb_host_transfer_submit(p->xf);
+    if (err != ESP_OK) {
         p->in_flight = 0;
+        if (!p->iso_sub_said) {
+            p->iso_sub_said = true;
+            ulog("iso ep %02X: submit refused: %s", p->ep, esp_err_to_name(err));
+        }
         return false;
     }
     s_iso_in_flight = s_iso_in_flight + 1;
@@ -1135,7 +1188,8 @@ static bool core_control_dev(usb_device_handle_t dev, uint8_t bmReqType, uint8_t
         t->context          = NULL;
         s_ctrlx_flag = false;
         xSemaphoreTake(s_ctrlx_sem, 0);
-        if (usb_host_transfer_submit_control(s_client, t) == ESP_OK) {
+        const esp_err_t serr = usb_host_transfer_submit_control(s_client, t);
+        if (serr == ESP_OK) {
             bool done = core_wait(&s_ctrlx_flag, s_ctrlx_sem, 5000);
             if (!done) {
                 portENTER_CRITICAL(&s_ctrlx_lock);
@@ -1146,13 +1200,19 @@ static bool core_control_dev(usb_device_handle_t dev, uint8_t bmReqType, uint8_t
             if (done) {
                 ok = t->status == USB_TRANSFER_STATUS_COMPLETED;
                 if (ok && data && wLength && (bmReqType & 0x80)) memcpy(data, b + 8, wLength);
+                if (!ok)
+                    ulog("ctrl %02X/%u value %04X index %04X: %s", bmReqType, bReq, wValue, wIndex,
+                         xfer_status_name(t->status));
                 usb_host_transfer_free(t);
             } else {
                 ulog("ctrl %02X/%u: no answer in 5 s, given up", bmReqType, bReq);
             }
         } else {
+            ulog("ctrl %02X/%u: submit refused: %s", bmReqType, bReq, esp_err_to_name(serr));
             usb_host_transfer_free(t);
         }
+    } else {
+        ulog("ctrl %02X/%u: no transfer of %u B", bmReqType, bReq, (unsigned)(8 + wLength));
     }
     xSemaphoreGive(s_ctrlx_mutex);
     return ok;
@@ -1585,6 +1645,265 @@ static void     sock_cam_frame_end(uint32_t, bool) {}
 
 #endif
 
+// ── Microphone socket ────────────────────────────────────────────────────────
+// One binding, registered by a microphone driver; the consumer's side is
+// ../usb_mic.h (the capture engine). Open, close and a gain change are the
+// consumer's requests to usb_task (s_mic.req), which calls the driver there
+// and answers; the consumer waits for the answer, as the camera socket's
+// does. While a stream is open the driver's mic_push and mic_gap go to the
+// sink and gap callbacks the consumer gave at the open, in usb_task. A
+// driver that unregisters under an open stream (its microphone was
+// unplugged, or host mode stopped), or reports it lost (mic_lost: a
+// transfer error), leaves it dead: usbmic_lost() says why, and the
+// consumer's usbmic_close ends it.
+//
+// While a microphone's stream is open, the built-in audio driver's playback
+// transfers pause (s_mic_holds_audio; a capture session mutes playback
+// anyway) and go out again when the stream closes. With both streams on the
+// SF-900 (C-Media 0D8C:016C, on the T-Display P4) the capture's transfers
+// ended in an overflow within 100 ms, with the playback at 44.1 and at
+// 48 kHz; with the playback paused the capture runs clean. The pause sends
+// the device nothing: its playback interface keeps its alternate setting.
+static bool s_mic_holds_audio = false;
+
+bool usbcore_audio_held(void) { return s_mic_holds_audio; }
+
+#if ESP_IDF_VERSION_MAJOR >= 5
+
+enum { MIC_REQ_NONE = 0, MIC_REQ_OPEN, MIC_REQ_CLOSE, MIC_REQ_GAIN };
+
+static struct {
+    const UsbMicOps*     ops;        // NULL = no microphone driver registered
+    const UsbDriverDesc* owner;      // the driver that registered
+    volatile bool        open;       // a stream is open: mic_push / mic_gap reach the consumer
+    volatile bool        dead;       // the open stream gives no more audio,
+    const char* volatile why;        //   for this reason (usbmic_lost)
+    UsbMicSink           sink;       // the open stream's consumer callbacks
+    UsbMicGap            gap;
+    uint8_t              gain_step;  // MIC_REQ_GAIN: the step asked for,
+    int                  gain_res;   //   and the step the driver applied (-1: none)
+    volatile uint32_t    seq;        // registrations so far (usbmic_seq)
+    volatile int         req;        // MIC_REQ_*: the consumer's request, usb_task answers
+    bool                 req_ok;
+} s_mic = { NULL, NULL, false, false, NULL, NULL, NULL, 0, -1, 0, MIC_REQ_NONE, false };
+static portMUX_TYPE      s_mic_lock = portMUX_INITIALIZER_UNLOCKED;
+static SemaphoreHandle_t s_mic_done = nullptr;   // usb_task has answered s_mic.req
+static SemaphoreHandle_t s_mic_user = nullptr;   // one consumer call at a time
+
+// The driver call in progress is the registered microphone driver's.
+static bool mic_caller_is_owner(void) {
+    return s_cur_slot >= 0 && s_mic.owner && s_drv[s_cur_slot].d == s_mic.owner;
+}
+
+// usb_task (a driver's start()).
+static bool sock_mic_register(const UsbMicOps* ops) {
+    if (!ops || !ops->open || !ops->close || s_mic.ops || s_cur_slot < 0) return false;
+    portENTER_CRITICAL(&s_mic_lock);
+    s_mic.owner = s_drv[s_cur_slot].d;
+    s_mic.ops   = ops;
+    s_mic.seq   = s_mic.seq + 1;
+    portEXIT_CRITICAL(&s_mic_lock);
+    return true;
+}
+
+// usb_task (the registered driver's stop()).
+static void sock_mic_unregister(void) {
+    if (!mic_caller_is_owner()) return;
+    portENTER_CRITICAL(&s_mic_lock);
+    s_mic.ops   = NULL;
+    s_mic.owner = NULL;
+    if (s_mic.open && !s_mic.dead) {
+        s_mic.why  = "the USB microphone is gone";
+        s_mic.dead = true;
+    }
+    portEXIT_CRITICAL(&s_mic_lock);
+}
+
+// usb_task (the registered driver: its open stream stopped for good).
+static void sock_mic_lost(void) {
+    if (!mic_caller_is_owner() || !s_mic.open || s_mic.dead) return;
+    portENTER_CRITICAL(&s_mic_lock);
+    s_mic.why  = "the USB microphone's stream failed (the USB log says why)";
+    s_mic.dead = true;
+    portEXIT_CRITICAL(&s_mic_lock);
+}
+
+// The built-in audio driver's playback paused (on: its transfers are not
+// resubmitted and have ended when this returns, then 50 ms pass) or resumed
+// (off: its resume hook sends them out again). usb_task.
+static void audio_hold(bool on) {
+    s_mic_holds_audio = on;
+    for (int i = 0; i < s_ndrv; i++) {
+        if (s_drv[i].d != usbaud_desc() || !s_drv[i].running) continue;
+        if (!on) {
+            CallCtx c(i, slot_dev(i));
+            if (s_drv[i].d->resume) s_drv[i].d->resume();
+            continue;
+        }
+        for (int k = 0; k < 100 && usbaud_iso_busy() > 0; k++) {
+            uint32_t f = 0;
+            usb_host_lib_handle_events(0, &f);
+            usb_host_client_handle_events(s_client, pdMS_TO_TICKS(2));
+        }
+        if (usbaud_iso_busy() > 0) ulog("audio: playback transfers still out after 200 ms");
+        // Then 50 ms pass before the microphone's first request (with them,
+        // the SF-900's microphone opened 40 times in 40 on the T-Deck).
+        for (uint32_t t0 = millis(); millis() - t0 < 50; ) {
+            uint32_t f = 0;
+            usb_host_lib_handle_events(0, &f);
+            usb_host_client_handle_events(s_client, pdMS_TO_TICKS(2));
+        }
+    }
+}
+
+// usb_task (the registered driver's transfer callbacks).
+static void sock_mic_push(const int16_t* samples, uint32_t n) {
+    if (!samples || n == 0 || !s_mic.open || s_mic.dead || !mic_caller_is_owner()) return;
+    s_mic.sink(samples, n);
+}
+
+static void sock_mic_gap(uint32_t n) {
+    if (n == 0 || !s_mic.open || s_mic.dead || !mic_caller_is_owner()) return;
+    s_mic.gap(n);
+}
+
+// usb_task, every loop pass and once after the host library is released:
+// the consumer's pending request.
+static void mic_service(void) {
+    const int req = s_mic.req;
+    if (req == MIC_REQ_NONE) return;
+    bool ok = false;
+    const UsbMicOps* ops = s_mic.ops;
+    const int slot = ops ? slot_index_by_desc(s_mic.owner) : -1;
+    if (req == MIC_REQ_OPEN) {
+        if (ops && slot >= 0 && s_drv[slot].running) {
+            // No stream starts under a guarded flash write (as no camera
+            // stream does): the request waits for a later pass.
+            if (flash_guard_holds()) return;
+            audio_hold(true);           // the playback transfers pause first
+            s_mic.why  = NULL;
+            s_mic.dead = false;
+            s_mic.open = true;          // the driver's pushes reach the sink from here on
+            {
+                CallCtx c(slot, slot_dev(slot));
+                ok = ops->open();
+            }
+            if (!ok) {
+                s_mic.open = false;
+                audio_hold(false);
+            }
+        }
+    } else if (req == MIC_REQ_CLOSE) {
+        // A stream that failed (mic_lost) is closed too: the driver tears
+        // its transfers and its interface down. One whose microphone has
+        // gone has been torn down by the driver's stop().
+        if (ops && slot >= 0 && s_mic.open) {
+            CallCtx c(slot, slot_dev(slot));
+            ops->close();
+        }
+        s_mic.open = false;
+        s_mic.dead = false;
+        s_mic.why  = NULL;
+        audio_hold(false);              // the playback transfers go out again
+        ok = true;
+    } else {
+        s_mic.gain_res = -1;
+        if (ops && slot >= 0 && s_drv[slot].running && ops->set_gain) {
+            CallCtx c(slot, slot_dev(slot));
+            s_mic.gain_res = ops->set_gain(s_mic.gain_step);
+        }
+        ok = true;
+    }
+    s_mic.req_ok = ok;
+    s_mic.req    = MIC_REQ_NONE;
+    xSemaphoreGive(s_mic_done);
+}
+
+// The consumer's task: hands `req` to usb_task, wakes it, and waits for its
+// answer (s_mic.req_ok). False when host mode is not running: no usb_task
+// answers, and the request is taken back.
+static bool mic_request(int req) {
+    xSemaphoreTake(s_mic_done, 0);              // an answer nobody waited for
+    s_mic.req_ok = false;
+    s_mic.req    = req;
+    if (s_client) usb_host_client_unblock(s_client);
+    for (;;) {
+        if (xSemaphoreTake(s_mic_done, pdMS_TO_TICKS(50)) == pdTRUE) return true;
+        if (!s_running) {
+            s_mic.req = MIC_REQ_NONE;
+            return false;
+        }
+    }
+}
+
+bool usbmic_supported(void) { return true; }
+
+bool usbmic_present(void) { return s_mic.ops != NULL; }
+
+uint32_t usbmic_seq(void) { return s_mic.seq; }
+
+bool usbmic_open(UsbMicSink sink, UsbMicGap gap) {
+    if (!sink || !gap || !s_mic_user) return false;
+    bool ok = false;
+    xSemaphoreTake(s_mic_user, portMAX_DELAY);
+    if (!s_mic.ops) {
+        ulog("microphone: open refused: no USB microphone");
+    } else if (s_mic.open) {
+        ulog("microphone: open refused: a stream is open");
+    } else {
+        s_mic.sink = sink;
+        s_mic.gap  = gap;
+        ok = mic_request(MIC_REQ_OPEN) && s_mic.req_ok;
+        if (!ok) ulog("microphone: the stream did not start");
+    }
+    xSemaphoreGive(s_mic_user);
+    return ok;
+}
+
+const char* usbmic_lost(void) { return (s_mic.open && s_mic.dead) ? s_mic.why : NULL; }
+
+void usbmic_close(void) {
+    if (!s_mic_user) return;
+    xSemaphoreTake(s_mic_user, portMAX_DELAY);
+    if (s_mic.open && !mic_request(MIC_REQ_CLOSE)) {
+        // Host mode has stopped: its teardown stopped the driver, and no
+        // usb_task pushes any more.
+        s_mic.open = false;
+        s_mic.dead = false;
+    }
+    xSemaphoreGive(s_mic_user);
+}
+
+int usbmic_set_gain(uint8_t step) {
+    if (!s_mic_user) return -1;
+    int r = -1;
+    xSemaphoreTake(s_mic_user, portMAX_DELAY);
+    if (s_mic.ops) {
+        s_mic.gain_step = step;
+        if (mic_request(MIC_REQ_GAIN)) r = s_mic.gain_res;
+    }
+    xSemaphoreGive(s_mic_user);
+    return r;
+}
+
+#else   // ESP-IDF 4.4 (the S3 boards' Arduino 2 firmware): no microphone socket
+
+static bool sock_mic_register(const UsbMicOps*) { return false; }
+static void sock_mic_unregister(void) {}
+static void sock_mic_push(const int16_t*, uint32_t) {}
+static void sock_mic_gap(uint32_t) {}
+static void sock_mic_lost(void) {}
+
+bool        usbmic_supported(void)              { return false; }
+bool        usbmic_present(void)                { return false; }
+uint32_t    usbmic_seq(void)                    { return 0; }
+bool        usbmic_open(UsbMicSink, UsbMicGap)  { return false; }
+const char* usbmic_lost(void)                   { return NULL; }
+void        usbmic_close(void)                  {}
+int         usbmic_set_gain(uint8_t)            { return -1; }
+
+#endif
+
 // ── Misc api glue ────────────────────────────────────────────────────────────
 
 // The calling driver's device (usb_task).
@@ -1852,6 +2171,11 @@ static const UsbHostApi s_api = {
     &sock_cam_unregister,
     &sock_cam_frame_begin,
     &sock_cam_frame_end,
+    &sock_mic_register,
+    &sock_mic_unregister,
+    &sock_mic_push,
+    &sock_mic_gap,
+    &sock_mic_lost,
 };
 
 const UsbHostApi* usbcore_api(void) { return &s_api; }
@@ -1925,13 +2249,17 @@ static void describe_device(UsbDev* ud, uint8_t addr) {
 #if CONFIG_IDF_TARGET_ESP32P4
     bool needs_split = true;            // unknown counts as needing it: split mode is kept
 #endif
+#if ESP_IDF_VERSION_MAJOR >= 5
+    bool full_speed = false;            // the device runs at full speed (the walk below)
+#endif
     usb_device_info_t info;
     if (usb_host_device_info(dev, &info) == ESP_OK) {
         char mfg[32];
         str_desc_ascii(info.str_desc_manufacturer, mfg, sizeof(mfg));
         str_desc_ascii(info.str_desc_product, ud->info.product, sizeof(ud->info.product));
 #if ESP_IDF_VERSION_MAJOR >= 5
-        ud->port = info.parent.dev_hdl ? info.parent.port_num : 0;
+        ud->port   = info.parent.dev_hdl ? info.parent.port_num : 0;
+        full_speed = info.speed == USB_SPEED_FULL;
 #endif
 #if CONFIG_IDF_TARGET_ESP32P4
         // Split transactions serve a full/low-speed device behind a hub.
@@ -1994,6 +2322,9 @@ static void describe_device(UsbDev* ud, uint8_t addr) {
     IfTriple triples[DYN_MAX_TRIPLES];
     int ntriples = 0;
     uint8_t  walk_class = 0;                    // class of the interface the walk is in
+#if ESP_IDF_VERSION_MAJOR >= 5
+    uint8_t  walk_sub   = 0, walk_proto = 0;    //   its subclass and protocol
+#endif
     UsbIface* walk_if   = NULL;                 // its entry in ud->ifs, when it got one
     uint16_t hid_len[USB_DEV_IFACES] = {0};     // length of each kept HID interface's report descriptor
     const usb_standard_desc_t* d = (const usb_standard_desc_t*)ud->cfg;
@@ -2011,6 +2342,22 @@ static void describe_device(UsbDev* ud, uint8_t addr) {
                 if (bytes > ud->video_in_max) ud->video_in_max = bytes;
             }
         }
+        // USB Audio 1.0 (4.6.1.1, and 4.6.2.1 for a synch endpoint): at full
+        // speed an AudioStreaming interface's isochronous endpoint has
+        // bInterval 1, a packet every frame. The Brio 101's full-speed
+        // descriptors keep its high-speed value 4, a packet every 8 frames,
+        // each with one millisecond of audio. The host library polls as the
+        // descriptor says, so the cached copy (host RAM; the device never sees
+        // it) gets 1 before any driver claims the interface.
+        if (d->bDescriptorType == USB_B_DESCRIPTOR_TYPE_ENDPOINT && d->bLength >= 7 && full_speed &&
+            walk_class == USB_CLASS_AUDIO && walk_sub == 0x02 && walk_proto == 0x00) {
+            usb_ep_desc_t* e = (usb_ep_desc_t*)d;
+            if (USB_EP_DESC_GET_XFERTYPE(e) == USB_TRANSFER_TYPE_ISOCHRONOUS && e->bInterval != 1) {
+                ulog("audio ep %02X: bInterval %u -> 1 (USB Audio 1.0 at full speed)",
+                     e->bEndpointAddress, e->bInterval);
+                e->bInterval = 1;
+            }
+        }
 #endif
         // The HID descriptor that follows a HID interface descriptor: its
         // first class descriptor entry, when that is a report descriptor
@@ -2022,6 +2369,10 @@ static void describe_device(UsbDev* ud, uint8_t addr) {
         if (d->bDescriptorType != USB_B_DESCRIPTOR_TYPE_INTERFACE || d->bLength < 9) continue;
         const usb_intf_desc_t* i = (const usb_intf_desc_t*)d;
         walk_class = i->bInterfaceClass;
+#if ESP_IDF_VERSION_MAJOR >= 5
+        walk_sub   = i->bInterfaceSubClass;
+        walk_proto = i->bInterfaceProtocol;
+#endif
         walk_if    = NULL;
         ulog("IF %u alt %u: class %02X/%02X (%s) eps %u",
              i->bInterfaceNumber, i->bAlternateSetting,
@@ -2569,6 +2920,7 @@ static void usb_task(void*) {
 
 #if ESP_IDF_VERSION_MAJOR >= 5
         cam_service();
+        mic_service();
 #endif
     }
 
@@ -2577,6 +2929,7 @@ static void usb_task(void*) {
     const esp_err_t uerr = s_installed ? host_release() : ESP_ERR_INVALID_STATE;
 #if ESP_IDF_VERSION_MAJOR >= 5
     cam_service();                      // a request still waiting: every driver has stopped
+    mic_service();
 #endif
     restore_serial_jtag_phy();
     power_dev_usb_host_end();
@@ -2600,6 +2953,8 @@ void usb_manager_init(void (*prefs_save_fn)()) {
 #if ESP_IDF_VERSION_MAJOR >= 5
     s_cam_done    = xSemaphoreCreateBinary();
     s_cam_user    = xSemaphoreCreateMutex();
+    s_mic_done    = xSemaphoreCreateBinary();
+    s_mic_user    = xSemaphoreCreateMutex();
 #endif
 
     // Built-ins, in lifecycle order (start/stop/DEV_GONE iterate forward).
@@ -2638,6 +2993,7 @@ bool usb_manager_start() {
 
     drv_cmd_clear_all();
     s_stop_req = false;
+    s_mic_holds_audio = false;              // no microphone stream is open in a new session
     memset(s_devs, 0, sizeof(s_devs));
     s_noff    = 0;                          // the switched-off ports come back with this session
     s_off_req = -1;

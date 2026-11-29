@@ -3,6 +3,14 @@ local caps, dev = ...
 local noise = dev.mic
     and "Noise: the microphone listens. Threshold is the peak level (50 to 32767) a sound has to reach; Level test shows the live peak next to it, so you can pick a number above the room's quiet level."
     or  "Noise: this device has no microphone."
+if dev.mic_kind == "usb" then
+    noise = noise .. " This device has no microphone of its own: noise watching takes a USB microphone (plug one in while USB host mode runs; USB Host offers its driver, USB microphone, the first time)."
+elseif dev.mic and dev.usb_mic then
+    noise = noise .. " A USB microphone works too: while one is attached, it is the one that listens."
+end
+if dev.usb_mic then
+    noise = noise .. " A USB microphone unplugged while armed stops the listening until the microphone opens again (tried every 5 seconds)."
+end
 
 return { body = table.concat({
     "Watches the device while you are away and sounds an alarm, messages one contact, or both, when something happens.",

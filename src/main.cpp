@@ -47,6 +47,7 @@
 #include "lua_net.h"
 #include "ethernet.h"   // wired port (T-Display P4) + net_is_up
 #include "audio/mic_lua.h"   // microphone bindings + session close (mic_dev.h underneath)
+#include "usb_mic.h"         // usbmic_supported: _device_caps().mic = "usb"
 #include "camera/cam_dev.h"  // camera: boot probe + kind (per-board hardware layer)
 #include "camera/cam_lua.h"  // camera bindings + session close and standby
 #include "plugin/plugin.h"           // plugin loader + bindings
@@ -5564,12 +5565,17 @@ void setupLuaVGL() {
     lua_pushboolean(L, power_dev_battery_mv() > 0);  lua_setfield(L, -2, "battery");
     lua_pushboolean(L, power_dev_usb_port_power()); lua_setfield(L, -2, "usb_power");
     lua_pushboolean(L, ethernet_available());      lua_setfield(L, -2, "eth");
-    switch (mic_hw_kind()) {                       // absent = no microphone
+    // absent = no microphone; "usb" = none on the board, and the build takes
+    // USB microphones
+    switch (mic_hw_kind()) {
       case MIC_DEV_ES7210: lua_pushstring(L, "es7210"); lua_setfield(L, -2, "mic"); break;
       case MIC_DEV_ES8311: lua_pushstring(L, "es8311"); lua_setfield(L, -2, "mic"); break;
       case MIC_DEV_ES7243E: lua_pushstring(L, "es7243e"); lua_setfield(L, -2, "mic"); break;
-      default: break;
+      default:
+        if (usbmic_supported()) { lua_pushstring(L, "usb"); lua_setfield(L, -2, "mic"); }
+        break;
     }
+    lua_pushboolean(L, usbmic_supported());        lua_setfield(L, -2, "usb_mic");
     // absent = no camera; "usb" = no sensor, and the build takes USB cameras
     if (cam_hw_kind() == CAM_DEV_OV2710) {
       lua_pushstring(L, "ov2710");                  lua_setfield(L, -2, "camera");
