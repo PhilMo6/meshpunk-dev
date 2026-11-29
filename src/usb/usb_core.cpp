@@ -2821,9 +2821,24 @@ static void usb_task(void*) {
         // in usbh. So gone devices are released first, and a pending address
         // is opened only once a device entry is free; it waits however many
         // passes that takes.
+        //
+        // The drivers a gone device served are offered to the devices still
+        // attached, as driver_gave_up offers a driver that gave up: a second
+        // microphone, keyboard or drive, passed over while the driver served
+        // the first, gets it now. Built-ins by offer_builtin (their slots are
+        // the first in the table: unloading a module does not move them),
+        // modules by the rescan below.
+        int  freed_builtin[USB_MAX_DRIVERS];
+        int  nfreed      = 0;
+        bool module_left = false;
         for (int k = 0; k < USB_MAX_DEVICES; k++) {
             if (!s_devs[k].dev || !s_devs[k].gone) continue;
             ulog("Device disconnected, addr %u.", s_devs[k].addr);
+            for (int i = 0; i < s_ndrv; i++) {
+                if (!s_drv[i].probed || s_drv[i].dev != k) continue;
+                if (!s_drv[i].builtin)            module_left = true;
+                else if (nfreed < USB_MAX_DRIVERS) freed_builtin[nfreed++] = i;
+            }
             device_release(&s_devs[k], false);
 #if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION_MAJOR >= 5
             if (dev_count() == 0) s_split_changed = false;   // the next device may change the split
@@ -2831,6 +2846,10 @@ static void usb_task(void*) {
 #if CONFIG_IDF_TARGET_ESP32P4
             if (s_fs_only && dev_count() == 0) s_fs_idle = true;   // full-speed-only mode has no device left
 #endif
+        }
+        if (dev_count() > 0) {
+            for (int f = 0; f < nfreed; f++) offer_builtin(freed_builtin[f]);
+            if (module_left) s_rescan_req = true;
         }
         while (s_new_count > 0) {
             UsbDev* ud = NULL;

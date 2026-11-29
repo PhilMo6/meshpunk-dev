@@ -13,9 +13,10 @@ set(SDKCONFIG_DEFAULTS "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.board"
 # CONFIG_ARDUINO_SELECTIVE_BLE; libraries/arduino_ble/MESHPUNK.md).
 list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/libraries/arduino_ble")
 
-# ESP-IDF 5.5.6's USB host library with the MESHPUNK split transactions
-# (full- and low-speed devices behind a high-speed hub), built in place of
-# IDF's components/usb (libraries/usb/MESHPUNK.md).
+# ESP-IDF 5.5.6's USB host library with the MESHPUNK edits listed in
+# libraries/usb/MESHPUNK.md (among them full/low-speed-only host mode, for
+# full- and low-speed devices behind a high-speed hub), built in place of
+# IDF's components/usb.
 list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/libraries/usb")
 
 # ESP-IDF 5.5.6's SD/MMC protocol layer with the MESHPUNK stop command after

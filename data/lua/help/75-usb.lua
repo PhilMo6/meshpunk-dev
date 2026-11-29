@@ -61,12 +61,12 @@ if fw17 then
 HUBS
 Several accessories work at once through a USB hub; Tools > USB Host lists each device with the driver serving it. Use a hub with its own power supply: a hub that loses power drops every device on it.
 
-Each driver serves one device at a time, so a second keyboard or a second gamepad gets no driver. Some accessories carry more than one kind, such as a gamepad dongle with a keyboard part: plug the keyboard in first, or the dongle may take the keyboard driver.
+Each driver serves one device at a time, so a second keyboard or a second gamepad gets no driver until the first one is unplugged. Some accessories carry more than one kind, such as a gamepad dongle with a keyboard part: plug the keyboard in first, or the dongle may take the keyboard driver.
 ]]
     if p4 then
         body = body .. [[
 
-A full- or low-speed accessory behind a high-speed hub (a keyboard, mouse or gamepad, and most microphones and audio adapters) restarts host mode once at full speed: from then on every accessory works, at full speed, as on the boards with a full-speed port (a thumb drive copies at about 1 MB/s). Once every accessory is unplugged, the next one plugged straight into the device restarts host mode once more, at high speed. With no such accessory behind the hub, everything runs at high speed.
+A full- or low-speed accessory behind a high-speed hub (a keyboard, mouse or gamepad, and most microphones and audio adapters) restarts host mode once at full speed: from then on every accessory works, at full speed, as on the boards with a full-speed port (a thumb drive reads at about 1 MB/s). Once every accessory is unplugged, the next one plugged straight into the device restarts host mode once more, at high speed. With no such accessory behind the hub, everything runs at high speed.
 ]]
     else
         body = body .. [[
