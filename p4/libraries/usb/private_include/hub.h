@@ -65,6 +65,8 @@ typedef struct {
     void *proc_req_cb_arg;                          /**< Processing request callback argument */
     hub_event_cb_t event_cb;                        /**< Hub event callback */
     void *event_cb_arg;                             /**< Hub event callback argument */
+    bool fsls_only;                                 /**< MESHPUNK: the root port runs as a full/low-speed only host
+                                                         (usb_host_config_t.fsls_only) */
 } hub_config_t;
 
 // ---------------------------------------------- Hub Driver Functions -------------------------------------------------
@@ -88,6 +90,14 @@ typedef struct {
  *    - ESP_ERR_INVALID_ARG: Arguments are invalid
  */
 esp_err_t hub_install(hub_config_t *hub_config, void **client_ret);
+
+/**
+ * @brief MESHPUNK: Whether a full/low-speed device on a high-speed hub was refused since the last call (no
+ *        transaction translator support; the port stays disabled); clears the flag
+ *
+ * @return true when a device was refused
+ */
+bool hub_fsls_wanted_take(void);
 
 /**
  * @brief Uninstall Hub driver
@@ -247,14 +257,6 @@ esp_err_t hub_notify_all_free(void);
  *    - ESP_OK: All events handled
  */
 esp_err_t hub_process(void);
-
-/**
- * @brief MESHPUNK: Whether a full/low-speed device on a high-speed hub was refused since the last call, because the
- *        HCD runs without split mode (the port stays disabled); clears the flag
- *
- * @return true when a device was refused
- */
-bool hub_split_wanted_take(void);
 
 #ifdef __cplusplus
 }

@@ -66,7 +66,7 @@ Each driver serves one device at a time, so a second keyboard or a second gamepa
     if p4 then
         body = body .. [[
 
-A keyboard, mouse or gamepad behind a high-speed hub is reached through the hub: the first one restarts host mode once, and while one of them is attached, webcams and audio adapters do not work. Once every accessory is unplugged, a webcam or audio adapter that is plugged in restarts host mode once more and works. With no such device behind the hub, everything works as usual.
+A full- or low-speed accessory behind a high-speed hub (a keyboard, mouse or gamepad, and most microphones and audio adapters) restarts host mode once at full speed: from then on every accessory works, at full speed, as on the boards with a full-speed port (a thumb drive copies at about 1 MB/s). Once every accessory is unplugged, the next one plugged straight into the device restarts host mode once more, at high speed. With no such accessory behind the hub, everything runs at high speed.
 ]]
     else
         body = body .. [[

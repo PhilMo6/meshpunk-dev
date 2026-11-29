@@ -64,18 +64,6 @@
 #define XFER_LIST_LEN_ISOC                      64  // Implement longer ISOC transfer list to give us enough space for additional timing margin
 #define XFER_LIST_ISOC_MARGIN                   3   // The 1st ISOC transfer is scheduled 3 (micro)frames later so we have enough timing margin
 
-// MESHPUNK: split mode (Buffer DMA with split transactions, see "Split mode" below)
-#define BDMA_FRNUM_MASK                         0x3FFF  // HFNUM.FrNum counts (micro)frames 0..0x3FFF
-#define BDMA_XACT_MAX                           3   // Transaction errors in a row before a transfer fails
-#define BDMA_NYET_MAX                           4   // Complete-splits of one periodic poll answered NYET before the poll is given up
-#define BDMA_NAK_FREE                           3   // Non-periodic NAKs in a row retried at once; later ones wait BDMA_NAK_WAIT
-#define BDMA_NAK_WAIT                           8   // (micro)frames a non-periodic retry waits after BDMA_NAK_FREE NAKs
-#define BDMA_SSPLIT_LAST_UF                     3   // Periodic start-splits go in microframes 0..3 of a frame, so that
-                                                    // their complete-splits stay inside the frame
-#define BDMA_PID_SETUP                          3   // HCTSIZ.PID of a SETUP packet (0 DATA0, 1 DATA2, 2 DATA1, 3 SETUP/MDATA)
-#define BDMA_PKTCNT_MAX                         1023    // HCTSIZ.PktCnt is 10 bits
-#define BDMA_XACTPOS_ALL                        3   // HCSPLT.XactPos for a payload sent whole
-
 // ------------------------ Internal --------------------------
 
 /**
@@ -183,43 +171,6 @@ typedef struct {
 } dma_buffer_block_t;
 
 /**
- * @brief MESHPUNK: Split mode state of a pipe's channel (see "Split mode" below)
- *
- * The software engine runs the QTD list the HCD activated, one programming of the channel per QTD (or per
- * packet when split), and writes each QTD back as the scatter/gather core does.
- */
-typedef struct {
-    usb_dwc_ll_dma_qtd_t *list;             // QTD list being run
-    dma_buffer_block_t *buffer;             // Its buffer block (cache sync of the list)
-    uint16_t len;                           // Length of the list, as passed to the activation
-    uint16_t idx;                           // QTD being run
-    uint16_t stop_idx;                      // What usb_dwc_hal_chan_get_qtd_idx() reports in scatter/gather mode
-    uint16_t due;                           // Waiting: the (micro)frame number the channel waits for
-    uint16_t interval;                      // Periodic: polling interval in the port's (micro)frames
-    uint16_t poll;                          // Periodic: the (micro)frame the current poll started in
-    uint32_t size;                          // Length of the QTD being run (its xfer_size when it started)
-    uint32_t done;                          // Bytes of that QTD transferred
-    uint32_t pkt;                           // Bytes the current programming carries (split: one packet); up to
-                                            // BDMA_PKTCNT_MAX packets of the endpoint's size
-    uint16_t pkts;                          // Packet count of the current programming
-    uint8_t xact;                           // Transaction errors in a row
-    uint8_t nyet;                           // Periodic complete-splits answered NYET in this poll
-    uint8_t nak;                            // Non-periodic NAKs in a row
-    uint8_t tt_hub;                         // HCSPLT.HubAddr
-    uint8_t tt_port;                        // HCSPLT.PrtAddr
-    struct {
-        uint8_t active: 1;                  // A QTD list is running
-        uint8_t split: 1;                   // The device is reached through a transaction translator
-        uint8_t csplit: 1;                  // The next/current programming is a complete-split
-        uint8_t waiting: 1;                 // Armed by the scheduler when `due` comes
-        uint8_t soft_halt: 1;               // A halt was requested while waiting
-        uint8_t periodic: 1;                // Interrupt pipe
-        uint8_t setup: 1;                   // The QTD is a SETUP packet
-        uint8_t ls: 1;                      // Low-speed device (HCCHAR.LSpdDev of its split token)
-    } f;
-} bdma_t;
-
-/**
  * @brief Object representing a pipe in the HCD layer
  */
 struct pipe_obj {
@@ -247,7 +198,6 @@ struct pipe_obj {
     // HAL related
     usb_dwc_hal_chan_t *chan_obj;
     usb_dwc_hal_ep_char_t ep_char;
-    bdma_t bdma;                            // MESHPUNK: split mode state
     // Port related
     port_t *port;                           // The port to which this pipe is routed through
     TAILQ_ENTRY(pipe_obj) tailq_entry;      // TailQ entry for port's list of pipes
@@ -299,8 +249,7 @@ struct port_obj {
         uint32_t val;
     } flags;
     bool initialized;
-    bool split_mode;                                // MESHPUNK: Buffer DMA with split transactions (hcd_config_t)
-    int bdma_waiting;                               // MESHPUNK: pipes waiting for the split-mode scheduler
+    bool fsls_only;                                 // MESHPUNK: full/low-speed only host (hcd_port_config_t.fsls_only)
     // FIFO related
     usb_dwc_hal_fifo_config_t fifo_config;          // FIFO config to be applied at HAL level
     // Port callback and context
@@ -322,34 +271,6 @@ typedef struct {
 static hcd_obj_t *s_hcd_obj = NULL;     // Note: "s_" is for the static pointer
 
 // ------------------------------------------------- Forward Declare ---------------------------------------------------
-
-// MESHPUNK: split mode engine (defined in "Split mode" below) and the channel calls that pick the engine
-static void _bdma_activate(pipe_t *pipe, void *xfer_desc_list, int desc_list_len, int start_idx);
-static usb_dwc_hal_chan_event_t _bdma_decode_intr(pipe_t *pipe);
-static bool _bdma_request_halt(pipe_t *pipe);
-static void _bdma_abandon(pipe_t *pipe);
-static void _bdma_sched(port_t *port, bool *yield);
-static void _pipe_apply_ep_char(pipe_t *pipe);
-static hcd_pipe_event_t _intr_hdlr_chan_event(pipe_t *pipe, usb_dwc_hal_chan_event_t chan_event, bool *yield);
-
-static inline void _chan_activate(pipe_t *pipe, void *xfer_desc_list, int desc_list_len, int start_idx)
-{
-    if (pipe->port->split_mode) {
-        _bdma_activate(pipe, xfer_desc_list, desc_list_len, start_idx);
-    } else {
-        usb_dwc_hal_chan_activate(pipe->chan_obj, xfer_desc_list, desc_list_len, start_idx);
-    }
-}
-
-static inline int _chan_stop_idx(pipe_t *pipe)
-{
-    return pipe->port->split_mode ? pipe->bdma.stop_idx : usb_dwc_hal_chan_get_qtd_idx(pipe->chan_obj);
-}
-
-static inline bool _chan_request_halt(pipe_t *pipe)
-{
-    return pipe->port->split_mode ? _bdma_request_halt(pipe) : usb_dwc_hal_chan_request_halt(pipe->chan_obj);
-}
 
 // --------------------- Cache sync ------------------------
 
@@ -864,20 +785,7 @@ static hcd_port_event_t _intr_hdlr_hprt(port_t *port, usb_dwc_hal_port_event_t h
         break;
     }
     case USB_DWC_HAL_PORT_EVENT_ENABLED: {
-        if (port->split_mode) {
-            /*
-            MESHPUNK: usb_dwc_hal_port_enable() without its Scatter/Gather DMA. HCFG.DescDMA keeps its reset value
-            (0, Buffer DMA): the databook allows the bit one write after a reset, and usb_host_install() resets the
-            controller (usb_new_phy(), usb_utmi_ll_reset_register() on the P4's high-speed port).
-            */
-            usb_dwc_ll_hcfg_dis_perio_sched(port->hal->dev);
-            if (port->hal->constant_config.hsphy_type == 0) {
-                usb_dwc_ll_hcfg_set_fsls_phy_clock(port->hal->dev);
-                usb_dwc_ll_hfir_set_frame_interval(port->hal->dev);
-            }
-        } else {
-            usb_dwc_hal_port_enable(port->hal);  // Initialize remaining host port registers
-        }
+        usb_dwc_hal_port_enable(port->hal);  // Initialize remaining host port registers
         port->speed = get_usb_port_speed(usb_dwc_hal_port_get_conn_speed(port->hal));
         port->state = HCD_PORT_STATE_ENABLED;
         port->flags.conn_dev_ena = 1;
@@ -933,19 +841,7 @@ static hcd_port_event_t _intr_hdlr_hprt(port_t *port, usb_dwc_hal_port_event_t h
  */
 static hcd_pipe_event_t _intr_hdlr_chan(pipe_t *pipe, usb_dwc_hal_chan_t *chan_obj, bool *yield)
 {
-    // MESHPUNK: in split mode the software engine decodes the channel's interrupt
-    usb_dwc_hal_chan_event_t chan_event = pipe->port->split_mode ? _bdma_decode_intr(pipe)
-                                                                 : usb_dwc_hal_chan_decode_intr(chan_obj);
-    return _intr_hdlr_chan_event(pipe, chan_event, yield);
-}
-
-/**
- * @brief MESHPUNK: The channel event handling of _intr_hdlr_chan(), which the split mode scheduler also calls
- *        (a halt requested while its channel waits)
- */
-static hcd_pipe_event_t _intr_hdlr_chan_event(pipe_t *pipe, usb_dwc_hal_chan_event_t chan_event, bool *yield)
-{
-    usb_dwc_hal_chan_t *chan_obj = pipe->chan_obj;
+    usb_dwc_hal_chan_event_t chan_event = usb_dwc_hal_chan_decode_intr(chan_obj);
     hcd_pipe_event_t event = HCD_PIPE_EVENT_NONE;
 
     switch (chan_event) {
@@ -957,7 +853,7 @@ static hcd_pipe_event_t _intr_hdlr_chan_event(pipe_t *pipe, usb_dwc_hal_chan_eve
         pipe->last_event = HCD_PIPE_EVENT_URB_DONE;
         event = pipe->last_event;
         // Mark the buffer as done
-        int stop_idx = _chan_stop_idx(pipe);
+        int stop_idx = usb_dwc_hal_chan_get_qtd_idx(chan_obj);
         _buffer_done(pipe, stop_idx, pipe->last_event, false);
         // First check if there is another buffer we can execute. But we only want to execute if there's still a valid device
         if (_buffer_can_exec(pipe) && pipe->port->flags.conn_dev_ena) {
@@ -974,13 +870,23 @@ static hcd_pipe_event_t _intr_hdlr_chan_event(pipe_t *pipe, usb_dwc_hal_chan_eve
         break;
     }
     case USB_DWC_HAL_CHAN_EVENT_ERROR: {
+        if (!pipe->multi_buffer_control.buffer_is_executing) {
+            /*
+            MESHPUNK (esp-usb 1.6.1's fix): a channel error with no buffer executing on the pipe. An ESP32-P4 gives
+            one when a device is unplugged while its pipes are being halted and flushed: the flush has retired every
+            buffer already. Marking a buffer done here would underflow buffer_num_to_exec and parse an empty slot
+            (_buffer_parse() asserts urb != NULL), so the event is dropped.
+            */
+            ESP_DRAM_LOGD(HCD_DWC_TAG, "Channel error with no buffer executing, ignored");
+            break;
+        }
         // Get and store the pipe error event
         usb_dwc_hal_chan_error_t chan_error = usb_dwc_hal_chan_get_error(chan_obj);
         pipe->last_event = pipe_decode_error_event(chan_error);
         event = pipe->last_event;
         pipe->state = HCD_PIPE_STATE_HALTED;
         // Mark the buffer as done with an error
-        int stop_idx = _chan_stop_idx(pipe);
+        int stop_idx = usb_dwc_hal_chan_get_qtd_idx(chan_obj);
         _buffer_done(pipe, stop_idx, pipe->last_event, false);
         // Parse the buffer
         _buffer_parse(pipe);
@@ -993,7 +899,7 @@ static hcd_pipe_event_t _intr_hdlr_chan_event(pipe_t *pipe, usb_dwc_hal_chan_eve
         event = pipe->last_event;
         // Halt request event is triggered when packet is successful completed. But just treat all halted transfers as errors
         pipe->state = HCD_PIPE_STATE_HALTED;
-        int stop_idx = _chan_stop_idx(pipe);
+        int stop_idx = usb_dwc_hal_chan_get_qtd_idx(chan_obj);
         _buffer_done(pipe, stop_idx, HCD_PIPE_EVENT_NONE, true);
         // Parse the buffer
         _buffer_parse(pipe);
@@ -1055,10 +961,6 @@ static void intr_hdlr_main(void *arg)
                 HCD_ENTER_CRITICAL_ISR();
             }
         }
-    }
-    if (port->split_mode) {
-        // MESHPUNK: arm the channels whose (micro)frame has come (SOF interrupt, enabled while one waits)
-        _bdma_sched(port, &yield);
     }
     HCD_EXIT_CRITICAL_ISR();
 
@@ -1168,7 +1070,6 @@ esp_err_t hcd_install(const hcd_config_t *config)
                 err_ret = ESP_ERR_NO_MEM;
                 goto clean_up;
             }
-            p_hcd_obj_dmy->port_obj[i]->split_mode = config->split_mode;   // MESHPUNK
             // Allocate interrupt
             const int irq_index = usb_dwc_info.controllers[i].irq;
             err_ret = esp_intr_alloc(irq_index,
@@ -1324,6 +1225,14 @@ static esp_err_t _port_cmd_power_on(port_t *port)
     if (port->state == HCD_PORT_STATE_NOT_POWERED) {
         port->state = HCD_PORT_STATE_DISCONNECTED;
         usb_dwc_hal_port_init(port->hal);
+        if (port->fsls_only) {
+            /*
+            MESHPUNK: a full/low-speed only host. HCFG.FSLSSupp is programmed here, with the core in host mode and
+            before the port's first reset, on every power-on (so also after hcd_port_recover()'s core soft reset);
+            the core then answers no high-speed chirp, and a high-speed hub runs at full speed.
+            */
+            usb_dwc_ll_hcfg_set_fsls_supp_only(port->hal->dev);
+        }
         usb_dwc_hal_port_toggle_power(port->hal, true);
         ret = ESP_OK;
     } else {
@@ -1403,10 +1312,7 @@ static esp_err_t _port_cmd_reset(port_t *port)
     usb_dwc_hal_set_fifo_config(port->hal, &port->fifo_config);// Apply FIFO settings
 
     usb_dwc_hal_port_set_frame_list(port->hal, port->frame_list, FRAME_LIST_LEN);   // Set periodic frame list
-    if (!port->split_mode) {
-        // MESHPUNK: the periodic scheduler belongs to Scatter/Gather DMA; split mode schedules in software
-        usb_dwc_hal_port_periodic_enable(port->hal);    // Enable periodic scheduling
-    }
+    usb_dwc_hal_port_periodic_enable(port->hal);    // Enable periodic scheduling
 
     ret = ESP_OK;
 bailout:
@@ -1414,7 +1320,7 @@ bailout:
     (void) 0;  // clang doesn't allow variable declarations after labels
     pipe_t *pipe;
     TAILQ_FOREACH(pipe, &port->pipes_idle_tailq, tailq_entry) {
-        _pipe_apply_ep_char(pipe);  // MESHPUNK: usb_dwc_hal_chan_set_ep_char() + the split mode registers
+        usb_dwc_hal_chan_set_ep_char(port->hal, pipe->chan_obj, &pipe->ep_char);
     }
     CACHE_SYNC_FRAME_LIST(port->frame_list);
 exit:
@@ -1516,6 +1422,7 @@ esp_err_t hcd_port_init(int port_number, const hcd_port_config_t *port_config, h
     port_obj->callback = port_config->callback;
     port_obj->callback_arg = port_config->callback_arg;
     port_obj->context = port_config->context;
+    port_obj->fsls_only = port_config->fsls_only;   // MESHPUNK: applied at each power-on (_port_cmd_power_on())
 
     // USB-HAL's size is dependent on its configuration, namely on number of channels in the configuration
     // We must first initialize the HAL, to get the number of channels and then allocate memory for the channels
@@ -1892,7 +1799,7 @@ static esp_err_t _pipe_cmd_halt(pipe_t *pipe)
     }
     // If the pipe's port is invalid, we just mark the pipe as halted without needing to halt the underlying channel
     if (pipe->port->flags.conn_dev_ena // Skip halting the underlying channel if the port is invalid
-            && !_chan_request_halt(pipe)) {   // Check if the channel is already halted (MESHPUNK: split mode engine)
+            && !usb_dwc_hal_chan_request_halt(pipe->chan_obj)) {   // Check if the channel is already halted
         // Channel is not halted, we need to request and wait for a haltWe need to wait for channel to be halted.
         pipe->cs_flags.waiting_halt = 1;
         _internal_pipe_event_wait(pipe);
@@ -1901,9 +1808,6 @@ static esp_err_t _pipe_cmd_halt(pipe_t *pipe)
     } else {
         // We are already halted, just need to update the state
         usb_dwc_hal_chan_mark_halted(pipe->chan_obj);
-        if (pipe->port->split_mode) {
-            _bdma_abandon(pipe);    // MESHPUNK: the port is gone (no SOF for the scheduler) or nothing runs
-        }
         pipe->state = HCD_PIPE_STATE_HALTED;
     }
     ret = ESP_OK;
@@ -2017,15 +1921,6 @@ esp_err_t hcd_pipe_alloc(hcd_port_handle_t port_hdl, const hcd_pipe_config_t *pi
     if (!is_default && !pipe_alloc_hcd_support_verification(port->hal, pipe_config->ep_desc)) {
         return ESP_ERR_NOT_SUPPORTED;
     }
-    // MESHPUNK: split mode runs no isochronous pipe; a device behind a transaction translator needs split mode
-    if (port->split_mode && type == USB_TRANSFER_TYPE_ISOCHRONOUS) {
-        ESP_LOGE(HCD_DWC_TAG, "Isochronous pipe refused: the port runs in split mode");
-        return ESP_ERR_NOT_SUPPORTED;
-    }
-    if (pipe_config->tt_hub_addr != 0 && !port->split_mode) {
-        ESP_LOGE(HCD_DWC_TAG, "Pipe behind a transaction translator refused: split mode is off");
-        return ESP_ERR_NOT_SUPPORTED;
-    }
     // Allocate the pipe resources
     pipe_t *pipe = calloc(1, sizeof(pipe_t));
     usb_dwc_hal_chan_t *chan_obj = calloc(1, sizeof(usb_dwc_hal_chan_t));
@@ -2058,21 +1953,6 @@ esp_err_t hcd_pipe_alloc(hcd_port_handle_t port_hdl, const hcd_pipe_config_t *pi
     pipe->callback = pipe_config->callback;
     pipe->callback_arg = pipe_config->callback_arg;
     pipe->context = pipe_config->context;
-    // MESHPUNK: split mode state (calloc zeroed the rest)
-    pipe->bdma.f.split = (pipe_config->tt_hub_addr != 0 && port_speed == USB_SPEED_HIGH);
-    pipe->bdma.tt_hub = pipe_config->tt_hub_addr;
-    pipe->bdma.tt_port = pipe_config->tt_port;
-    pipe->bdma.f.ls = (pipe_config->dev_speed == USB_SPEED_LOW);
-    pipe->bdma.f.periodic = (type == USB_TRANSFER_TYPE_INTR);
-    if (type == USB_TRANSFER_TYPE_INTR) {
-        // ep_char's interval is in frames for a full/low-speed endpoint, in microframes for a high-speed one;
-        // HFNUM counts microframes on a high-speed port
-        unsigned int interval = pipe->ep_char.periodic.interval;
-        if (port_speed == USB_SPEED_HIGH && !pipe->ep_char.periodic.is_hs) {
-            interval *= 8;
-        }
-        pipe->bdma.interval = (interval == 0) ? 1 : (interval > 0x1000 ? 0x1000 : interval);
-    }
 
     // Allocate channel
     HCD_ENTER_CRITICAL();
@@ -2089,11 +1969,7 @@ esp_err_t hcd_pipe_alloc(hcd_port_handle_t port_hdl, const hcd_pipe_config_t *pi
         ret = ESP_ERR_NOT_SUPPORTED;
         goto err;
     }
-    if (port->split_mode) {
-        // MESHPUNK: Buffer DMA ends every transaction outcome with a channel halt; HCINT then holds the cause
-        usb_dwc_ll_hcintmsk_set_intr_mask(pipe->chan_obj->regs, USB_DWC_LL_INTR_CHAN_CHHLTD | USB_DWC_LL_INTR_CHAN_AHBERR);
-    }
-    _pipe_apply_ep_char(pipe);  // MESHPUNK: usb_dwc_hal_chan_set_ep_char() + the split mode registers
+    usb_dwc_hal_chan_set_ep_char(port->hal, pipe->chan_obj, &pipe->ep_char);
     CACHE_SYNC_FRAME_LIST(port->frame_list);
     // Add the pipe to the list of idle pipes in the port object
     TAILQ_INSERT_TAIL(&port->pipes_idle_tailq, pipe, tailq_entry);
@@ -2134,6 +2010,9 @@ esp_err_t hcd_pipe_free(hcd_pipe_handle_t pipe_hdl)
     TAILQ_REMOVE(&pipe->port->pipes_idle_tailq, pipe, tailq_entry);
     pipe->port->num_pipes_idle--;
     usb_dwc_hal_chan_free(pipe->port->hal, pipe->chan_obj);
+    // MESHPUNK: usb_dwc_hal_chan_free() takes a periodic channel off the frame list; written back to memory here,
+    // as hcd_pipe_alloc() writes back its additions, so the scheduler stops reading the freed channel's entries
+    CACHE_SYNC_FRAME_LIST(pipe->port->frame_list);
     HCD_EXIT_CRITICAL();
 
     // Free pipe resources
@@ -2155,7 +2034,7 @@ esp_err_t hcd_pipe_update_mps(hcd_pipe_handle_t pipe_hdl, int mps)
                         ESP_ERR_INVALID_STATE);
     pipe->ep_char.mps = mps;
     // Update the underlying channel's registers
-    _pipe_apply_ep_char(pipe);  // MESHPUNK: usb_dwc_hal_chan_set_ep_char() + the split mode registers
+    usb_dwc_hal_chan_set_ep_char(pipe->port->hal, pipe->chan_obj, &pipe->ep_char);
     HCD_EXIT_CRITICAL();
     return ESP_OK;
 }
@@ -2170,7 +2049,7 @@ esp_err_t hcd_pipe_update_dev_addr(hcd_pipe_handle_t pipe_hdl, uint8_t dev_addr)
                         ESP_ERR_INVALID_STATE);
     pipe->ep_char.dev_addr = dev_addr;
     // Update the underlying channel's registers
-    _pipe_apply_ep_char(pipe);  // MESHPUNK: usb_dwc_hal_chan_set_ep_char() + the split mode registers
+    usb_dwc_hal_chan_set_ep_char(pipe->port->hal, pipe->chan_obj, &pipe->ep_char);
     HCD_EXIT_CRITICAL();
     return ESP_OK;
 }
@@ -2482,7 +2361,7 @@ static void IRAM_ATTR _buffer_exec(pipe_t *pipe)
     // Update buffer and multi buffer flags
     buffer_to_exec->status_flags.executing = 1;
     pipe->multi_buffer_control.buffer_is_executing = 1;
-    _chan_activate(pipe, buffer_to_exec->xfer_desc_list, desc_list_len, start_idx);  // MESHPUNK: split mode engine
+    usb_dwc_hal_chan_activate(pipe->chan_obj, buffer_to_exec->xfer_desc_list, desc_list_len, start_idx);
 }
 
 static void _buffer_exec_cont(pipe_t *pipe)
@@ -2513,7 +2392,7 @@ static void _buffer_exec_cont(pipe_t *pipe)
     // Continue the control transfer
     usb_dwc_hal_chan_set_dir(pipe->chan_obj, next_dir_is_in);
     usb_dwc_hal_chan_set_pid(pipe->chan_obj, next_pid);
-    _chan_activate(pipe, buffer_inflight->xfer_desc_list, XFER_LIST_LEN_CTRL, buffer_inflight->flags.ctrl.cur_stg);  // MESHPUNK: split mode engine
+    usb_dwc_hal_chan_activate(pipe->chan_obj, buffer_inflight->xfer_desc_list, XFER_LIST_LEN_CTRL, buffer_inflight->flags.ctrl.cur_stg);
 }
 
 static inline void _buffer_parse_ctrl(dma_buffer_block_t *buffer)
@@ -2857,572 +2736,4 @@ esp_err_t hcd_urb_abort(urb_t *urb)
     }   // Otherwise, the URB is in-flight or already done thus cannot be aborted
     HCD_EXIT_CRITICAL();
     return ESP_OK;
-}
-
-// ---------------------------------------------- MESHPUNK: Split mode -------------------------------------------------
-
-/*
-MESHPUNK: Split mode (libraries/usb/MESHPUNK.md)
-
-A full- or low-speed device behind a high-speed hub is reached through the hub's transaction translator (TT): each
-of its packets goes to the hub as a start-split (SSPLIT) and its result comes back with a complete-split (CSPLIT).
-The DWC core sends split transactions in Buffer DMA mode, which it selects for the whole host. In split mode
-(hcd_config_t.split_mode) the port runs in Buffer DMA and this engine stands in for the Scatter/Gather core:
-
-- It runs the QTD lists _buffer_fill() made, from the index _buffer_exec() / _buffer_exec_cont() activate: one
-  channel programming per QTD, or per packet for a device behind a TT, and it writes each QTD back as the core does
-  (remaining length, status, active bit cleared), so _buffer_parse() reads them as in Scatter/Gather mode.
-- Every transaction outcome halts the channel (only ChHltd and AHB errors are unmasked). _bdma_decode_intr() reads
-  the cause from HCINT and either programs the next step (USB_DWC_HAL_CHAN_EVENT_NONE) or ends the activation with
-  the event usb_dwc_hal_chan_decode_intr() would give (CPLT, ERROR, HALT_REQ).
-- Interrupt pipes poll at their interval: after a NAK the channel waits for its (micro)frame and _bdma_sched()
-  arms it (the core's SOF interrupt, enabled while a channel waits), with HCCHAR.OddFrm the parity of the current
-  (micro)frame. A halt requested while the channel waits is ended by the scheduler, so the HCD's halt always ends
-  with the HALT_REQ event from the ISR.
-- Splits (HCSPLT: hub address, port, SpltEna): non-periodic, SSPLIT ACK -> CSPLIT, NYET -> CSPLIT again, NAK ->
-  SSPLIT again (after BDMA_NAK_FREE in a row, every BDMA_NAK_WAIT (micro)frames); periodic, SSPLIT in microframe
-  0..BDMA_SSPLIT_LAST_UF, the first CSPLIT two microframes later, NYET -> the next microframe (BDMA_NYET_MAX in a
-  poll), NAK -> the next poll, one interval after the poll's start (_bdma_wait_poll()).
-- The data toggle stays in HCTSIZ.PID, which the core advances; SETUP packets go with PID SETUP.
-
-hcd_pipe_alloc() refuses isochronous pipes in split mode.
-*/
-
-static inline uint16_t _bdma_frnum(port_t *port)
-{
-    return (uint16_t)(usb_dwc_ll_hfnum_get_frame_num(port->hal->dev) & BDMA_FRNUM_MASK);
-}
-
-// Whether (micro)frame `now` has reached `due` (modulo BDMA_FRNUM_MASK + 1)
-static inline bool _bdma_reached(uint16_t now, uint16_t due)
-{
-    return (((uint16_t)(now - due)) & BDMA_FRNUM_MASK) < ((BDMA_FRNUM_MASK + 1) / 2);
-}
-
-// The SOF interrupt is on while a channel waits for the scheduler
-static inline void _bdma_sof_update(port_t *port)
-{
-    if (port->bdma_waiting > 0) {
-        usb_dwc_ll_gintmsk_en_intrs(port->hal->dev, USB_DWC_LL_INTR_CORE_SOF);
-    } else {
-        usb_dwc_ll_gintmsk_dis_intrs(port->hal->dev, USB_DWC_LL_INTR_CORE_SOF);
-    }
-}
-
-// The channel waits for the scheduler until (micro)frame `due`
-static void _bdma_wait_at(pipe_t *pipe, uint16_t due)
-{
-    bdma_t *b = &pipe->bdma;
-    b->due = (uint16_t)(due & BDMA_FRNUM_MASK);
-    if (!b->f.waiting) {
-        b->f.waiting = 1;
-        pipe->port->bdma_waiting++;
-        _bdma_sof_update(pipe->port);
-    }
-}
-
-// The channel waits for the scheduler, `delay` (micro)frames from now
-static void _bdma_wait(pipe_t *pipe, uint16_t delay)
-{
-    _bdma_wait_at(pipe, (uint16_t)(_bdma_frnum(pipe->port) + delay));
-}
-
-/*
-A periodic channel waits for its next poll: one interval after the (micro)frame the current poll started in. A
-split's polls count from microframe 0 of that frame (their start-splits wait for microframes 0..BDMA_SSPLIT_LAST_UF,
-and a full/low-speed interval is whole frames), so the period stays the endpoint's interval.
-*/
-static void _bdma_wait_poll(pipe_t *pipe)
-{
-    bdma_t *b = &pipe->bdma;
-    const uint16_t start = b->f.split ? (uint16_t)(b->poll & ~7u) : b->poll;
-    _bdma_wait_at(pipe, (uint16_t)(start + b->interval));
-}
-
-static inline void _bdma_unwait(pipe_t *pipe)
-{
-    bdma_t *b = &pipe->bdma;
-    if (b->f.waiting) {
-        b->f.waiting = 0;
-        pipe->port->bdma_waiting--;
-        _bdma_sof_update(pipe->port);
-    }
-}
-
-static inline usb_dwc_ll_dma_qtd_t *_bdma_qtd(bdma_t *b)
-{
-    return &b->list[b->idx];
-}
-
-// Starts QTD b->idx
-static void _bdma_qtd_begin(bdma_t *b)
-{
-    usb_dwc_ll_dma_qtd_t *qtd = _bdma_qtd(b);
-    b->size = qtd->in_non_iso.xfer_size;
-    b->f.setup = qtd->out_non_iso.is_setup;
-    b->done = 0;
-    b->xact = 0;
-    b->nyet = 0;
-    b->nak = 0;
-    b->f.csplit = 0;
-}
-
-/*
-Programs the channel for the next step of QTD b->idx and enables it. A periodic channel goes in the current
-(micro)frame, or with `next_uframe` in the next one (a complete-split after its start-split or a NYET).
-*/
-static void _bdma_arm(pipe_t *pipe, bool next_uframe)
-{
-    bdma_t *b = &pipe->bdma;
-    volatile usb_dwc_host_chan_regs_t *regs = pipe->chan_obj->regs;
-    usb_dwc_ll_dma_qtd_t *qtd = _bdma_qtd(b);
-    const uint32_t mps = pipe->ep_char.mps;
-    const uint32_t rem = (b->done < b->size) ? b->size - b->done : 0;
-
-    usb_dwc_hctsiz_reg_t hctsiz;
-    hctsiz.val = regs->hctsiz_reg.val;      // Keeps the data toggle (PID)
-    hctsiz.dopng = 0;
-    if (b->f.split) {
-        // One packet per split; the complete-split asks for the same packet
-        b->pkt = (rem < mps) ? rem : mps;
-        b->pkts = 1;
-        usb_dwc_hcsplt_reg_t hcsplt;
-        hcsplt.val = regs->hcsplt_reg.val;
-        hcsplt.compsplt = b->f.csplit;
-        regs->hcsplt_reg.val = hcsplt.val;
-    } else {
-        // The rest of the QTD, as far as the packet count reaches
-        uint32_t pkts = (rem == 0) ? 1 : (rem + mps - 1) / mps;
-        if (pkts > BDMA_PKTCNT_MAX) {
-            pkts = BDMA_PKTCNT_MAX;
-        }
-        b->pkts = pkts;
-        b->pkt = (rem < pkts * mps) ? rem : pkts * mps;
-    }
-    hctsiz.xfersize = b->pkt;
-    hctsiz.pktcnt = b->pkts;
-    if (b->f.setup) {
-        hctsiz.pid = BDMA_PID_SETUP;
-    }
-    regs->hctsiz_reg.val = hctsiz.val;
-    regs->hcdma_reg.val = (uint32_t)(qtd->buffer + b->done);
-
-    usb_dwc_hcchar_reg_t hcchar;
-    hcchar.val = regs->hcchar_reg.val;
-    if (b->f.periodic) {
-        hcchar.oddfrm = (_bdma_frnum(pipe->port) + (next_uframe ? 1 : 0)) & 1;
-    }
-    hcchar.chdis = 0;
-    hcchar.chena = 1;
-    regs->hcchar_reg.val = hcchar.val;
-}
-
-// Ends the activation with the event usb_dwc_hal_chan_decode_intr() would give
-static usb_dwc_hal_chan_event_t _bdma_end(pipe_t *pipe, usb_dwc_hal_chan_event_t event, usb_dwc_hal_chan_error_t error)
-{
-    bdma_t *b = &pipe->bdma;
-    usb_dwc_hal_chan_t *chan_obj = pipe->chan_obj;
-    _bdma_unwait(pipe);
-    b->f.active = 0;
-    b->f.soft_halt = 0;
-    chan_obj->flags.active = 0;
-    if (event == USB_DWC_HAL_CHAN_EVENT_HALT_REQ) {
-        chan_obj->flags.halt_requested = 0;
-    } else if (event == USB_DWC_HAL_CHAN_EVENT_ERROR) {
-        chan_obj->error = error;
-    }
-    // The QTDs were written through the cache, and _buffer_parse() reads the list from memory
-    CACHE_SYNC_XFER_DESCRIPTOR_LIST_C2M(b->buffer);
-    return event;
-}
-
-static usb_dwc_hal_chan_event_t _bdma_fail(pipe_t *pipe, usb_dwc_hal_chan_error_t error)
-{
-    pipe->bdma.stop_idx = pipe->bdma.idx;
-    return _bdma_end(pipe, USB_DWC_HAL_CHAN_EVENT_ERROR, error);
-}
-
-/*
-QTD b->idx is done. The Scatter/Gather core halts after a QTD with HOC (EOL) or after a short IN packet, and its
-QTD index then points past the last QTD it ran (0 once the list ran to its end); otherwise it goes on with the next
-QTD, which for a periodic channel is the next poll.
-*/
-static usb_dwc_hal_chan_event_t _bdma_qtd_done(pipe_t *pipe, bool short_in)
-{
-    bdma_t *b = &pipe->bdma;
-    usb_dwc_ll_dma_qtd_t *qtd = _bdma_qtd(b);
-    const bool hoc = qtd->in_non_iso.eol;
-    qtd->in_non_iso.xfer_size = (b->done < b->size) ? b->size - b->done : 0;   // Same bits for IN and OUT
-    qtd->in_non_iso.rx_status = USB_DWC_LL_QTD_STATUS_SUCCESS;
-    qtd->in_non_iso.active = 0;
-    if (hoc || short_in || b->idx + 1 >= b->len) {
-        b->stop_idx = (b->idx + 1) % b->len;
-        return _bdma_end(pipe, USB_DWC_HAL_CHAN_EVENT_CPLT, 0);
-    }
-    b->idx++;
-    _bdma_qtd_begin(b);
-    if (b->f.periodic) {
-        _bdma_wait_poll(pipe);
-    } else {
-        _bdma_arm(pipe, false);
-    }
-    return USB_DWC_HAL_CHAN_EVENT_NONE;
-}
-
-// A non-split programming halted: count the bytes it moved (IN: received; OUT: packets acknowledged)
-static void _bdma_plain_progress(pipe_t *pipe)
-{
-    bdma_t *b = &pipe->bdma;
-    volatile usb_dwc_host_chan_regs_t *regs = pipe->chan_obj->regs;
-    usb_dwc_hctsiz_reg_t hctsiz;
-    hctsiz.val = regs->hctsiz_reg.val;
-    uint32_t moved;
-    if (regs->hcchar_reg.epdir) {
-        moved = (hctsiz.xfersize <= b->pkt) ? b->pkt - hctsiz.xfersize : 0;
-    } else {
-        const uint32_t acked = (hctsiz.pktcnt <= b->pkts) ? b->pkts - hctsiz.pktcnt : 0;
-        moved = acked * pipe->ep_char.mps;
-        if (moved > b->pkt) {
-            moved = b->pkt;
-        }
-    }
-    b->done += moved;
-}
-
-// The same step again after a NAK: at once BDMA_NAK_FREE times in a row, then every BDMA_NAK_WAIT (micro)frames
-static usb_dwc_hal_chan_event_t _bdma_nak_retry(pipe_t *pipe)
-{
-    bdma_t *b = &pipe->bdma;
-    if (b->nak < BDMA_NAK_FREE) {
-        b->nak++;
-        _bdma_arm(pipe, false);
-    } else {
-        _bdma_wait(pipe, BDMA_NAK_WAIT);
-    }
-    return USB_DWC_HAL_CHAN_EVENT_NONE;
-}
-
-// The transaction again after a transaction error (a split from its start-split)
-static usb_dwc_hal_chan_event_t _bdma_retry(pipe_t *pipe)
-{
-    bdma_t *b = &pipe->bdma;
-    if (b->f.split) {
-        b->f.csplit = 0;
-    } else {
-        _bdma_plain_progress(pipe);
-    }
-    if (b->f.periodic) {
-        _bdma_wait_poll(pipe);
-    } else {
-        _bdma_arm(pipe, false);
-    }
-    return USB_DWC_HAL_CHAN_EVENT_NONE;
-}
-
-// A non-split programming halted without an error
-static usb_dwc_hal_chan_event_t _bdma_plain_step(pipe_t *pipe, uint32_t intrs)
-{
-    bdma_t *b = &pipe->bdma;
-    const bool is_in = pipe->chan_obj->regs->hcchar_reg.epdir;
-    if (intrs & USB_DWC_LL_INTR_CHAN_XFERCOMPL) {
-        const uint32_t before = b->done;
-        _bdma_plain_progress(pipe);
-        b->xact = 0;
-        if (b->done < b->size && b->done - before == b->pkt) {
-            // The programming carried a part of the QTD (BDMA_PKTCNT_MAX): the rest
-            if (b->f.periodic) {
-                _bdma_wait_poll(pipe);
-            } else {
-                _bdma_arm(pipe, false);
-            }
-            return USB_DWC_HAL_CHAN_EVENT_NONE;
-        }
-        return _bdma_qtd_done(pipe, is_in && b->done < b->size);
-    }
-    if (intrs & USB_DWC_LL_INTR_CHAN_NAK) {
-        _bdma_plain_progress(pipe);
-        if (b->f.periodic) {
-            _bdma_wait_poll(pipe);
-            return USB_DWC_HAL_CHAN_EVENT_NONE;
-        }
-        return _bdma_nak_retry(pipe);
-    }
-    if (intrs & (USB_DWC_LL_INTR_CHAN_NYET | USB_DWC_LL_INTR_CHAN_ACK | USB_DWC_LL_INTR_CHAN_DATATGLERR)) {
-        // Halted part way (a high-speed OUT's NYET: the packet was taken): the rest
-        _bdma_plain_progress(pipe);
-        if (b->f.periodic) {
-            _bdma_wait(pipe, 1);
-        } else {
-            _bdma_arm(pipe, false);
-        }
-        return USB_DWC_HAL_CHAN_EVENT_NONE;
-    }
-    if (intrs & USB_DWC_LL_INTR_CHAN_FRMOVRUN) {
-        // A periodic transaction did not fit its (micro)frame
-        _bdma_plain_progress(pipe);
-        _bdma_wait(pipe, 1);
-        return USB_DWC_HAL_CHAN_EVENT_NONE;
-    }
-    return _bdma_fail(pipe, USB_DWC_HAL_CHAN_ERROR_XCS_XACT);
-}
-
-// A split programming halted without an error
-static usb_dwc_hal_chan_event_t _bdma_split_step(pipe_t *pipe, uint32_t intrs)
-{
-    bdma_t *b = &pipe->bdma;
-    volatile usb_dwc_host_chan_regs_t *regs = pipe->chan_obj->regs;
-    const bool is_in = regs->hcchar_reg.epdir;
-
-    if (!b->f.csplit) {
-        // A start-split ended
-        if (intrs & USB_DWC_LL_INTR_CHAN_ACK) {
-            b->f.csplit = 1;
-            b->nyet = 0;
-            if (b->f.periodic) {
-                // The first complete-split two microframes after the start-split (a start-split in Y: Y+2)
-                _bdma_wait_at(pipe, (uint16_t)(b->poll + 2));
-            } else {
-                _bdma_arm(pipe, true);
-            }
-            return USB_DWC_HAL_CHAN_EVENT_NONE;
-        }
-        if (intrs & USB_DWC_LL_INTR_CHAN_NAK) {
-            // The translator had no room
-            if (b->f.periodic) {
-                _bdma_wait_poll(pipe);
-                return USB_DWC_HAL_CHAN_EVENT_NONE;
-            }
-            return _bdma_nak_retry(pipe);
-        }
-        if (intrs & USB_DWC_LL_INTR_CHAN_FRMOVRUN) {
-            _bdma_wait(pipe, 1);
-            return USB_DWC_HAL_CHAN_EVENT_NONE;
-        }
-        return _bdma_fail(pipe, USB_DWC_HAL_CHAN_ERROR_XCS_XACT);
-    }
-
-    // A complete-split ended
-    if ((intrs & USB_DWC_LL_INTR_CHAN_XFERCOMPL) || (!is_in && (intrs & USB_DWC_LL_INTR_CHAN_ACK))) {
-        uint32_t got = b->pkt;
-        if (is_in) {
-            usb_dwc_hctsiz_reg_t hctsiz;
-            hctsiz.val = regs->hctsiz_reg.val;
-            got = (hctsiz.xfersize <= b->pkt) ? b->pkt - hctsiz.xfersize : 0;
-        }
-        b->done += got;
-        b->f.csplit = 0;
-        b->nak = 0;
-        b->nyet = 0;
-        b->xact = 0;
-        const bool short_in = is_in && got < b->pkt;
-        if (short_in || b->done >= b->size) {
-            return _bdma_qtd_done(pipe, short_in && b->done < b->size);
-        }
-        // The QTD's next packet
-        if (b->f.periodic) {
-            _bdma_wait_poll(pipe);
-        } else {
-            _bdma_arm(pipe, false);
-        }
-        return USB_DWC_HAL_CHAN_EVENT_NONE;
-    }
-    if (intrs & (USB_DWC_LL_INTR_CHAN_NYET | USB_DWC_LL_INTR_CHAN_FRMOVRUN)) {
-        // The translator has not finished the transaction (or the complete-split missed its microframe)
-        if (b->f.periodic) {
-            if (++b->nyet >= BDMA_NYET_MAX) {
-                b->f.csplit = 0;    // The poll's window passed; the next poll starts over
-                _bdma_wait_poll(pipe);
-            } else {
-                _bdma_arm(pipe, true);
-            }
-        } else if (b->nyet < BDMA_NAK_FREE) {
-            b->nyet++;
-            _bdma_arm(pipe, false);
-        } else {
-            _bdma_wait(pipe, 1);
-        }
-        return USB_DWC_HAL_CHAN_EVENT_NONE;
-    }
-    if (intrs & USB_DWC_LL_INTR_CHAN_NAK) {
-        // The device answered NAK: the packet again from its start-split
-        b->f.csplit = 0;
-        if (b->f.periodic) {
-            _bdma_wait_poll(pipe);
-            return USB_DWC_HAL_CHAN_EVENT_NONE;
-        }
-        return _bdma_nak_retry(pipe);
-    }
-    if (intrs & USB_DWC_LL_INTR_CHAN_DATATGLERR) {
-        // The device repeated a packet already received: the transaction again
-        b->f.csplit = 0;
-        if (b->f.periodic) {
-            _bdma_wait_poll(pipe);
-        } else {
-            _bdma_arm(pipe, false);
-        }
-        return USB_DWC_HAL_CHAN_EVENT_NONE;
-    }
-    return _bdma_fail(pipe, USB_DWC_HAL_CHAN_ERROR_XCS_XACT);
-}
-
-static usb_dwc_hal_chan_event_t _bdma_decode_intr(pipe_t *pipe)
-{
-    bdma_t *b = &pipe->bdma;
-    usb_dwc_hal_chan_t *chan_obj = pipe->chan_obj;
-    const uint32_t intrs = usb_dwc_ll_hcint_read_and_clear_intrs(chan_obj->regs);
-
-    if (!(intrs & (USB_DWC_LL_INTR_CHAN_CHHLTD | USB_DWC_LL_INTR_CHAN_AHBERR)) || !b->f.active) {
-        // Not a halt, or the halt that follows an AHB error the activation already ended on
-        return USB_DWC_HAL_CHAN_EVENT_NONE;
-    }
-    if (chan_obj->flags.halt_requested) {
-        b->stop_idx = b->idx;
-        return _bdma_end(pipe, USB_DWC_HAL_CHAN_EVENT_HALT_REQ, 0);
-    }
-    if (intrs & USB_DWC_LL_INTR_CHAN_AHBERR) {
-        return _bdma_fail(pipe, USB_DWC_HAL_CHAN_ERROR_XCS_XACT);
-    }
-    if (intrs & USB_DWC_LL_INTR_CHAN_STALL) {
-        return _bdma_fail(pipe, USB_DWC_HAL_CHAN_ERROR_STALL);
-    }
-    if (intrs & USB_DWC_LL_INTR_CHAN_BBLEER) {
-        return _bdma_fail(pipe, USB_DWC_HAL_CHAN_ERROR_PKT_BBL);
-    }
-    if (intrs & USB_DWC_LL_INTR_CHAN_XACTERR) {
-        if (++b->xact >= BDMA_XACT_MAX) {
-            return _bdma_fail(pipe, USB_DWC_HAL_CHAN_ERROR_XCS_XACT);
-        }
-        return _bdma_retry(pipe);
-    }
-    return b->f.split ? _bdma_split_step(pipe, intrs) : _bdma_plain_step(pipe, intrs);
-}
-
-static void _bdma_activate(pipe_t *pipe, void *xfer_desc_list, int desc_list_len, int start_idx)
-{
-    bdma_t *b = &pipe->bdma;
-    assert(!b->f.active);
-    b->list = (usb_dwc_ll_dma_qtd_t *)xfer_desc_list;
-    b->buffer = pipe->buffers[pipe->multi_buffer_control.rd_idx];   // The buffer _buffer_exec*() runs
-    b->len = (uint16_t)desc_list_len;
-    b->idx = (uint16_t)start_idx;
-    b->stop_idx = (uint16_t)start_idx;
-    b->f.active = 1;
-    b->f.soft_halt = 0;
-    pipe->chan_obj->flags.active = 1;
-    _bdma_qtd_begin(b);
-    if (b->f.periodic) {
-        _bdma_wait(pipe, 0);    // The scheduler arms it at the next SOF
-    } else {
-        _bdma_arm(pipe, false);
-    }
-}
-
-/*
-As usb_dwc_hal_chan_request_halt(): true when nothing runs, else the halt ends with the HALT_REQ event from the
-ISR: the channel's halt interrupt, or for a channel waiting (not enabled) the scheduler at the next SOF.
-*/
-static bool _bdma_request_halt(pipe_t *pipe)
-{
-    bdma_t *b = &pipe->bdma;
-    usb_dwc_hal_chan_t *chan_obj = pipe->chan_obj;
-    if (!b->f.active) {
-        return true;
-    }
-    chan_obj->flags.halt_requested = 1;
-    if (b->f.waiting) {
-        b->f.soft_halt = 1;
-    } else {
-        usb_dwc_ll_hcchar_disable_chan(chan_obj->regs);
-    }
-    return false;
-}
-
-// The engine lets go of the channel without an event (the HCD marks the pipe halted itself)
-static void _bdma_abandon(pipe_t *pipe)
-{
-    bdma_t *b = &pipe->bdma;
-    _bdma_unwait(pipe);
-    if (b->f.active && usb_dwc_ll_hcchar_chan_is_enabled(pipe->chan_obj->regs)) {
-        usb_dwc_ll_hcchar_disable_chan(pipe->chan_obj->regs);
-    }
-    b->f.active = 0;
-    b->f.soft_halt = 0;
-    pipe->chan_obj->flags.halt_requested = 0;
-}
-
-static void _bdma_sched(port_t *port, bool *yield)
-{
-    if (port->bdma_waiting == 0) {
-        return;
-    }
-    const uint16_t now = _bdma_frnum(port);
-    pipe_t *halts[16];
-    int num_halts = 0;
-    pipe_t *pipe;
-    TAILQ_FOREACH(pipe, &port->pipes_active_tailq, tailq_entry) {
-        bdma_t *b = &pipe->bdma;
-        if (!b->f.waiting) {
-            continue;
-        }
-        if (b->f.soft_halt) {
-            if (num_halts < (int)(sizeof(halts) / sizeof(halts[0]))) {
-                halts[num_halts++] = pipe;
-            }
-            continue;
-        }
-        if (!_bdma_reached(now, b->due)) {
-            continue;
-        }
-        if (b->f.split && b->f.periodic && !b->f.csplit && (now & 7) > BDMA_SSPLIT_LAST_UF) {
-            b->due = (uint16_t)(((now | 7) + 1) & BDMA_FRNUM_MASK);    // Microframe 0 of the next frame
-            continue;
-        }
-        if (b->f.periodic && !b->f.csplit) {
-            b->poll = now;      // A poll starts (_bdma_wait_poll() counts from here)
-        }
-        _bdma_unwait(pipe);
-        _bdma_arm(pipe, false);
-    }
-    // The halts requested while waiting end here, as a halt interrupt would end them
-    for (int i = 0; i < num_halts; i++) {
-        pipe = halts[i];
-        pipe->bdma.stop_idx = pipe->bdma.idx;
-        usb_dwc_hal_chan_event_t chan_event = _bdma_end(pipe, USB_DWC_HAL_CHAN_EVENT_HALT_REQ, 0);
-        hcd_pipe_event_t event = _intr_hdlr_chan_event(pipe, chan_event, yield);
-        if (event != HCD_PIPE_EVENT_NONE && pipe->callback != NULL) {
-            HCD_EXIT_CRITICAL_ISR();
-            *yield |= pipe->callback((hcd_pipe_handle_t)pipe, event, pipe->callback_arg, true);
-            HCD_ENTER_CRITICAL_ISR();
-        }
-    }
-}
-
-static void _pipe_apply_ep_char(pipe_t *pipe)
-{
-    usb_dwc_hal_chan_set_ep_char(pipe->port->hal, pipe->chan_obj, &pipe->ep_char);
-    if (!pipe->port->split_mode) {
-        return;
-    }
-    volatile usb_dwc_host_chan_regs_t *regs = pipe->chan_obj->regs;
-    bdma_t *b = &pipe->bdma;
-    usb_dwc_hcsplt_reg_t hcsplt;
-    hcsplt.val = 0;     // Also clears a split setting a channel kept from its previous pipe
-    if (b->f.split) {
-        hcsplt.prtaddr = b->tt_port;
-        hcsplt.hubaddr = b->tt_hub;
-        hcsplt.xactpos = BDMA_XACTPOS_ALL;
-        hcsplt.spltena = 1;
-        regs->hcchar_reg.lspddev = b->f.ls;     // The device's speed in the split token
-    }
-    regs->hcsplt_reg.val = hcsplt.val;
-    /*
-    HCCHAR.EC: in DMA mode 0 is reserved (undefined results); 1 is one transaction per (micro)frame for a periodic
-    channel, one packet fetched per arbitration for a non-periodic one, one immediate retry for a periodic split.
-    */
-    regs->hcchar_reg.ec = 1;
-}
-
-bool hcd_port_split_mode(hcd_port_handle_t port_hdl)
-{
-    return ((port_t *)port_hdl)->split_mode;
 }

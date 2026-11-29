@@ -383,6 +383,13 @@ esp_err_t usb_new_phy(const usb_phy_config_t *config, usb_phy_handle_t *handle_r
         USB_PHY_RCC_ATOMIC() {
             usb_utmi_hal_init(&utmi_hal_context);
         }
+        // MESHPUNK: bit 2 of the UTMI PHY's fc_06 (pre_hphy_lsie, "Dis_preamble enable" in
+        // soc/usb_utmi_struct.h) resets to 0, and usb_utmi_hal_init() writes only bits 0 and 3 of
+        // that register. With it at 0, a low-speed device behind a full-speed hub fails its first
+        // request (CHECK_SHORT_DEV_DESC); with it at 1, such a device enumerates. Host mode only.
+        if (config->otg_mode == USB_OTG_MODE_HOST) {
+            USB_UTMI.fc_06.pre_hphy_lsie = 1;
+        }
 #endif
     }
     if (config->controller == USB_PHY_CTRL_OTG) {

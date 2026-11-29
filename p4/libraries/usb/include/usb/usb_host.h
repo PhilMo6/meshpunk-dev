@@ -128,9 +128,12 @@ typedef struct {
                                        - On Full-Speed only targets, the default is the Full-Speed peripheral.
                                        - Example: peripheral_map = BIT1; installs USB host on peripheral 1.
                                        - The mapping of bits to specific peripherals is defined in the USB_DWC_LL_GET_HW() macro. */
-    bool split_mode;              /**< MESHPUNK: split transactions, so full/low-speed devices behind a high-speed hub are
-                                       reached: the controller runs in Buffer DMA mode and serves no isochronous pipe.
-                                       See usb_host_lib_split_wanted(). */
+    bool fsls_only;               /**< MESHPUNK (esp-usb 1.6.0's field): a High-Speed capable USB-OTG peripheral operates
+                                       as a Full/Low-Speed only host (HCFG.FSLSSupp): the host does not answer a
+                                       connected device's High-Speed chirp, so a high-speed hub runs at full speed and
+                                       the full/low-speed devices behind it need no transaction translator. Set at
+                                       install. No effect on a Full-Speed only peripheral. See
+                                       usb_host_lib_fsls_wanted(). */
 } usb_host_config_t;
 
 /**
@@ -172,16 +175,6 @@ typedef struct {
 esp_err_t usb_host_install(const usb_host_config_t *config);
 
 /**
- * @brief MESHPUNK: Whether a full/low-speed device on a high-speed hub was refused since the last call because the
- *        library runs without split_mode (the hub's port stays disabled); clears the flag
- *
- * The caller can install the library again with split_mode set; the devices then enumerate again.
- *
- * @return true when a device was refused
- */
-bool usb_host_lib_split_wanted(void);
-
-/**
  * @brief Uninstall the USB Host Library
  *
  * - This function should be called to uninstall the USB Host Library, thereby freeing its resources
@@ -197,6 +190,17 @@ bool usb_host_lib_split_wanted(void);
  *    - ESP_ERR_INVALID_STATE: USB Host Library is not installed, or has unfinished actions
  */
 esp_err_t usb_host_uninstall(void);
+
+/**
+ * @brief MESHPUNK: Whether a full/low-speed device on a high-speed hub was refused since the last call (this library
+ *        has no transaction translator support; the hub's port stays disabled); clears the flag
+ *
+ * The caller can install the library again with fsls_only set: the hub then runs at full speed, and the devices
+ * enumerate again without a translator.
+ *
+ * @return true when a device was refused
+ */
+bool usb_host_lib_fsls_wanted(void);
 
 /**
  * @brief Handle USB Host Library events

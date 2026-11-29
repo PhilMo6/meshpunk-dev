@@ -272,9 +272,8 @@ static void audio_stream_stop(bool dev_present) {
 // Returns true when the stream is up (registry `running`); false = retry on
 // a later pass (the monolith's audio never invalidated its profile on a
 // transient claim/alloc failure, so neither do we). A claim the host
-// refuses with ESP_ERR_NOT_SUPPORTED (no host channel left, a packet larger
-// than the FIFO takes, or the T-Display P4's split mode, which serves no
-// isochronous pipe) is refused again on every pass: the profile is dropped,
+// refuses with ESP_ERR_NOT_SUPPORTED (no host channel left, or a packet
+// larger than the FIFO takes) is refused again on every pass: the profile is dropped,
 // so want() turns false and the core takes it as the driver giving up on
 // the device.
 static bool audio_stream_start() {

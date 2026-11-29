@@ -102,8 +102,9 @@ typedef struct {
 } hub_driver_t;
 
 static hub_driver_t *p_hub_driver_obj = NULL;
-// MESHPUNK: a full/low-speed device on a high-speed hub was refused because split mode is off
-static bool s_split_wanted = false;
+
+// MESHPUNK: a full/low-speed device on a high-speed hub was refused (no transaction translator support)
+static bool s_fsls_wanted = false;
 
 const char *HUB_DRIVER_TAG = "HUB";
 
@@ -151,8 +152,7 @@ static bool root_port_callback(hcd_port_handle_t port_hdl, hcd_port_event_t port
  *
  * @return esp_err_t
  */
-static esp_err_t dev_tree_node_new(usb_device_handle_t parent_dev_hdl, uint8_t parent_port_num, usb_speed_t speed,
-                                   uint8_t tt_hub_addr, uint8_t tt_port)
+static esp_err_t dev_tree_node_new(usb_device_handle_t parent_dev_hdl, uint8_t parent_port_num, usb_speed_t speed)
 {
     esp_err_t ret;
     // Allocate memory for a new device tree node
@@ -181,8 +181,6 @@ static esp_err_t dev_tree_node_new(usb_device_handle_t parent_dev_hdl, uint8_t p
         // TODO: IDF-10023 Move parent-child tree management responsibility to Hub Driver
         .parent_dev_hdl = parent_dev_hdl,
         .parent_port_num = parent_port_num,
-        .tt_hub_addr = tt_hub_addr,     // MESHPUNK
-        .tt_port = tt_port,             // MESHPUNK
     };
 
     ret = usbh_devs_add(&params);
@@ -346,36 +344,22 @@ static void ext_port_event_callback(ext_port_hdl_t port_hdl, ext_port_event_data
         // TODO: IDF-10023 Move responsibility of parent-child tree building to Hub Driver instead of USBH
         usb_device_info_t parent_dev_info;
         ESP_ERROR_CHECK(usbh_dev_get_info(event_data->connected.parent_dev_hdl, &parent_dev_info));
-        /*
-        MESHPUNK: a full/low-speed device on a high-speed hub is reached through that hub's transaction translator
-        (TT), which the HCD's split mode drives (hcd_port_split_mode()); below a full-speed hub the device shares the
-        translator its parent is reached through. Without split mode the port stays disabled, as before, and
-        s_split_wanted asks the host library's user to install the host again in split mode
-        (usb_host_lib_split_wanted()).
-        */
-        uint8_t tt_hub_addr = 0;
-        uint8_t tt_port = 0;
         if (parent_dev_info.speed == USB_SPEED_HIGH) {
             if (port_speed != parent_dev_info.speed) {
-                if (!hcd_port_split_mode(p_hub_driver_obj->constant.root_port_hdl)) {
-                    ESP_LOGE(HUB_DRIVER_TAG, "Connected device is %s, transaction translator (TT) needs split mode",
-                    (char *[]) {
-                        "LS", "FS", "HS"
-                    }[port_speed]);
-                    HUB_DRIVER_ENTER_CRITICAL();
-                    s_split_wanted = true;
-                    HUB_DRIVER_EXIT_CRITICAL();
-                    goto new_ds_dev_err;
-                }
-                tt_hub_addr = parent_dev_info.dev_addr;
-                tt_port = event_data->connected.parent_port_num;
+                ESP_LOGE(HUB_DRIVER_TAG, "Connected device is %s, transaction translator (TT) is not supported",
+                (char *[]) {
+                    "LS", "FS", "HS"
+                }[port_speed]);
+                // MESHPUNK: the library's user can install the host again full/low-speed only
+                // (usb_host_lib_fsls_wanted()): the hub then runs at full speed and needs no translator
+                HUB_DRIVER_ENTER_CRITICAL();
+                s_fsls_wanted = true;
+                HUB_DRIVER_EXIT_CRITICAL();
+                goto new_ds_dev_err;
             }
-        } else {
-            ESP_ERROR_CHECK(usbh_dev_get_tt(event_data->connected.parent_dev_hdl, &tt_hub_addr, &tt_port));
         }
 
-        if (dev_tree_node_new(event_data->connected.parent_dev_hdl, event_data->connected.parent_port_num, port_speed,
-                              tt_hub_addr, tt_port) != ESP_OK) {
+        if (dev_tree_node_new(event_data->connected.parent_dev_hdl, event_data->connected.parent_port_num, port_speed) != ESP_OK) {
             ESP_LOGE(HUB_DRIVER_TAG, "Failed to add new downstream device");
             goto new_ds_dev_err;
         }
@@ -417,7 +401,7 @@ static void root_port_handle_events(hcd_port_handle_t root_port_hdl)
             goto new_dev_err;
         }
 
-        if (dev_tree_node_new(NULL, 0, speed, 0, 0) != ESP_OK) {
+        if (dev_tree_node_new(NULL, 0, speed) != ESP_OK) {
             ESP_LOGE(HUB_DRIVER_TAG, "Failed to add new device");
             goto new_dev_err;
         }
@@ -586,6 +570,7 @@ esp_err_t hub_install(hub_config_t *hub_config, void **client_ret)
         .callback = root_port_callback,
         .callback_arg = NULL,
         .context = NULL,
+        .fsls_only = hub_config->fsls_only,     // MESHPUNK
     };
     hcd_port_handle_t root_port_hdl;
 
@@ -633,6 +618,16 @@ err_ext_port:
 #endif // ENABLE_USB_HUBS
     heap_caps_free(hub_driver_obj);
     return ret;
+}
+
+bool hub_fsls_wanted_take(void)
+{
+    // MESHPUNK: see hub.h
+    HUB_DRIVER_ENTER_CRITICAL();
+    const bool wanted = s_fsls_wanted;
+    s_fsls_wanted = false;
+    HUB_DRIVER_EXIT_CRITICAL();
+    return wanted;
 }
 
 esp_err_t hub_uninstall(void)
@@ -885,14 +880,4 @@ esp_err_t hub_process(void)
     }
 
     return ESP_OK;
-}
-
-bool hub_split_wanted_take(void)
-{
-    // MESHPUNK: see hub.h
-    HUB_DRIVER_ENTER_CRITICAL();
-    const bool wanted = s_split_wanted;
-    s_split_wanted = false;
-    HUB_DRIVER_EXIT_CRITICAL();
-    return wanted;
 }

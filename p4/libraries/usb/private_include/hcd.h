@@ -158,8 +158,6 @@ typedef struct {
     const hcd_fifo_settings_t *fifo_config; /**< Optional pointer to custom FIFO config.
                                                  If NULL, default configuration is used. */
     unsigned peripheral_map;                /**< Bit map of USB-OTG peripherals that belong to HCD. Set to zero to use default */
-    bool split_mode;                        /**< MESHPUNK: run the ports in Buffer DMA mode with split transactions
-                                                 (full/low-speed devices behind a high-speed hub; no isochronous pipes) */
 } hcd_config_t;
 
 /**
@@ -170,6 +168,9 @@ typedef struct {
     void *callback_arg;                     /**< User argument for HCD port callback */
     void *context;                          /**< Context variable used to associate the port with upper layer object */
     unsigned peripheral_idx;                /**< Index of USB peripheral this port belongs to. Index numbers are defined in USB_DWC_LL_GET_HW */
+    bool fsls_only;                         /**< MESHPUNK (esp-usb 1.6.0's field): a High-Speed capable peripheral runs
+                                                 as a Full/Low-Speed only host (HCFG.FSLSSupp, programmed at every
+                                                 power-on of the port). No effect on Full-Speed only peripherals. */
 } hcd_port_config_t;
 
 /**
@@ -184,9 +185,6 @@ typedef struct {
     const usb_ep_desc_t *ep_desc;           /**< Pointer to endpoint descriptor of the pipe */
     usb_speed_t dev_speed;                  /**< Speed of the device */
     uint8_t dev_addr;                       /**< Device address of the pipe */
-    uint8_t tt_hub_addr;                    /**< MESHPUNK: address of the high-speed hub whose transaction translator
-                                                 reaches the device; 0 when the device needs none */
-    uint8_t tt_port;                        /**< MESHPUNK: that hub's port the device is reached through */
 } hcd_pipe_config_t;
 
 // --------------------------------------------- Host Controller Driver ------------------------------------------------
@@ -307,15 +305,6 @@ hcd_port_state_t hcd_port_get_state(hcd_port_handle_t port_hdl);
  *    - ESP_ERR_INVALID_ARG: Invalid arguments
  */
 esp_err_t hcd_port_get_speed(hcd_port_handle_t port_hdl, usb_speed_t *speed);
-
-/**
- * @brief MESHPUNK: Whether the port runs in split mode (hcd_config_t.split_mode): Buffer DMA with split
- *        transactions, so full/low-speed devices behind a high-speed hub can be reached
- *
- * @param[in] port_hdl Port handle
- * @return true in split mode
- */
-bool hcd_port_split_mode(hcd_port_handle_t port_hdl);
 
 /**
  * @brief Handle a ports event

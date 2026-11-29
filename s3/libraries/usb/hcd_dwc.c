@@ -869,6 +869,16 @@ static hcd_pipe_event_t _intr_hdlr_chan(pipe_t *pipe, usb_dwc_hal_chan_t *chan_o
         break;
     }
     case USB_DWC_HAL_CHAN_EVENT_ERROR: {
+        if (!pipe->multi_buffer_control.buffer_is_executing) {
+            /*
+            MESHPUNK (esp-usb 1.6.1's fix): a channel error with no buffer executing on the pipe. An ESP32-P4 gives
+            one when a device is unplugged while its pipes are being halted and flushed: the flush has retired every
+            buffer already. Marking a buffer done here would underflow buffer_num_to_exec and parse an empty slot
+            (_buffer_parse() asserts urb != NULL), so the event is dropped.
+            */
+            ESP_DRAM_LOGD(HCD_DWC_TAG, "Channel error with no buffer executing, ignored");
+            break;
+        }
         // Get and store the pipe error event
         usb_dwc_hal_chan_error_t chan_error = usb_dwc_hal_chan_get_error(chan_obj);
         pipe->last_event = pipe_decode_error_event(chan_error);
@@ -1990,6 +2000,10 @@ esp_err_t hcd_pipe_free(hcd_pipe_handle_t pipe_hdl)
     TAILQ_REMOVE(&pipe->port->pipes_idle_tailq, pipe, tailq_entry);
     pipe->port->num_pipes_idle--;
     usb_dwc_hal_chan_free(pipe->port->hal, pipe->chan_obj);
+    // MESHPUNK: usb_dwc_hal_chan_free() takes a periodic channel off the frame list; written back to memory here,
+    // as hcd_pipe_alloc() writes back its additions, so the scheduler stops reading the freed channel's entries
+    // (an empty macro on the ESP32-S3, whose internal RAM is not behind a cache)
+    CACHE_SYNC_FRAME_LIST(pipe->port->frame_list);
     HCD_EXIT_CRITICAL();
 
     // Free pipe resources

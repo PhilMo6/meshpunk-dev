@@ -179,23 +179,23 @@ static uint32_t fifo_in_limit(FifoSplit s) { return (fifo_rx_lines(s) - 3) * 4; 
 #endif
 
 #if CONFIG_IDF_TARGET_ESP32P4
-// The P4's high-speed port reaches a full/low-speed device behind a
-// high-speed hub only through the hub's transaction translator, with split
-// transactions (p4/libraries/usb, the host library with the MESHPUNK split
-// mode). Split mode runs the controller in Buffer DMA and serves no
-// isochronous pipe, so a host session starts without it; when the host
-// library refuses such a device (usb_host_lib_split_wanted()) the usb_task
-// loop installs the library again in split mode (host_reinstall_split) and
-// every attached device enumerates again. Split mode ends when host mode
-// stops, or when every device it served has gone (s_split_idle) and the
-// device that connects next does not need it (not a full/low-speed device
-// behind a hub): the library is installed again without it and that device
-// enumerates again (s_split_leave), so a webcam plugged in after a keyboard
-// on a hub works. A hub does not count as that device, and a device that
-// connects while split mode still serves one changes nothing.
-static bool s_split_mode  = false;
-static bool s_split_idle  = false;      // split mode is on and the device table emptied by a disconnect
-static bool s_split_leave = false;      // describe_device asked for the reinstall without split mode
+// The P4's high-speed port would reach a full/low-speed device behind a
+// high-speed hub only through the hub's transaction translator, which the
+// host library does not drive: it refuses such a device
+// (usb_host_lib_fsls_wanted()). The usb_task loop then installs the library
+// again full/low-speed only (p4/libraries/usb, fsls_only: HCFG.FSLSSupp),
+// so the core answers no high-speed chirp, a high-speed hub runs at full
+// speed, and every attached device enumerates again at full or low speed,
+// isochronous pipes (cameras, audio) included, as on the S3 boards
+// (host_reinstall_fs). The mode ends when host mode stops, or when every
+// device it served has gone (s_fs_idle) and the device that connects next is
+// on the port itself, not behind a hub: the library is installed again
+// without it and that device enumerates again (s_fs_leave), at high speed
+// when it has it. A hub does not count as that device, and a device that
+// connects while the mode still serves one changes nothing.
+static bool s_fs_only  = false;
+static bool s_fs_idle  = false;         // full-speed-only mode is on and the device table emptied by a disconnect
+static bool s_fs_leave = false;         // describe_device asked for the reinstall without it
 #endif
 
 static void (*s_prefs_save)()   = nullptr;
@@ -2247,7 +2247,7 @@ static void describe_device(UsbDev* ud, uint8_t addr) {
     ud->info.connected = true;
 
 #if CONFIG_IDF_TARGET_ESP32P4
-    bool needs_split = true;            // unknown counts as needing it: split mode is kept
+    bool behind_hub = true;             // unknown counts as behind a hub: full-speed-only mode is kept
 #endif
 #if ESP_IDF_VERSION_MAJOR >= 5
     bool full_speed = false;            // the device runs at full speed (the walk below)
@@ -2262,8 +2262,7 @@ static void describe_device(UsbDev* ud, uint8_t addr) {
         full_speed = info.speed == USB_SPEED_FULL;
 #endif
 #if CONFIG_IDF_TARGET_ESP32P4
-        // Split transactions serve a full/low-speed device behind a hub.
-        needs_split = info.speed != USB_SPEED_HIGH && info.parent.dev_hdl != NULL;
+        behind_hub = info.parent.dev_hdl != NULL;
         ulog("speed: %s", info.speed == USB_SPEED_HIGH ? "high (480M)" :
                           info.speed == USB_SPEED_FULL ? "full (12M)" : "low (1.5M)");
 #else
@@ -2300,11 +2299,11 @@ static void describe_device(UsbDev* ud, uint8_t addr) {
     }
 
 #if CONFIG_IDF_TARGET_ESP32P4
-    // The first device after split mode's devices have gone (see s_split_mode).
-    if (s_split_mode && s_split_idle) {
-        s_split_idle = false;
-        if (!needs_split) {
-            s_split_leave = true;       // the loop reinstalls; the device stays open for host_release
+    // The first device after full-speed-only mode's devices have gone (see s_fs_only).
+    if (s_fs_only && s_fs_idle) {
+        s_fs_idle = false;
+        if (!behind_hub) {
+            s_fs_leave = true;          // the loop reinstalls; the device stays open for host_release
             return;
         }
     }
@@ -2658,7 +2657,7 @@ static esp_err_t host_install(void) {
     }
 #endif
 #if CONFIG_IDF_TARGET_ESP32P4
-    host_cfg.split_mode = s_split_mode;
+    host_cfg.fsls_only = s_fs_only;
 #endif
     esp_err_t err = usb_host_install(&host_cfg);
     if (err != ESP_OK) {
@@ -2674,7 +2673,7 @@ static esp_err_t host_install(void) {
          (unsigned)(f.ptx_fifo_lines * 4));
 #endif
 #if CONFIG_IDF_TARGET_ESP32P4
-    if (s_split_mode) ulog("Split mode on: no isochronous pipe (webcam, audio) while it lasts");
+    if (s_fs_only) ulog("Full speed only: every device on the port runs at full or low speed while it lasts");
 #endif
 
     usb_host_client_config_t client_cfg = {};
@@ -2751,17 +2750,17 @@ static void host_reinstall(FifoSplit sp) {
 #endif
 
 #if CONFIG_IDF_TARGET_ESP32P4
-// The host library installed again with split mode on or off (s_split_mode):
+// The host library installed again full/low-speed only, or not (s_fs_only):
 // the attached devices enumerate again under it. A failed install ends host
 // mode.
-static void host_reinstall_split(bool on) {
+static void host_reinstall_fs(bool on) {
     const esp_err_t uerr = host_release();
-    if (uerr != ESP_OK) ulog("Split mode: uninstall: %s", esp_err_to_name(uerr));
-    s_split_mode  = on;
-    s_split_idle  = false;
-    s_split_leave = false;
+    if (uerr != ESP_OK) ulog("Full speed only: uninstall: %s", esp_err_to_name(uerr));
+    s_fs_only  = on;
+    s_fs_idle  = false;
+    s_fs_leave = false;
     if (host_install() != ESP_OK) {
-        ulog("Split mode: host did not come back, host mode stops");
+        ulog("Full speed only: host did not come back, host mode stops");
         s_stop_req = true;
     }
 }
@@ -2830,7 +2829,7 @@ static void usb_task(void*) {
             if (dev_count() == 0) s_split_changed = false;   // the next device may change the split
 #endif
 #if CONFIG_IDF_TARGET_ESP32P4
-            if (s_split_mode && dev_count() == 0) s_split_idle = true;   // split mode has no device left
+            if (s_fs_only && dev_count() == 0) s_fs_idle = true;   // full-speed-only mode has no device left
 #endif
         }
         while (s_new_count > 0) {
@@ -2851,7 +2850,7 @@ static void usb_task(void*) {
             if (s_split_change) break;
 #endif
 #if CONFIG_IDF_TARGET_ESP32P4
-            if (s_split_leave) break;
+            if (s_fs_leave) break;
 #endif
         }
         if (s_rescan_req) {
@@ -2876,19 +2875,19 @@ static void usb_task(void*) {
         }
 #endif
 #if CONFIG_IDF_TARGET_ESP32P4
-        // Split mode's devices have gone and the device just described does
-        // not need it: the host comes back without it before any driver
-        // starts (host_release clears the probes).
-        if (s_split_leave) {
-            ulog("Split mode off: its devices are gone and this one does not need it; host restarts");
-            host_reinstall_split(false);
+        // Full-speed-only mode's devices have gone and the device just
+        // described is on the port itself: the host comes back without it
+        // before any driver starts (host_release clears the probes).
+        if (s_fs_leave) {
+            ulog("Full speed only off: its devices are gone and this one is on the port itself; host restarts");
+            host_reinstall_fs(false);
             continue;
         }
         // The host library refused a full/low-speed device behind a
-        // high-speed hub: the host comes back in split mode.
-        if (!s_split_mode && usb_host_lib_split_wanted()) {
-            ulog("Hub: FS/LS device behind a HS hub; host restarts in split mode");
-            host_reinstall_split(true);
+        // high-speed hub: the host comes back full/low-speed only.
+        if (!s_fs_only && usb_host_lib_fsls_wanted()) {
+            ulog("Hub: FS/LS device behind a HS hub; host restarts full speed only");
+            host_reinstall_fs(true);
             continue;
         }
 #endif
@@ -3006,10 +3005,10 @@ bool usb_manager_start() {
     s_split_changed = false;
 #endif
 #if CONFIG_IDF_TARGET_ESP32P4
-    s_split_mode  = false;                  // each host session starts in Scatter/Gather DMA
-    s_split_idle  = false;
-    s_split_leave = false;
-    (void)usb_host_lib_split_wanted();      // a refusal from the last session is not this one's
+    s_fs_only  = false;                     // each host session starts at high speed
+    s_fs_idle  = false;
+    s_fs_leave = false;
+    (void)usb_host_lib_fsls_wanted();       // a refusal from the last session is not this one's
 #endif
     s_client = NULL; s_running = true;
     for (int i = 0; i < s_ndrv; i++) {

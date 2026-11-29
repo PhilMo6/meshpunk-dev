@@ -83,8 +83,6 @@ struct device_s {
         uint8_t parent_port_num;                           /**< Device's parent port number. 0 if device connected to the root port */
         usb_speed_t speed;                          /**< Device's speed */
         unsigned int uid;                           /**< Device's Unique ID */
-        uint8_t tt_hub_addr;                        /**< MESHPUNK: transaction translator's hub address (0: none) */
-        uint8_t tt_port;                            /**< MESHPUNK: transaction translator's hub port */
         /*
         These fields are can only be changed when enum_lock is set, thus can be treated as constant
         */
@@ -330,8 +328,6 @@ static esp_err_t endpoint_alloc(device_t *dev_obj, const usb_ep_desc_t *ep_desc,
         .ep_desc = ep_desc,
         .dev_speed = dev_obj->constant.speed,
         .dev_addr = dev_obj->constant.address,
-        .tt_hub_addr = dev_obj->constant.tt_hub_addr,   // MESHPUNK
-        .tt_port = dev_obj->constant.tt_port,           // MESHPUNK
     };
     ret = hcd_pipe_alloc(dev_obj->constant.port_hdl, &pipe_config, &pipe_hdl);
     if (ret != ESP_OK) {
@@ -381,8 +377,6 @@ static esp_err_t device_alloc(usbh_dev_params_t *params, device_t **dev_obj_ret)
         .ep_desc = NULL,    // No endpoint descriptor means we're allocating a pipe for EP0
         .dev_speed = params->speed,
         .dev_addr = 0,
-        .tt_hub_addr = params->tt_hub_addr,     // MESHPUNK
-        .tt_port = params->tt_port,             // MESHPUNK
     };
     hcd_pipe_handle_t default_pipe_hdl;
     ret = hcd_pipe_alloc(params->root_port_hdl, &pipe_config, &default_pipe_hdl);
@@ -398,8 +392,6 @@ static esp_err_t device_alloc(usbh_dev_params_t *params, device_t **dev_obj_ret)
     dev_obj->constant.parent_port_num = params->parent_port_num;
     dev_obj->constant.speed = params->speed;
     dev_obj->constant.uid = params->uid;
-    dev_obj->constant.tt_hub_addr = params->tt_hub_addr;    // MESHPUNK
-    dev_obj->constant.tt_port = params->tt_port;            // MESHPUNK
     // Note: Enumeration related dev_obj->constant fields are initialized later using usbh_dev_set_...() functions
     // Write-back device object
     *dev_obj_ret = dev_obj;
@@ -1121,16 +1113,6 @@ esp_err_t usbh_dev_get_info(usb_device_handle_t dev_hdl, usb_device_info_t *dev_
     dev_info->str_desc_product = dev_obj->constant.str_desc_product;
     dev_info->str_desc_serial_num = dev_obj->constant.str_desc_ser_num;
 
-    return ESP_OK;
-}
-
-esp_err_t usbh_dev_get_tt(usb_device_handle_t dev_hdl, uint8_t *tt_hub_addr, uint8_t *tt_port)
-{
-    // MESHPUNK: see usbh.h
-    USBH_CHECK(dev_hdl != NULL && tt_hub_addr != NULL && tt_port != NULL, ESP_ERR_INVALID_ARG);
-    device_t *dev_obj = (device_t *)dev_hdl;
-    *tt_hub_addr = dev_obj->constant.tt_hub_addr;
-    *tt_port = dev_obj->constant.tt_port;
     return ESP_OK;
 }
 

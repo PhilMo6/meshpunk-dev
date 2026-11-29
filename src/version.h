@@ -690,12 +690,14 @@
 //                  take USB cameras: MJPEG, at full speed), as on a
 //                  T-Display P4 without its camera module. On the T-Display
 //                  P4 a full- or low-speed device behind a high-speed hub
-//                  restarts host mode once in split mode, which runs no
-//                  isochronous pipe (USB cameras, audio). Split mode ends
-//                  when host mode stops, or when every device it served has
-//                  gone and the device that connects next is not such a
-//                  device (host mode restarts once more for it). No ELF
-//                  host_export.
+//                  restarts host mode once at full speed only: every device
+//                  on the port then runs at full or low speed, a high-speed
+//                  hub too, with isochronous pipes (USB cameras, audio) as
+//                  on the S3 boards. The mode ends when host mode stops, or
+//                  when every device it served has gone and the device that
+//                  connects next is on the port itself, not behind a hub
+//                  (host mode restarts once more for it, at high speed). No
+//                  ELF host_export.
 //                  ALSO this level, USB cameras: the firmware has no webcam
 //                  driver of its own. A USB camera is served by a driver
 //                  module (the catalog's driver "uvc": `uvc.drv.elf`,

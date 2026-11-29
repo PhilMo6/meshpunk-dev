@@ -507,7 +507,6 @@ esp_err_t usb_host_install(const usb_host_config_t *config)
         .intr_flags = config->intr_flags,
         .peripheral_map = peripheral_map,
         .fifo_config = NULL, // Default: use bias strategy from Kconfig
-        .split_mode = config->split_mode,   // MESHPUNK
     };
 
     // Check if user has provided a custom FIFO configuration
@@ -566,6 +565,7 @@ esp_err_t usb_host_install(const usb_host_config_t *config)
         .proc_req_cb_arg = NULL,
         .event_cb = hub_event_callback,
         .event_cb_arg = NULL,
+        .fsls_only = config->fsls_only,     // MESHPUNK
     };
     ret = hub_install(&hub_config, &host_lib_obj->constant.hub_client);
     if (ret != ESP_OK) {
@@ -615,10 +615,10 @@ alloc_err:
     return ret;
 }
 
-bool usb_host_lib_split_wanted(void)
+bool usb_host_lib_fsls_wanted(void)
 {
     // MESHPUNK: see usb_host.h
-    return hub_split_wanted_take();
+    return hub_fsls_wanted_take();
 }
 
 esp_err_t usb_host_uninstall(void)
