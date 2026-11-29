@@ -3499,6 +3499,8 @@ static const char *kPackStalePaths[] = {
 // consumed in setupLuaVGL() once LVGL is up and a splash can be shown.
 // Extraction used to run before display init, and the minutes-long dark
 // screen made users think the boot hung and power-cycle mid-extract.
+// While it is set, setup() loads no protocol module (pack_unpack_ahead);
+// setupLuaVGL() restarts the device after a successful unpack.
 static bool s_pack_extract_pending = false;
 
 // Progress label on the unpack splash (non-null only while it is showing).
@@ -3734,6 +3736,20 @@ static void ensure_data_partition() {
   esp_restart();
 }
 #endif  // MESHPUNK_EMBED_PACK
+
+// True from the LittleFS mount until setupLuaVGL() runs this boot's pack
+// unpack (release builds; always false without an embedded pack). setup()
+// loads no protocol module while it is true: the drive's copies are the ones
+// the unpack replaces, and they can be another firmware generation's builds
+// (a drive updated from an ESP-IDF 4.4 release holds generation-0 modules,
+// which this firmware's elf_loader refuses).
+static bool pack_unpack_ahead() {
+#ifdef MESHPUNK_EMBED_PACK
+  return s_pack_extract_pending;
+#else
+  return false;
+#endif
+}
 
 // _inflate(data [, max_out]) -> data | data, true | nil, err
 // One-shot decompressor over the ROM's tinfl, for Lua (the Web app's gzip
@@ -7438,9 +7454,19 @@ void setupLuaVGL() {
     bool pack_ok = extract_data_pack();
 
     if (pack_ok) {
-      // The emoji font's blob open (L:/emojis.bin) ran in setupLvgl, before
-      // the file existed on a fresh filesystem; re-open it now that it does.
-      emoji_font_reload(false);
+      // This boot loaded no protocol module (pack_unpack_ahead), and it read
+      // the fonts and the emoji blob before the unpack wrote them. The restart
+      // (the _system_reboot sequence) starts them all from the unpacked
+      // drive; the next boot's marker check finds nothing to unpack.
+      lv_label_set_text(s_pack_splash_label,
+          "First-time setup\n\n"
+          "Unpacking done.\n"
+          "Restarting...");
+      lv_refr_now(NULL);
+      delay(1000);
+      meshpunk_persist_and_quiesce("restart after the data pack unpack");
+      display_dev_sleep(true);
+      ESP.restart();
     } else {
       // The marker is written last, so a failed pass retries on the next boot
       // (see extract_data_pack). Tell the user instead of silently moving on.
@@ -7794,7 +7820,8 @@ void setup() {
     // Fresh/wiped filesystem or a firmware update with new bundled files: the
     // pack embedded in this binary must be extracted. Deferred to setupLuaVGL()
     // so the display is up and a progress splash shows during the minutes-long
-    // unpack (see s_pack_extract_pending).
+    // unpack (see s_pack_extract_pending). This boot loads no protocol module
+    // and restarts after the unpack (pack_unpack_ahead).
     s_pack_extract_pending = pack_needs_extract();
     if (s_pack_extract_pending)
       SLog.println("[PACK] extraction needed - deferred until display is up");
@@ -7816,6 +7843,13 @@ void setup() {
                        rr == ESP_RST_INT_WDT  ? "interrupt WDT" :
                        rr == ESP_RST_BROWNOUT ? "brownout" :
                        rr == ESP_RST_SW       ? "software restart" :
+#if ESP_IDF_VERSION_MAJOR >= 5
+                       // The chip's USB-UART or USB-Serial-JTAG reset
+                       // (esp_system reset_reason.c), e.g. RTS on the
+                       // USB-Serial-JTAG port. ESP-IDF 4.4.7's
+                       // esp_reset_reason_t has no ESP_RST_USB.
+                       rr == ESP_RST_USB      ? "USB peripheral" :
+#endif
                        rr == ESP_RST_POWERON  ? "power-on" : "other";
       bool in_standby = LittleFS.exists("/standby_bc");
       SLog.printf("[BOOT] reset reason: %d (%s)%s\n", (int)rr, rn,
@@ -7945,7 +7979,8 @@ void setup() {
   }
 
   proto_pool_init();
-  lora_proto_select_and_load();
+  if (pack_unpack_ahead()) lora_proto_select_none_this_boot();
+  else                     lora_proto_select_and_load();
 
   host_rtc = new VolatileRTCClock();
   // Hardware clock chip seed (rtc_dev.h; boards without a chip read false):
@@ -7965,8 +8000,14 @@ void setup() {
   // before the Lua session (on the NimBLE builds, the ESP-IDF 5 S3 boards and
   // the P4, controller and host come up with the transport in
   // ble_proto_start()); the protocol's start() opens the GATT service in
-  // ble_proto_start() below.
-  ble_proto_select_and_init();
+  // ble_proto_start() below. On a boot that unpacks the data pack
+  // (pack_unpack_ahead) the slot stays at its initial "none", as for a
+  // "none" selection, and the boot restarts after the unpack.
+  if (pack_unpack_ahead())
+    SLog.printf("[BLEPROTO] active: none this boot ('%s' selected) - the data pack unpacks first, then a restart\n",
+                ble_proto_requested());
+  else
+    ble_proto_select_and_init();
   // The S3's NimBLE builds: one Bluetooth controller start and stop here,
   // while the internal heap is still one large block, so the controller's
   // permanent interrupt descriptor is made now (ble_transport.cpp).

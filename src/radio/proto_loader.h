@@ -15,6 +15,11 @@
 //   4. mesh_task calls lora_proto_loop() every tick (Core 1, MESH_LOCK held).
 
 void lora_proto_select_and_load(void);
+// Step 2 on a boot that unpacks the release's data pack (main.cpp): the
+// no-radio protocol, no package read and no notice. The unpack replaces the
+// drive's protocol modules and the boot restarts after it, so the selection
+// loads on the next boot. The requested protocol is left untouched.
+void lora_proto_select_none_this_boot(void);
 const LoraProtoOps* lora_proto_ops(void);   // never NULL
 
 bool lora_proto_start(void);           // false = radio not running

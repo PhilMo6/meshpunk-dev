@@ -75,7 +75,7 @@ your hardware.
 - For updates you no longer need a computer: Settings > Firmware on the device checks GitHub over WiFi and installs the new release, or installs a -firmware.bin copied to the SD card (see "Updating on the device" below). Flashing the -firmware.bin here works too: it updates the firmware AND refreshes MeshPunk's bundled files automatically on the next boot (your settings and messages are kept)
 2. Go to https://meshcore.io/flasher scroll to bottom and click on Custom Firmware
 3. Select the firmware release you downloaded. If it is the merged firmware it will erase your filesystem to replace it with the Meshpunk one! The flasher will give you a warning about this.
-4. Flash the firmware and wait. The MeshPunk logo shows while the device starts up; the first start after an install also unpacks the bundled files, which takes about a minute before the home screen appears.
+4. Flash the firmware and wait. The MeshPunk logo shows while the device starts up; the first start after an install also unpacks the bundled files, which takes about a minute, then restarts once before the home screen appears.
 5. It is highly suggested to use a SD card to persist your mesh and firmware settings.
 6. Go to the radio settings and set them to your local default.
 7. Set your extra settings, RX boost, Contact Overwrite, and Message Repeat
@@ -111,7 +111,7 @@ Settings > Firmware updates MeshPunk without a computer:
 
 - **Check for update** looks up the latest release on GitHub over WiFi and downloads this device's `-firmware.bin` to the SD card (to internal flash when no card is present).
 - **Scan SD card for a release file** finds a `meshpunk-<board>-<version>-firmware.bin` you copied to the card (root, `/meshpunk` or `/meshpunk/ota`), for example through USB drive mode.
-- Every file is verified (image header and built-in SHA-256) before **Restart to install** hands it to the updater partition, which writes it, restarts, and unpacks the new bundled files on the first boot. Settings, messages and contacts are kept.
+- Every file is verified (image header and built-in SHA-256) before **Restart to install** hands it to the updater partition, which writes it and restarts; the first boot unpacks the new bundled files and restarts once more. Settings, messages and contacts are kept.
 - A device flashed before the updater existed shows "layout predates on-device updates": flash the `-merged.bin` once by USB, then updates work from the page.
 - Recovery: if the main firmware ever fails to start, copy a release `-firmware.bin` for the device into `/meshpunk/ota/` on the SD card and restart; the updater installs it.
 - The updater has its own screen: it shows the job, verifies the file again, draws a progress bar while writing, and restarts when done. Do not power off while it writes; if that happens anyway, it simply runs the same job again on the next start.
@@ -125,7 +125,7 @@ MeshPunk can also be installed through [bmorcelli's Launcher](https://github.com
 
 1. Download your device's Launcher image from the releases page: `meshpunk-tdeck-<version>-launcher.bin` (T-Deck) or `meshpunk-wio_l2-<version>-launcher.bin` (Wio Tracker L2).
 2. Install it through the Launcher: from a FAT32 SD card, through the WebUI, or as a direct download URL / OTA.
-3. On the first boot MeshPunk sets up its filesystem and unpacks its bundled files (about a minute). After that it boots normally.
+3. On the first boot MeshPunk sets up its filesystem, unpacks its bundled files (about a minute) and restarts once. After that it boots normally.
 
 Notes:
 

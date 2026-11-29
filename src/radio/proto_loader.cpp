@@ -295,6 +295,13 @@ void lora_proto_select_and_load(void) {
                 ops->id, ops->name ? ops->name : "", drv, (unsigned)proto_pool_free_bytes());
 }
 
+void lora_proto_select_none_this_boot(void) {
+    s_ops = &none_proto_ops;
+    lora_proto_mark_active("none");
+    SLog.printf("[PROTO] active: none this boot ('%s' selected) - the data pack unpacks first, then a restart\n",
+                lora_proto_requested());
+}
+
 const LoraProtoOps* lora_proto_ops(void) { return s_ops; }
 
 bool lora_proto_start(void) {
