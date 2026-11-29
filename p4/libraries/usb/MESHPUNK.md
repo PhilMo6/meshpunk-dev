@@ -66,3 +66,13 @@ reports a refused device.
   report, `hcd_urb_enqueue()` refuses it (ESP_ERR_INVALID_STATE) and
   `handle_complete()` aborts (ESP_ERROR_CHECK). The same edit is in
   `s3/libraries/usb`.
+
+## MESHPUNK edit: an isochronous URB's span checked against the fill's bound
+
+- `hcd_dwc.c`, `hcd_urb_enqueue()`: refuses (ESP_ERR_INVALID_SIZE) an
+  isochronous URB whose packets times the pipe's interval exceed
+  `XFER_LIST_LEN_ISOC - XFER_LIST_ISOC_MARGIN` (61 (micro)frames), the bound
+  `_buffer_fill_isoc()` asserts. ESP-IDF 5.5.6 refuses only above
+  `XFER_LIST_LEN_ISOC` (64), so a URB spanning 62-64 passes the check and
+  then aborts the firmware in that assert (assertions are on in the P4 and
+  S3 builds). The same edit is in `s3/libraries/usb`.

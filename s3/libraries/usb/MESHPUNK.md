@@ -24,8 +24,21 @@ Copied: every file but `test_apps/` and `host_test/` (checked identical with
   `handle_complete()` aborts (ESP_ERROR_CHECK). The same edit is in
   `p4/libraries/usb`.
 
+## MESHPUNK edit: an isochronous URB's span checked against the fill's bound
+
+- `hcd_dwc.c`, `hcd_urb_enqueue()`: refuses (ESP_ERR_INVALID_SIZE) an
+  isochronous URB whose packets times the pipe's interval exceed
+  `XFER_LIST_LEN_ISOC - XFER_LIST_ISOC_MARGIN` (61 (micro)frames), the bound
+  `_buffer_fill_isoc()` asserts. ESP-IDF 5.5.6 refuses only above
+  `XFER_LIST_LEN_ISOC` (64), so a URB spanning 62-64 passes the check and
+  then aborts the firmware in that assert (assertions are on in the P4 and
+  S3 builds). The same edit is in `p4/libraries/usb`.
+
 ## Comparing with a newer ESP-IDF
 
 `diff -r -x test_apps -x host_test <idf>/components/usb s3/libraries/usb`
-shows the edit. A newer ESP-IDF needs it while its `device_enable_int_ep()`
-enqueues the interrupt URB without testing whether it is enqueued.
+shows the edits. A newer ESP-IDF needs the first while its
+`device_enable_int_ep()` enqueues the interrupt URB without testing whether
+it is enqueued, and the second while its `hcd_urb_enqueue()` checks an
+isochronous URB against `XFER_LIST_LEN_ISOC` and `_buffer_fill_isoc()`
+asserts against that less `XFER_LIST_ISOC_MARGIN`.

@@ -2752,8 +2752,11 @@ esp_err_t hcd_urb_enqueue(hcd_pipe_handle_t pipe_hdl, urb_t *urb)
     pipe_t *pipe = (pipe_t *)pipe_hdl;
     // Check if the ISOC pipe can handle all packets:
     // In case the pipe's interval is too long and there are too many ISOC packets, they might not fit into the transfer descriptor list
+    // MESHPUNK: the limit _buffer_fill_isoc() asserts (the list less XFER_LIST_ISOC_MARGIN), so a URB spanning
+    // 62-64 (micro)frames is refused here instead of aborting there
     HCD_CHECK(
-        !((pipe->ep_char.type == USB_DWC_XFER_TYPE_ISOCHRONOUS) && (urb->transfer.num_isoc_packets * pipe->ep_char.periodic.interval > XFER_LIST_LEN_ISOC)),
+        !((pipe->ep_char.type == USB_DWC_XFER_TYPE_ISOCHRONOUS) &&
+          (urb->transfer.num_isoc_packets * pipe->ep_char.periodic.interval > XFER_LIST_LEN_ISOC - XFER_LIST_ISOC_MARGIN)),
         ESP_ERR_INVALID_SIZE
     );
 
