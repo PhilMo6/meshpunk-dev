@@ -106,6 +106,12 @@ elseif(MESHPUNK_BOARD STREQUAL "wio_l2")
 else()
     message(FATAL_ERROR "unknown MESHPUNK_BOARD ${MESHPUNK_BOARD}")
 endif()
+# The release builds (platformio.ini envs meshpunk_<board>_release pass
+# -DMESHPUNK_EMBED_PACK=1): src/main.cpp then carries the first-boot data
+# pack, which those envs link in (board_build.embed_files).
+if(MESHPUNK_EMBED_PACK)
+    list(APPEND MESHPUNK_DEFINITIONS "MESHPUNK_EMBED_PACK=1")
+endif()
 idf_build_set_property(COMPILE_DEFINITIONS "${MESHPUNK_DEFINITIONS}" APPEND)
 
 # Arduino's USB device classes need its arduino_tinyusb component

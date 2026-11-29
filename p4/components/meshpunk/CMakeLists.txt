@@ -121,12 +121,14 @@ if(IDF_TARGET STREQUAL "esp32s3")
     target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler")
 endif()
 
-# The release build's first-boot data pack (platformio.ini env
-# meshpunk_p4_release: -DMESHPUNK_EMBED_PACK=1). PlatformIO generates
-# <build dir>/data_pack.bin.S from the env's board_build.embed_files; this
-# declaration is what puts that file among this component's sources, so it is
-# assembled and linked.
+# The release builds' first-boot data pack (the envs meshpunk_p4_release and
+# s3/'s meshpunk_<board>_release: -DMESHPUNK_EMBED_PACK=1). ../make_data_pack.py
+# writes it to the building project's pack/ (p4/pack or s3/pack, each filtered
+# for its board). PlatformIO generates <build dir>/data_pack.bin.S from the
+# env's board_build.embed_files; this declaration is what puts that file among
+# this component's sources, so it is assembled and linked.
 if(MESHPUNK_EMBED_PACK)
+    idf_build_get_property(project_dir PROJECT_DIR)
     target_add_binary_data(${COMPONENT_LIB}
-        "${CMAKE_CURRENT_LIST_DIR}/../../pack/data_pack.bin" BINARY)
+        "${project_dir}/pack/data_pack.bin" BINARY)
 endif()
