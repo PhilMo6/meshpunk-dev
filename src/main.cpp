@@ -4616,7 +4616,6 @@ static void tile_scratch_free() {
 // _wifi_download_file's client stays on Core 0). Closed after 10s of queue
 // idle to free the TLS buffers (~45KB internal RAM).
 static HTTPClient *s_tile_http = nullptr;
-static volatile bool s_tile_http_close_req = false;  // UI asked to drop TLS now (Map close)
 
 static void tile_http_close() {
   if (!s_tile_http) return;
@@ -4739,6 +4738,12 @@ struct TileFetchRes {
 static QueueHandle_t s_tile_req_q = nullptr;
 static QueueHandle_t s_tile_res_q = nullptr;
 static TaskHandle_t s_tile_task_handle = nullptr;
+// True from a Map close (_tile_fetch_close) to the next _tile_fetch_start: no
+// tile is wanted, and the worker ends at its next idle wake. s_tile_mutex
+// orders the worker's end with _tile_fetch_start: a fetch queued while the
+// worker ends always gets a worker.
+static bool s_tile_map_closed = false;
+static SemaphoreHandle_t s_tile_mutex = nullptr;
 
 static void tile_fetch_task(void *param) {
   SLog.printf("[TASK] tile_fetch starting on core=%d\n", xPortGetCoreID());
@@ -4746,30 +4751,26 @@ static void tile_fetch_task(void *param) {
     TileFetchReq req;
     bool got = (xQueueReceive(s_tile_req_q, &req, pdMS_TO_TICKS(10000)) == pdTRUE);
 
-    // Teardown requested by the UI (Map close): close the keep-alive TLS session
-    // AND free THIS task's 16KB INTERNAL stack — the dominant reason a heavy app
-    // (Doom) launched right after the Map can't get its task stack. That 16KB is
-    // carved from the largest internal block, dropping it from ~48KB to ~32KB,
-    // one notch under Doom's need. _tile_fetch_start recreates the worker on the
-    // next fetch; the shared request queue preserves any pending work for it.
-    // Signalled via a flag + an empty-url sentinel that just wakes an idle worker.
-    // The scratch buffers (384KB of PSRAM) go back to the heap here too.
-    if (s_tile_http_close_req) {
-      s_tile_http_close_req = false;
+    if (!got || req.url[0] == '\0') {
+      // An idle wake: 10s with no work, or the empty-url sentinel that
+      // _tile_fetch_close posts. The keep-alive socket goes (frees the TLS
+      // buffers).
       tile_http_close();
-      tile_scratch_free();
-      s_tile_task_handle = nullptr;
-      vTaskDelete(NULL);   // frees our stack; never returns
-    }
-
-    if (!got) {
-      // 10s with no work — drop the keep-alive socket (frees the TLS buffers).
-      // The decode arena stays put: it's one contiguous 1MB block, so it doesn't
-      // itself fragment anything, and it's freed on teardown below. Loop back.
-      tile_http_close();
+      // After a Map close the worker ends here: the tile scratch buffers
+      // (384KB of PSRAM) go back to the heap and the task deletes itself,
+      // which frees its 16KB INTERNAL stack, internal RAM that a heavy app
+      // launched after the Map (Doom) needs for its own task stack.
+      // _tile_fetch_start creates a worker again for the next fetch.
+      xSemaphoreTake(s_tile_mutex, portMAX_DELAY);
+      bool end = s_tile_map_closed;
+      if (end) {
+        tile_scratch_free();
+        s_tile_task_handle = nullptr;
+      }
+      xSemaphoreGive(s_tile_mutex);
+      if (end) vTaskDelete(NULL);   // frees our stack; never returns
       continue;
     }
-    if (req.url[0] == '\0') continue;   // bare wake sentinel — no work to do
 
     TileFetchRes res;
     memset(&res, 0, sizeof(res));
@@ -4799,13 +4800,7 @@ static int lua_tile_fetch_start(lua_State *L) {
   if (!s_tile_req_q) {
     s_tile_req_q = xQueueCreate(4, sizeof(TileFetchReq));
     s_tile_res_q = xQueueCreate(8, sizeof(TileFetchRes));
-  }
-  if (!s_tile_task_handle) {
-    // Priority 1: below mesh_task (2) so radio servicing always preempts
-    // TLS/decode work; same tier as gps_task. 16KB stack — the TLS
-    // handshake is the deep part.
-    xTaskCreatePinnedToCore(tile_fetch_task, "tile_fetch", 16 * 1024,
-                            nullptr, 1, &s_tile_task_handle, 1);
+    s_tile_mutex = xSemaphoreCreateMutex();
   }
 
   TileFetchReq req;
@@ -4819,28 +4814,51 @@ static int lua_tile_fetch_start(lua_State *L) {
   strlcpy(req.bin_path, bin_path, sizeof(req.bin_path));
   strlcpy(req.key, key, sizeof(req.key));
 
-  lua_pushboolean(L, xQueueSend(s_tile_req_q, &req, 0) == pdTRUE ? 1 : 0);
+  // Under the mutex the worker ends under: a worker that is ending either
+  // finds s_tile_map_closed cleared here and keeps serving, or has cleared
+  // s_tile_task_handle, and a worker is created here for the queued fetch.
+  xSemaphoreTake(s_tile_mutex, portMAX_DELAY);
+  s_tile_map_closed = false;
+  bool queued = (xQueueSend(s_tile_req_q, &req, 0) == pdTRUE);
+  if (!s_tile_task_handle) {
+    // Priority 1: below mesh_task (2) so radio servicing always preempts
+    // TLS/decode work; same tier as gps_task. 16KB stack — the TLS
+    // handshake is the deep part.
+    xTaskCreatePinnedToCore(tile_fetch_task, "tile_fetch", 16 * 1024,
+                            nullptr, 1, &s_tile_task_handle, 1);
+  }
+  xSemaphoreGive(s_tile_mutex);
+
+  lua_pushboolean(L, queued ? 1 : 0);
   return 1;
 }
 
-// _tile_fetch_close(): tear the Core-1 tile worker all the way down — close its
-// keep-alive HTTPS/TLS client AND let the task delete itself, freeing its 16KB
-// INTERNAL stack (the block that otherwise leaves <32KB contiguous internal, so
-// an ELF module like Doom can't create its task). Both the client and the task
-// are worker-owned — never touch them from Core 0 — so we set a flag and post an
-// empty-url sentinel to wake an idle worker; it runs the teardown on its own
-// thread and is recreated by _tile_fetch_start on the next fetch. No-op before
-// the worker exists. Called by the Map on shutdown so the next heavy app fits.
-// The tile scratch buffers are freed by the worker as it ends, or here when
-// no worker runs (tile_scratch_free).
+// _tile_fetch_close(): the Map closes. Its queued fetches and unread results
+// go, and the Core-1 tile worker ends at its next idle wake: it closes its
+// keep-alive HTTPS/TLS client, frees the tile scratch buffers and deletes
+// itself, which frees its 16KB INTERNAL stack (an ELF module like Doom needs
+// that internal RAM for its own task). The client and the task are
+// worker-owned — never touched from Core 0 — so this sets s_tile_map_closed
+// and posts an empty-url sentinel that wakes an idle worker. With no worker
+// running, the scratch buffers are freed here. The next _tile_fetch_start
+// clears s_tile_map_closed and creates a worker. Called by the Map on close.
 static int lua_tile_fetch_close(lua_State *L) {
-  s_tile_http_close_req = true;
-  if (s_tile_req_q) {
-    TileFetchReq req;
-    memset(&req, 0, sizeof(req));  // url[0] == '\0' = wake/close sentinel
-    xQueueSend(s_tile_req_q, &req, 0);
+  if (!s_tile_req_q) {             // no fetch since boot: no worker, no queues
+    tile_scratch_free();
+    return 0;
   }
-  if (!s_tile_task_handle) tile_scratch_free();
+  xSemaphoreTake(s_tile_mutex, portMAX_DELAY);
+  xQueueReset(s_tile_req_q);
+  xQueueReset(s_tile_res_q);
+  s_tile_map_closed = true;
+  if (s_tile_task_handle) {
+    TileFetchReq req;
+    memset(&req, 0, sizeof(req));  // url[0] == '\0' = wake sentinel
+    xQueueSend(s_tile_req_q, &req, 0);
+  } else {
+    tile_scratch_free();
+  }
+  xSemaphoreGive(s_tile_mutex);
   return 0;
 }
 
