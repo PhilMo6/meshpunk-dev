@@ -57,17 +57,6 @@ local function drivers_scan()
     return out
 end
 
--- Where a driver is installed: the internal drive, or the SD card when the
--- internal drive is short of room.
-local function driver_place()
-    local total, used = fileman.df("L")
-    local info = _storage_get_info and _storage_get_info()
-    if total and total - used < dl.LOW_SPACE and info and info.sd_available then
-        return "sd", "S:/meshpunk/usb_drivers"
-    end
-    return "internal", "L:/usb_drivers"
-end
-
 -- ── Driver offers ────────────────────────────────────────────────────────────
 -- An attached device the catalog has a driver for, while that driver is not
 -- installed: the page offers the install. A device no driver serves, while
@@ -311,23 +300,95 @@ stop_btn:onClicked(function()
     status.text = p4 and "Stopping." or "Stopping... USB serial should return\n(replug PC cable if needed)."
 end)
 
--- Installs catalog driver e. An update stays where the installed copy `it`
--- (drivers_scan's entry) is; a new driver goes to driver_place().
-local function driver_install(e, it, on_done)
-    local loc, final
-    if it then
-        loc, final = (it.drive == "L") and "internal" or "sd", it.dir
-    else
-        local base
-        loc, base = driver_place()
-        final = base .. "/" .. e.id
+-- Dimmed overlay + centered box as its own nav scope (the App Library's
+-- modal); the box scrolls when its content is taller than the screen.
+local function modal(build)
+    local overlay = root:Object {
+        w = W, h = H, x = 0, y = 0,
+        bg_color = "#000000", bg_opa = 140, border_width = 0, pad_all = 0,
+        radius = 0,
+    }
+    overlay:clear_flag(lvgl.FLAG.SCROLLABLE)
+    overlay:add_flag(lvgl.FLAG.CLICKABLE)
+    local box = overlay:Object {
+        w = W - 40, h = lvgl.SIZE_CONTENT, max_height = H - 16,
+        align = lvgl.ALIGN.CENTER,
+        radius = 6, border_width = 1, pad_all = 8, pad_row = 4,
+        flex = { flex_direction = "column", flex_wrap = "nowrap" },
+    }
+    nav.push(box)
+    local closed = false
+    local function close()
+        if closed then return end
+        closed = true
+        nav.pop()
+        overlay:delete()
     end
-    dl.run_install(root, {
-        entry = e, kind = "drivers", loc = loc,
-        final_dir = final,
-        old_dir = it and it.dir or nil,
-        on_done = on_done,
-    })
+    build(box, close)
+end
+
+-- Where a new driver goes, the user's choice: the internal drive (a driver
+-- there loads without the SD card) or the SD card, each with its free space.
+-- A drive that is not mounted or has less than dl.LOW_SPACE free gets no
+-- button. cb(loc, base) on a choice; Cancel closes the box and nothing is
+-- installed.
+local function pick_location(cb)
+    local drives = {}
+    for _, d in ipairs(fileman.drives()) do drives[d.id] = d end
+    modal(function(box, close)
+        box:Label { text = "Install the driver where?", w = lvgl.PCT(100) }
+        local function option(d, name, button, note, loc, base)
+            local free = d.mounted and d.total and (d.total - (d.used or 0)) or nil
+            local usable = d.mounted and not (free and free < dl.LOW_SPACE)
+            local text
+            if not d.mounted then
+                text = name .. ": not mounted."
+            elseif free and free < dl.LOW_SPACE then
+                text = name .. ": " .. fileman.size_str(free) .. " free, too little for a driver."
+            elseif free then
+                text = name .. ": " .. fileman.size_str(free) .. " free."
+            else
+                text = name .. ": mounted."
+            end
+            if usable and note then text = text .. " " .. note end
+            box:Label { text = text, w = lvgl.PCT(100) }
+            if usable then
+                local b = box:Button { w = lvgl.PCT(100), h = 28 }
+                b:Label { text = button, align = lvgl.ALIGN.CENTER }
+                b:onClicked(function()
+                    close()
+                    cb(loc, base)
+                end)
+            end
+        end
+        option(drives.L or { mounted = true }, "Internal", "Internal",
+               "Recommended: a driver here loads without the SD card.", "internal", "L:/usb_drivers")
+        option(drives.S or { mounted = false }, "SD card", "SD card",
+               nil, "sd", "S:/meshpunk/usb_drivers")
+        local c = box:Button { w = lvgl.PCT(100), h = 28 }
+        c:Label { text = "Cancel", align = lvgl.ALIGN.CENTER }
+        c:onClicked(close)
+    end)
+end
+
+-- Installs catalog driver e. An update stays where the installed copy `it`
+-- (drivers_scan's entry) is; a new driver goes where the user picks
+-- (pick_location), and on Cancel there nothing is installed and on_done is
+-- not called.
+local function driver_install(e, it, on_done)
+    local function run(loc, final)
+        dl.run_install(root, {
+            entry = e, kind = "drivers", loc = loc,
+            final_dir = final,
+            old_dir = it and it.dir or nil,
+            on_done = on_done,
+        })
+    end
+    if it then
+        run((it.drive == "L") and "internal" or "sd", it.dir)
+    else
+        pick_location(function(loc, base) run(loc, base .. "/" .. e.id) end)
+    end
 end
 
 -- Shows offer `o` (find_offer's result) or takes the button off the page. A

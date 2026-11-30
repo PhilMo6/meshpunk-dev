@@ -125,7 +125,7 @@ elseif fw17 then
     body = body .. [[
 
 DRIVERS
-The keyboard, audio adapter and thumb drive drivers are part of the firmware. The gamepad, mouse, link cable and webcam drivers are downloads from the App Library: an app that needs one installs it along with the app, and when an accessory is plugged in whose driver is missing, Tools > USB Host offers to install it (WiFi must be on); the accessory then works without being plugged in again. It offers the update the same way when the installed driver is an older version that no longer serves the accessory. USB drivers in that app lists the installed drivers and the ones in the App Library.
+The keyboard, audio adapter and thumb drive drivers are part of the firmware. The gamepad, mouse, link cable and webcam drivers are downloads from the App Library: an app that needs one installs it along with the app, and when an accessory is plugged in whose driver is missing, Tools > USB Host offers to install it (WiFi must be on), on the internal drive or the SD card as you pick; the accessory then works without being plugged in again. It offers the update the same way when the installed driver is an older version that no longer serves the accessory. USB drivers in that app lists the installed drivers and the ones in the App Library.
 ]]
 else
     body = body .. [[

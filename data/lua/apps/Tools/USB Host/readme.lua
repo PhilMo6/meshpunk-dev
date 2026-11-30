@@ -114,7 +114,7 @@ elseif fw17 then
 
 DRIVERS
 The keyboard, audio adapter and thumb drive drivers are part of the firmware. The gamepad, mouse, link cable and webcam drivers]] ..
-        (dev.usb_mic and [[, and the USB microphone driver,]] or "") .. [[ are downloads from the App Library. An app that needs one installs it along with the app. When an accessory is plugged in whose driver is missing, an "Install driver" button appears under the device list (WiFi must be on): press it, and the accessory works without being plugged in again. When its driver is installed in an older version that no longer serves it, the button offers the update ("Update driver") instead. USB drivers lists the installed drivers and the ones in the App Library; a driver removed or disabled there stops serving at the next plug.]]
+        (dev.usb_mic and [[, and the USB microphone driver,]] or "") .. [[ are downloads from the App Library. An app that needs one installs it along with the app. When an accessory is plugged in whose driver is missing, an "Install driver" button appears under the device list (WiFi must be on): press it and pick where the driver goes, the internal drive (recommended: it loads without the SD card) or the SD card, and the accessory works without being plugged in again. Cancel installs nothing. When its driver is installed in an older version that no longer serves it, the button offers the update ("Update driver") instead. USB drivers lists the installed drivers and the ones in the App Library; a driver removed or disabled there stops serving at the next plug.]]
 else
     body = body .. [[
 
