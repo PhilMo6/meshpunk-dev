@@ -269,8 +269,9 @@ end
 
 -- Register a cleanup callback for the CURRENT foreground app. go_home() (and
 -- therefore the home chord) invokes it exactly once, before teardown, then
--- clears it; set_root also clears it, so a stale callback never outlives its
--- app. For cleanup that must survive a full Lua teardown (ELF launch), use a
+-- clears it; launch() from inside the app invokes it once the launched app
+-- has started, before the app's screen is deleted; set_root also clears it,
+-- so a stale callback never outlives its app. For cleanup that must survive a full Lua teardown (ELF launch), use a
 -- background contract or a C-side mechanism instead — this hook only covers
 -- Lua-side close paths.
 function M.set_on_close(fn)
@@ -633,8 +634,12 @@ function M.launch(name_or_record)
     end
     M._busy = true
 
-    -- Capture what we're replacing; the target's set_root will repoint M._screen.
+    -- Capture what we're replacing; the target's set_root will repoint M._screen
+    -- and clear M._on_close. The replaced app's on_close runs in finish_ok,
+    -- before its screen is deleted (go_home's order); a failed launch keeps it
+    -- registered for the app that stays.
     local prev_screen, prev_timers = M._screen, M._timers
+    local prev_on_close = M._on_close
     M._screen, M._timers = nil, new_timer_set()
 
     -- Sound watermark: every sound id created from here on (the target's chunk
@@ -646,6 +651,7 @@ function M.launch(name_or_record)
     local function finish_ok()
         M.set_current(rec.name)
         M._bg_listener = nil   -- the launcher page (and its row labels) is gone
+        if prev_on_close then pcall(prev_on_close) end
         destroy(prev_screen, prev_timers)   -- target already _nav_setup'd; no _nav_clear here
         if M._sound_mark and sound_mark then
             sweep_protected(M._sound_mark, sound_mark)
@@ -659,6 +665,7 @@ function M.launch(name_or_record)
         -- the restored app's mark stays in force.
         if sound_mark then sweep_protected(sound_mark) end
         M._screen, M._timers = prev_screen, prev_timers   -- restore; keep current screen
+        M._on_close = prev_on_close
         -- We stay on the launcher, so put back the chrome we tore down for the
         -- launch attempt: resume the topbar and redraw the freed wallpaper.
         topbar.raise()
