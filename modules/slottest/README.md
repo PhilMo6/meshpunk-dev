@@ -200,6 +200,21 @@ ends the field detection `"field"` turned on).
   level_after }`: the IRQ line, the four interrupt registers (reading them
   clears them), the IRQ line again. A field that appears after `"field"`
   sets I_eon (`timer_nfc` bit 4) and raises the line.
+- `"reg", addr [, n]` -> the `n` (1 to 16, default 1) registers of space A
+  from `addr` (0 to 0x3F), one integer each, read in one frame. A read of
+  0x1A to 0x1D clears those registers.
+- `"wreg", addr, val` -> `true`: one register of space A written. A value
+  for operation control (0x02) with `tx_en` (bit 3) or `wu` (bit 2) set is
+  refused (`nil` and the reason): either drives the antenna.
+- `"own" [, aat]` -> `{ osc_ok, osc_wait_us, reg_done, amp_done, phase_done,
+  amp, phase }`: the one command that turns the chip's own field on. It puts
+  the chip in Ready mode (`aat` true: with the antenna tuning outputs on),
+  waits for the oscillator, runs Adjust regulators (field on for 5 ms at
+  most), Measure amplitude and Measure phase (25 us at most each), and
+  returns the chip to power-down mode. `amp`: 1 LSB = 13.02 mVpp on an RFI
+  pin; `phase`: angle = 17 + (1 - phase / 255) x 146 degrees. An object on
+  the antenna's coil changes both; with no coil on the module's antenna
+  connector they do not move.
 
 ## A 2.4 GHz check on the T-Display P4
 
