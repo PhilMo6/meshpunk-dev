@@ -24,6 +24,10 @@
 // was made at (DS 6.4: recalibrate after a change of more than 10 MHz).
 #define RADIOLIB_LR2021_CAL_FE_SPAN_MHZ     (10.0f)
 
+// MESHPUNK: a transmit power both PAs take, in the half-dB steps of
+// SetTxParams (DS 7.4.3: LF PA -19..44, HF PA -39..24).
+#define RADIOLIB_LR2021_TX_POWER_BOTH_PAS   (0)
+
 static const LR2021PaTableEntry_t paOptTableLf[RADIOLIB_LR2021_PA_TABLE_LEN] = {
   { .paDutyCycle = 1, .paSlices = 1, .paVal = 8 },
   { .paDutyCycle = 2, .paSlices = 2, .paVal = 1 },
@@ -192,6 +196,17 @@ int16_t LR2021::setOutputPower(int8_t power, uint32_t rampTimeUs) {
   
   // update PA config
   const LR2021PaTableEntry_t* paCfg = this->highFreq ? &table[power + 19] : &table[power + 9];
+
+  // MESHPUNK: the chip answers CMD_PERR to a SetPaConfig that selects the HF
+  // PA while the transmit power it holds is above that PA's maximum (24),
+  // and selects the HF PA all the same; it answers CMD_PERR to a SetTxParams
+  // above the maximum of the PA selected at that moment (LF 44, HF 24). So
+  // upstream's order, SetPaConfig then SetTxParams, fails for the HF PA after
+  // any LF setting whose power value is above 24, and keeps failing. A power
+  // both PAs take goes in first.
+  state = setTxParams(RADIOLIB_LR2021_TX_POWER_BOTH_PAS, roundRampTime(rampTimeUs));
+  RADIOLIB_ASSERT(state);
+
   state = setPaConfig(this->highFreq, 
     RADIOLIB_LR2021_PA_LF_MODE_FSM, 
     this->highFreq ? RADIOLIB_LR2021_PA_LF_DUTY_CYCLE_UNUSED : paCfg->paDutyCycle, 
