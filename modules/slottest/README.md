@@ -1,0 +1,208 @@
+# slottest: test protocols for the bench
+
+One small protocol per protocol slot, each with the id `slottest`. Each one
+binds a single Lua global, `_slottest_<slot>(cmd, ...)`, whose commands call
+the slot's host API and return what the calls gave. They exist to run every
+host call of the slots on the hardware. **They are never shipped**: nothing
+here goes into the firmware's `data/` tree or into the App Library catalog.
+
+| Source | Module file | Table | Boards |
+|---|---|---|---|
+| `slottest_lora.cpp` | `slottest.loraproto.elf` / `.rv32.elf` | `loraproto_ops` (LoRa ABI 4) | all |
+| `slottest_ble.cpp` | `slottest.bleproto.elf` / `.rv32.elf` | `bleproto_ops` (BLE ABI 2) | all |
+| `slottest_wifi.cpp` | `slottest.wifiproto.elf` / `.rv32.elf` | `wifiproto_ops` (WiFi ABI 1) | all |
+| `slottest_cc1101.cpp` | `slottest.cc1101proto.rv32.elf` | `cc1101proto_ops` (ABI 1) | T-Display P4 + keyboard |
+| `slottest_nrf24.cpp` | `slottest.nrf24proto.rv32.elf` | `nrf24proto_ops` (ABI 1) | T-Display P4 + keyboard |
+| `slottest_nfc.cpp` | `slottest.nfcproto.rv32.elf` | `nfcproto_ops` (ABI 1) | T-Display P4 + keyboard |
+
+`slottest.h` holds what the six share: the `"info"` and `"error"` commands
+and the argument checks.
+
+## Firmware
+
+The modules call host API members that no ABI number tells apart:
+`radio_chip`, `radio_set_frequency` and `radio_standby_rx` after `batt_mv`
+(`lora_proto_abi.h`, LoRa ABI 4); the five `scan_` calls after
+`device_reboot` (`ble_proto_abi.h`, BLE ABI 2); `up`, `down` and the three
+`scan_` calls after `host` (`wifi_proto_abi.h`, WiFi ABI 1); `xfer` and the
+line calls after `host` (`kbd_proto_abi.h`, ABI 1). A firmware built from
+headers without them loads these modules all the same, and a call then reads
+past the end of its table. Run them only on firmware built with these
+headers.
+
+## Build
+
+From this folder (PowerShell):
+
+```
+powershell -ExecutionPolicy Bypass -File ./build.ps1             # idf5/*.elf: lora, ble, wifi
+powershell -ExecutionPolicy Bypass -File ./build.ps1 -Arch rv32  # *.rv32.elf: all six
+```
+
+Each build checks every import against `proto_exports[]`
+(`src/elf_host.cpp`) and the export of the ops table, and stops on a miss.
+
+## Install and select
+
+Copy each file into its slot's folder on the internal drive:
+`L:/meshpunk/<slot>_protos/slottest/` (`lora_protos`, `ble_protos`,
+`wifi_protos`, `cc1101_protos`, `nrf24_protos`, `nfc_protos`). The LoRa file
+may also go to `S:/meshpunk/lora_protos/slottest/` on the card.
+
+- BLE, WiFi and the keyboard slots switch at once:
+  `_proto_set("ble", "slottest", false)`; back with
+  `_proto_set("ble", "meshcore_companion", false)` (WiFi: `"station"`,
+  keyboard slots: `"none"`). `persist` false leaves the saved choice alone.
+- The LoRa slot switches at a restart: `_proto_set("lora", "slottest")`,
+  restart; back with `_proto_set("lora", "meshcore")` and a restart.
+
+What a switch does:
+- LoRa: no mesh traffic while `slottest` runs; the MeshCore phone companion
+  is refused (it needs `meshcore`). The slot makes the data folder
+  `<mesh storage>/slottest/` and the message namespace `slottest`. `start()`
+  calls `radio_standby_rx(false)` (console: `[RADIO] standby: radio wake off
+  (the protocol asked for no receive)`), so a standby wakes on the button and
+  the timer only, and puts the chip to sleep (`lora_proto_abi.h`
+  `radio_standby_rx`): it stays asleep after the standby until the next
+  `"tune"`, `"rssi"` or `"sweep"`, whose `radio_standby()` wakes it.
+- BLE: the slot stops what it ran (the phone link goes down); `start()`
+  opens the scan, `stop()` closes it.
+- WiFi: the station stops and the device leaves its network, so a rig that
+  talks to the device over WiFi loses it: run the WiFi commands from a timed
+  script on the device. `start()` turns the radio on (about 2.5 s on the
+  T-Display P4) and joins nothing; `stop()` turns it off.
+- Keyboard slots: only with the keyboard docked (`_proto_slots()` shows
+  `chip = true`). The firmware puts a chip to sleep when its slot is left
+  with `"none"` and right after every `stop()` (a switch, a standby, a module
+  run, power-off): each module's `start()` finds its chip asleep.
+
+## Commands
+
+Every module:
+- `"info"` -> `{ id = "slottest", slot, abi, started, loops }`: the slot ABI
+  the module was built for, whether its `start()` returned true, and how many
+  times `loop()` ran since its `init()`.
+- `"error"` -> raises the Lua error `"slottest <slot>: the error command"`
+  through the engine's protected call: `pcall(_slottest_lora, "error")`
+  gives `false, "slottest lora: the error command"`.
+- Any other unknown command, or a bad argument, raises a Lua error.
+
+A command that could not do its job returns `nil` and the reason.
+
+### `_slottest_lora`
+`start()`: `radio_standby_rx(false)`, then `radio_config` (915.0 MHz, 125 kHz,
+SF7, coding rate 4/5, 0 dBm, CRC on, sync word 0x12, preamble 8) and
+`radio_start_receive`. A failed start leaves the binding working (the LoRa
+slot keeps a protocol whose start failed).
+- `"chip"` -> `"sx1262"`, `"lr2021"` or `""`.
+- `"tune", mhz` -> `true`: `radio_standby`, `radio_set_frequency(mhz)`,
+  `radio_start_receive`; the chip receives on `mhz` afterwards.
+- `"rssi", mhz [, settle_us]` -> dBm: the three calls of `"tune"`, a wait of
+  `settle_us` (default 1000, at most 100000), `radio_current_rssi()`.
+- `"sweep", f0, f1, step [, settle_us]` -> `{ dBm, ... }, ms`: one `"rssi"`
+  step at each `f0 + i * step` up to `f1`, at most 256 steps; `step` is above
+  0 and at most 3000 MHz. No step goes above `f1`: one that float rounding
+  puts there is made at `f1`, so a sweep whose `f1` lies on its grid ends on
+  it (902.0 to 902.3 in 0.01 MHz steps: 31 steps, the last at 902.3). A step
+  under about 4.8e-7 x `f1` (0.48 kHz at 1000 MHz) is refused: the tolerance
+  the float rounding needs reaches half a step there. `ms` is the whole
+  sweep's time. The chip stays receiving on the last frequency.
+- The sweep's 3000 ms budget is per call: a sweep that runs over it stops
+  with `nil` and a reason. The binding busy-waits on the Lua task (core 0)
+  with the mesh lock held, and the main loop lets core 0's idle task run once
+  a pass (`loop()` ends with `vTaskDelay(1)`), after the Lua chunk that made
+  the call has returned. So a chunk must return within about 3 s of commands
+  (one sweep): nothing stops a chunk that makes more calls, and the task
+  watchdog (5 s, set to panic) resets the device when that idle task has not
+  run for 5 s.
+- `"standby_rx", on` -> `on`, after `radio_standby_rx(on)`; the console line
+  `[RADIO] standby: radio wake on` / `off ...` appears when the value
+  changes.
+- Frequencies are 1 to 3000 MHz here; RadioLib refuses what the chip does
+  not cover (SX1262 150-960, LR2021 150-1090, 1900-2200, 2400-2500 MHz).
+
+### `_slottest_ble`
+`start()`: `scan_open()`; `stop()`: `scan_close()`.
+- `"start", active [, interval_ms [, window_ms]]` -> `scan_start(...)`:
+  `true` or `false` (0 = the stack's 30 ms; the host takes 3 to 10240).
+- `"stop"` -> `true`, after `scan_stop()`.
+- `"read" [, max]` -> up to `max` (1-64, default 64) reports, oldest first:
+  `{ addr = "AA:BB:CC:DD:EE:FF", type, rssi, adv, data = "hex", ms }`.
+
+### `_slottest_wifi`
+`start()`: `up()`; `stop()`: `down()`.
+- `"scan", active, dwell_ms [, channel]` -> `scan_start(...)`: `true` or
+  `false` (channel 0 = every channel; the host takes dwell 1-1500 and
+  channel 0-14).
+- `"done"` -> `scan_done()`: -1 running, n >= 0 records, -2 nothing to report.
+- `"read" [, max]` -> up to `max` (0-64, default 64) records, strongest first:
+  `{ bssid, ssid, channel, second, rssi, auth, phy }`; `scan_read` frees the
+  scan's records. `nil, reason` when there is no finished scan.
+
+### `_slottest_cc1101`
+`start()`: SIDLE (wakes the chip into IDLE), TEST0 = 0x0B (TEST0 is not kept
+in SLEEP), `band_set(915)`. Between commands the chip is in IDLE. `stop()`:
+nothing on the chip (the firmware's sleep step follows it, with the filter
+switch lines back to inputs).
+- `"reg", addr` -> the value of configuration register 0x00-0x2E, or of
+  status register 0x30-0x3D (read with the burst bit, twice until equal).
+- `"reg", addr, value` -> the value read back after the write (0x00-0x2E;
+  IOCFG1 0x01 stays 0x2E because GDO1 is SO on the shared bus; FSTEST 0x29,
+  PTEST 0x2A (0x7F again before IDLE is left, SWRS061 11.2) and AGCTEST
+  0x2B are not written; MCSM0 0x18 is not written with
+  PIN_CTRL_EN, bit 1, which makes every chip select issue a strobe).
+- `"band", mhz` -> `band_set(mhz)`: 315, 434, 868, 915, or 0 (lines back to
+  inputs); `false` for another value.
+- `"gdo", n` -> `gdo_read(n)`: 0 or 1 for n = 0 / 2, -1 otherwise. The
+  slot's sleep state leaves IOCFG0 and IOCFG2 at 0x2F (HW to 0), which
+  `start()` keeps: both read 0. With IOCFG0 = 0x6F (HW to 0 with GDO0_INV:
+  HW to 1, SWRS061 Table 41) GDO0 reads 1; with IOCFG2 at its reset value
+  0x29 (CHIP_RDYn) GDO2 reads 0 while the crystal runs.
+- `"rssi", mhz [, wait_us]` -> dBm, raw RSSI, FSCAL1: IDLE, FREQ2-FREQ0 for
+  `mhz` (26 MHz crystal, CHANNR 0), SCAL and the lock check (FSCAL1 not
+  0x3F), SRX, `wait_us` (default 1000, at most 20000), RSSI, IDLE, SFRX.
+  `mhz` in 300-348, 387-464 or 779-928. The reading goes through the filter
+  path `"band"` set last (`start()`: 868/915): call `"band", 315` or
+  `"band", 434` before readings in those bands.
+- `"hold", mhz, wait_us` -> dBm, MARCSTATE, RXBYTES: the steps of `"rssi"`
+  without the lock check, and the three registers read after `wait_us` (at
+  most 20000) with the chip as the stay in RX left it; then IDLE (from
+  RXFIFO_OVERFLOW, MARCSTATE 0x11, through SFRX) and SFRX. It shows what a
+  register set does to a stay in RX. Measured on the T-Display P4 keyboard
+  at 915 MHz: with MDMCFG2 = 0x00 and PKTCTRL0 = 0x02 the FIFO holds 17
+  bytes after 1 ms and has overflowed after 5 ms (MARCSTATE 0x11); with
+  PKTCTRL0 = 0x32 (asynchronous serial mode) 20 ms end in RX (0x0D) with
+  RXBYTES 0.
+
+### `_slottest_nrf24`
+`start()`: CE low, EN_AA 0, RF_SETUP 0x06 (1 Mbps), STATUS flags cleared,
+CONFIG 0x0B (receiver, powered up), 4.5 ms; CE stays low. `stop()`: CE low,
+RF_SETUP 0x06 (the firmware's power-down follows it).
+- `"rpd", channel` -> RPD (0/1) on channel 0-125 (2400 + channel MHz).
+- `"sweep"` -> `{ RPD, ... }` for channels 0-125.
+- `"carrier", channel [, pwr]` -> RF_SETUP, CONFIG read back: the constant
+  carrier test (PS Appendix C) at 2400 + channel MHz, RF_PWR `pwr` 0-3
+  (default 3, 0 dBm). It stays on until `"carrier_off"` or `stop()`;
+  `"rpd"` and `"sweep"` are refused meanwhile.
+- `"carrier_off"` -> RF_SETUP, CONFIG read back (0x06, 0x0B expected).
+- `"irq"` -> the IRQ line (1 = no interrupt; active low), STATUS.
+
+### `_slottest_nfc`
+`start()`: nothing (the chip is in power-down mode); `stop()`: nothing on the
+chip (the firmware's off state follows it; its operation control 0x00 also
+ends the field detection `"field"` turned on).
+- `"id"` -> IC identity, type, revision (0x2A, 5, 2 on the unit we have).
+- `"field"` -> present, auxiliary display register: the first call turns
+  the external field detector on (operation control 0x02, peer detection
+  threshold, low power) and waits 2 ms; `present` is `efd_o`; bit 1 of the
+  register (`en_peer`) shows the detector is on.
+- `"irq"` -> `{ level, main, timer_nfc, error_wakeup, passive_target,
+  level_after }`: the IRQ line, the four interrupt registers (reading them
+  clears them), the IRQ line again. A field that appears after `"field"`
+  sets I_eon (`timer_nfc` bit 4) and raises the line.
+
+## A 2.4 GHz check on the T-Display P4
+
+With the LR2021 SKU: `_slottest_nrf24("carrier", 40)` puts a carrier on
+2440 MHz; `_slottest_lora("rssi", 2440)` and a few MHz beside it show whether
+the LR2021 hears it; `_slottest_nrf24("carrier_off")` ends it.
