@@ -215,8 +215,13 @@ thresholds the chip has. The chip's own field stays off.
   one byte each.
 - The thresholds are voltages at the chip's receive pin, behind the coil
   and its matching parts: no document converts them to a field strength.
-- Run on the hardware with no field near the coil only: every reading 0.
-  A reading with a phone or a reader at the keyboard is still to be made.
+- The chip's antenna is a separate coil on the T-MixRF module's connector
+  P2 (LilyGo's T-MixRF schematic V1.1). The keyboard we have has none
+  connected: every reading there is 0, with a phone moved over both sides of
+  the keyboard too, and with the chip's own field on (the bench protocol's
+  `_slottest_nfc("own")`) the antenna's amplitude and phase stay the same
+  with a phone on any surface. A reading with a coil fitted is still to be
+  made.
 
 ## Measured
 
