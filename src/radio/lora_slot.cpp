@@ -131,6 +131,7 @@ static LoraHostApi s_host_api = {
     radio_hal_chip_id,
     radio_hal_set_frequency,
     radio_hal_set_standby_rx,
+    radio_hal_keep_oscillator,
 };
 
 // ── The built-in "none" ─────────────────────────────────────────────────────

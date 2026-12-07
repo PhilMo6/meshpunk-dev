@@ -434,7 +434,8 @@ int16_t LR2021::scanChannel(const ChannelScanConfig_t &cfg) {
 }
 
 int16_t LR2021::standby() {
-  return(this->standby(RADIOLIB_LR2021_STANDBY_RC));
+  // MESHPUNK: the crystal oscillator while setStandbyXOSC(true) is in force
+  return(this->standby(this->standbyXOSC ? RADIOLIB_LR2021_STANDBY_XOSC : RADIOLIB_LR2021_STANDBY_RC));
 }
 
 int16_t LR2021::standby(uint8_t mode) {
@@ -801,7 +802,8 @@ bool LR2021::findChip(void) {
 
 int16_t LR2021::config(uint8_t modem) {
   // set Rx/Tx fallback mode to STDBY_RC
-  int16_t state = this->setRxTxFallbackMode(RADIOLIB_LR2021_FALLBACK_MODE_STBY_RC);
+  // MESHPUNK: STDBY_XOSC while setStandbyXOSC(true) is in force
+  int16_t state = this->setRxTxFallbackMode(this->standbyXOSC ? RADIOLIB_LR2021_FALLBACK_MODE_STBY_XOSC : RADIOLIB_LR2021_FALLBACK_MODE_STBY_RC);
   RADIOLIB_ASSERT(state);
 
   // clear IRQ

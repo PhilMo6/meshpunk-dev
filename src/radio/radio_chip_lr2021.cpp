@@ -123,6 +123,9 @@ public:
   uint32_t timeOnAirUs(size_t len) override            { return (uint32_t)r->getTimeOnAir(len); }
   int16_t  standby() override                          { return r->standby(); }
   int16_t  sleep() override                            { return r->sleep(); }
+  // RadioLib's LR2021 setStandbyXOSC is a MESHPUNK addition (the SX126x
+  // driver's, for this chip).
+  int16_t  keepOscillator(bool on) override            { return r->setStandbyXOSC(on); }
 
   // Receiver recovery: Calibrate(ALL) in standby — the command RadioLib's
   // config() runs at begin() — then setFrequency() retunes to the operating

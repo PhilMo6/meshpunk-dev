@@ -57,6 +57,10 @@ public:
   virtual uint32_t timeOnAirUs(size_t len) = 0;
   virtual int16_t  standby() = 0;
   virtual int16_t  sleep() = 0;
+  // Whether standby keeps the chip's crystal oscillator (the board's TCXO)
+  // running (RadioLib's setStandbyXOSC: standby() and the Rx/Tx fallback
+  // mode use STDBY_XOSC instead of STDBY_RC). Leaves the chip in standby.
+  virtual int16_t  keepOscillator(bool on) = 0;
 
   // The GPIO wired to the chip's IRQ output, or -1 where that line is not a
   // GPIO (the T-Display P4 reads it through an I/O expander). Where it is

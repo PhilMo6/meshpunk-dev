@@ -21,7 +21,8 @@ option tables and result tables.
 ## Firmware
 
 The modules call host API members that no ABI number tells apart:
-`radio_chip`, `radio_set_frequency` and `radio_standby_rx` (LoRa ABI 4), the
+`radio_chip`, `radio_set_frequency`, `radio_standby_rx` and
+`radio_keep_oscillator` (LoRa ABI 4), the
 five `scan_` calls (BLE ABI 2), `up`, `down` and the three `scan_` calls
 (WiFi ABI 1), `xfer` and the line calls (keyboard slots, ABI 1). A firmware
 built from headers without them loads the modules all the same, and a call
@@ -98,14 +99,19 @@ protocol's `loop()` (WiFi: in its `lua_tick()`), a small step per pass.
 - A reading is the chip's instantaneous RSSI in `bw`. The lr2021 gives no
   reading before about 1 ms in receive (`settle_ms = 0`: every bin 255); an
   sx1262 board with a TCXO needs about 3 ms (at 1 ms it reads about 7 dB
-  low).
+  low), with the crystal kept running or not.
+- While a sweep runs, the chip's standby keeps its crystal oscillator
+  running (`radio_keep_oscillator`): a step does not wait for the crystal
+  to start again, about 5 ms on the sx1262 boards and 1 ms on the lr2021.
+  When the sweep stops, and when the protocol stops, standby goes back to
+  the chip's RC oscillator.
 - On the lr2021 a retune that needs a new front-end calibration (about
   every 10 MHz) fails while a strong signal saturates the receiver there:
   those bins read 255, each about 5 ms later than a good one. Measured with
-  the nRF24's carrier on 2440 MHz a few centimetres away: at 0 dBm the 13
-  to 15 bins from 2435 to 2449 MHz have no reading and a sweep takes 750 ms
-  in place of 680; at -18 dBm every bin reads and the carrier shows at -36
-  dBm.
+  the nRF24's carrier on 2440 MHz a few centimetres away (before the crystal
+  was kept running during a sweep): at 0 dBm the 13 to 15 bins from 2435 to
+  2449 MHz have no reading and a sweep takes 750 ms in place of 680; at -18
+  dBm every bin reads and the carrier shows at -36 dBm.
 
 ### `_spec_cc1101_*`: a frequency sweep with the CC1101
 
@@ -230,9 +236,9 @@ T-Display P4 (LR2021, C6 radio, keyboard), Wio Tracker L2 and Heltec V4
 
 | What | Time |
 |---|---|
-| LoRa sweep, 902-928 MHz in 0.25 MHz steps (105 bins) | lr2021 770 ms; sx1262 1300 ms |
-| LoRa sweep, 150-960 MHz in 2 MHz steps (406 bins) | lr2021 3.7 s; sx1262 5.6 s |
-| LoRa sweep, 2400-2483 MHz in 1 MHz steps, bw 500 (84 bins) | lr2021 680 ms |
+| LoRa sweep, 902-928 MHz in 0.25 MHz steps (105 bins), default settle | lr2021 656 ms; sx1262 747 ms (Wio L2), 775 ms (Heltec V4) |
+| LoRa sweep, 150-960 MHz in 2 MHz steps (406 bins) | lr2021 3.1 s; sx1262 3.5 s (Wio L2), 3.6 s (Heltec V4) |
+| LoRa sweep, 2400-2483 MHz in 1 MHz steps, bw 500 (84 bins) | lr2021 580 ms |
 | CC1101 sweep, 902-928 MHz in 0.25 MHz steps (105 bins) | 420-510 ms |
 | CC1101 sweep, 779-928 MHz in 0.3 MHz steps (497 bins) | 2.3 s |
 | nRF24, one pass over the 126 channels | 53 ms (19 passes a second) |

@@ -90,6 +90,7 @@ public:
   uint32_t timeOnAirUs(size_t len) override            { return (uint32_t)r->getTimeOnAir(len); }
   int16_t  standby() override                          { return r->standby(); }
   int16_t  sleep() override                            { return r->sleep(); }
+  int16_t  keepOscillator(bool on) override            { return r->setStandbyXOSC(on); }
 
   // MeshCore's sx126xResetAGC: warm sleep powers down the analog front end,
   // Calibrate(ALL) refreshes the ADC/PLL/image calibration, then the image

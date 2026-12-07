@@ -158,6 +158,22 @@ typedef struct LoraHostApi {
     // that line before each command, and returns false. loop() runs between
     // the sleeps either way.
     void (*radio_standby_rx)(bool rx);
+
+    // Whether the chip's standby keeps its crystal oscillator (the board's
+    // TCXO) running. false at every boot: standby runs on the chip's RC
+    // oscillator and stops the crystal, and the next receive or transmit
+    // start waits for it (RadioLib programs 5 ms on the SX1262 boards; the
+    // LR2021's start time is about 1 ms). true: the crystal keeps running
+    // in standby, so a standby, retune and receive start is that much
+    // shorter, and the chip draws more while in standby (SX1262: 0.8 mA
+    // against 0.6 mA, the TCXO's own current on top). RadioLib enters
+    // standby before every receive start, transmit start and retune, and
+    // the chip falls back to the same standby after a transmission. A sleep
+    // stops the crystal either way. The chip is in standby when the call
+    // returns. It lasts until the protocol changes it or the device
+    // restarts: a protocol that sets it true sets it false when it no
+    // longer needs it, at the latest in stop(). True = the chip took it.
+    bool (*radio_keep_oscillator)(bool on);
 } LoraHostApi;
 
 // A LoRa protocol's function table, exported from the module elf as

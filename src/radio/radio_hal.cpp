@@ -381,6 +381,28 @@ bool radio_hal_set_frequency(float mhz) {
 
 // ── Standby receive ──────────────────────────────────────────────────────────
 
+// The standby oscillator: false from boot, set by the protocol.
+static bool s_keep_osc = false;
+
+bool radio_hal_keep_oscillator(bool on) {
+  if (!s_chip) return false;
+  SPI_LOCK();
+  int16_t s = s_chip->keepOscillator(on);
+  s_tx_active = false;
+  SPI_UNLOCK();
+  s_in_recv = false;
+  if (s != RADIOLIB_ERR_NONE) {
+    SLog.printf("[RADIO] standby oscillator %s: FAILED (%d)\n", on ? "kept on" : "RC", s);
+    return false;
+  }
+  if (on != s_keep_osc) {
+    SLog.printf("[RADIO] standby oscillator: %s\n",
+                on ? "crystal kept on (the protocol asked for it)" : "RC (crystal off in standby)");
+  }
+  s_keep_osc = on;
+  return true;
+}
+
 // radio_hal_standby_rx(): written by the protocol (mesh task or Lua task),
 // read by the standby loop on the Lua task.
 static volatile bool s_standby_rx = true;

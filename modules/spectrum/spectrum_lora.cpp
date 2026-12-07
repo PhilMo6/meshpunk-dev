@@ -9,7 +9,11 @@
 // the same loop() call; after a longer one the level is read in a later
 // call. Measured on the hardware with the slot's test protocol: the LR2021's
 // reading is valid about 1 ms after the receive start; an SX1262 with a TCXO
-// needs about 3 ms, because each standby stops the oscillator.
+// needs about 3 ms, because each standby stops the oscillator. While a sweep
+// runs the chip's standby keeps its crystal oscillator running
+// (radio_keep_oscillator), so a step does not wait for it to start again;
+// when the sweep ends, and in stop(), standby goes back to the RC
+// oscillator.
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -256,6 +260,7 @@ static void sp_loop(void) {
     if (s_asleep) return;
     if (!s_running) {
         if (!s_parked) {
+            if (!H->radio_keep_oscillator(false)) H->host.log("spectrum: radio_keep_oscillator(false) failed after the sweep");
             if (!H->radio_standby()) H->host.log("spectrum: radio_standby failed after the sweep");
             s_parked = true;
         }
@@ -269,6 +274,11 @@ static void sp_loop(void) {
             !H->radio_config(bin_mhz(0), (float)s_bw_khz, SP_SF, SP_CR, SP_TX_DBM, true,
                              SP_SYNC_WORD, SP_PREAMBLE)) {
             s_error = "radio_config failed";
+            s_running = false;
+            return;
+        }
+        if (!H->radio_keep_oscillator(true)) {
+            s_error = "radio_keep_oscillator failed";
             s_running = false;
             return;
         }
@@ -304,6 +314,7 @@ static void sp_loop(void) {
 static void sp_stop_proto(void) {
     s_running = false;
     s_started = false;
+    if (!H->radio_keep_oscillator(false)) H->host.log("spectrum: stop: radio_keep_oscillator(false) failed");
     if (!H->radio_standby()) H->host.log("spectrum: stop: radio_standby failed");
     s_parked = true;
 }

@@ -223,6 +223,16 @@ void LR2021::setPaTable(LR2021PaTableEntry_t* table, bool highFreq) {
   this->paOptTable[highFreq] = table;
 }
 
+// MESHPUNK: SX126x::setStandbyXOSC for the LR2021: the flag, then standby()
+// (which starts the oscillator when it is set), then the Rx/Tx fallback mode
+// to the same standby (DS 6.3.7: 1 STDBY_RC, 2 STDBY_XOSC).
+int16_t LR2021::setStandbyXOSC(bool enable) {
+  this->standbyXOSC = enable;
+  int16_t state = standby();
+  RADIOLIB_ASSERT(state);
+  return(this->setRxTxFallbackMode(enable ? RADIOLIB_LR2021_FALLBACK_MODE_STBY_XOSC : RADIOLIB_LR2021_FALLBACK_MODE_STBY_RC));
+}
+
 int16_t LR2021::checkOutputPower(int8_t power, int8_t* clipped) {
   if(this->highFreq) {
     if(clipped) {

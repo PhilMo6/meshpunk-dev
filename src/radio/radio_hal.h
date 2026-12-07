@@ -103,6 +103,13 @@ const char* radio_hal_chip_id();
 bool     radio_hal_set_frequency(float mhz);
 
 // ── Standby receive ──────────────────────────────────────────────────────────
+// Standby oscillator: whether the chip's standby keeps its crystal
+// oscillator running (the adapter's keepOscillator: RadioLib's
+// setStandbyXOSC). false from boot; a protocol sets it (lora_proto_abi.h
+// radio_keep_oscillator). The chip is in standby afterwards (in_recv false).
+// A change is logged. True on RADIOLIB_ERR_NONE.
+bool     radio_hal_keep_oscillator(bool on);
+
 // Whether the chip keeps receiving through a standby: true at boot and set
 // true again each time the LoRa slot takes a protocol, before its init()
 // (lora_slot.cpp's selected hook); false when the protocol asked for no

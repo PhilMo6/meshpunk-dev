@@ -255,9 +255,19 @@ class LR2021: public LRxxxx {
 
     /*!
       \brief Sets the module to standby mode (overload for PhysicalLayer compatibility, uses 13 MHz RC oscillator).
+      MESHPUNK: uses the crystal oscillator instead while setStandbyXOSC(true) is in force.
       \returns \ref status_codes
     */
     int16_t standby() override;
+
+    /*!
+      \brief MESHPUNK: whether standby() keeps the crystal oscillator (TCXO) running (STDBY_XOSC) instead of
+      the RC oscillator, as SX126x::setStandbyXOSC does. Also sets the Rx/Tx fallback mode to the same standby,
+      and leaves the chip in standby. false after construction.
+      \param enable true: STDBY_XOSC; false: STDBY_RC.
+      \returns \ref status_codes
+    */
+    int16_t setStandbyXOSC(bool enable);
 
     /*!
       \brief Sets the module to standby mode.
@@ -946,6 +956,10 @@ class LR2021: public LRxxxx {
     // made at; 0 (none) after a reset, a sleep without retention, or a
     // front-end calibration that did not pass.
     float calFeMHz = 0;
+
+    // MESHPUNK: standby() and the Rx/Tx fallback mode use STDBY_XOSC
+    // (setStandbyXOSC).
+    bool standbyXOSC = false;
 
     // cached FLRC parameters
     uint16_t bitRateFlrc = 0;
