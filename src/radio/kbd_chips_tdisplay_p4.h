@@ -25,8 +25,13 @@
 // taken over (ESP-IDF gpio_*, outputs: chip selects high, CE low), the IRQ
 // and GDO lines become inputs, and each chip's identity is read; a chip
 // that answers is put to sleep (its _sleep() step below). One "[KBDRF]"
-// console line per chip, whether it answered or not.
+// console line per chip, whether it answered or not. It runs again each
+// time a keyboard has been set up after boot (kbd_slots_dock_sync,
+// kbd_slots_tdisplay_p4.h): its chips start from power-on then.
 void kbd_chips_probe(void);
+
+// The keyboard left: the three chips are not present until the next probe.
+void kbd_chips_lost(void);
 
 // The probe's answers; false before the probe ran and without a keyboard.
 bool kbd_cc1101_present(void);

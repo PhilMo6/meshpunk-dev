@@ -116,6 +116,16 @@ void input_dev_kbd_backlight_default(uint8_t value);
 // one lock. false: no keyboard, or an expander write failed. For the
 // keyboard radios' seam (radio/kbd_chips_tdisplay_p4.h kbd_cc1101_band).
 bool input_dev_kbd_rf_switch(bool drive, bool io1, bool io2);
+
+// ── T-Display P4 keyboard: attached, and since when ───────────────────────
+// 0 while no keyboard is attached (none found yet, unplugged, switched
+// off). Otherwise a count that grows by one each time the driver has set a
+// keyboard up: at boot, when one is plugged in later, and when one that
+// left is back. Each set-up switches the keyboard's T-MixRF module off and
+// on, so a changed value tells the keyboard radios' seam that its chips
+// start from power-on again (radio/kbd_slots_tdisplay_p4.h
+// kbd_slots_dock_sync).
+uint32_t input_dev_kbd_epoch(void);
 #endif
 
 // ── Nav pulse counters (device-NEUTRAL, defined in input_ui.cpp) ───────────

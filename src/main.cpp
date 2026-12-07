@@ -7322,6 +7322,7 @@ void setup() {
       proto_slot_start(ks);
       if (const char* pn = proto_slot_boot_notice(ks)) notify_post(pn);
     }
+    kbd_slots_dock_boot();
   }
 #endif
 
@@ -7986,6 +7987,14 @@ void loop() {
 
   // Handle LVGL tasks
   lv_timer_handler();
+
+#if defined(BOARD_TDISPLAY_P4)
+  // The keyboard unplugged or plugged in since the last pass: its radio
+  // chips and their slots follow (radio/kbd_slots_tdisplay_p4.h). Here, on
+  // the task that runs Lua and outside every Lua call, a slot may unload its
+  // protocol module.
+  if (L) kbd_slots_dock_sync();
+#endif
 
   // Audio file decode (ESP32-audioI2S) now runs on Core 1 inside sound_task —
   // moved off this loop so a heavy MP3/FLAC decode can't stutter LVGL/Lua.

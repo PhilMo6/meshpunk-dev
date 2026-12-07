@@ -9,6 +9,7 @@
 
 #include "kbd_proto_abi.h"
 #include "kbd_chips_tdisplay_p4.h"   // present, transfers, lines, sleep
+#include "../input/input_dev.h"      // input_dev_kbd_epoch
 #include "proto_pool.h"
 #include "../meshpunk_sync.h"   // SLog
 #include "../notify.h"
@@ -264,5 +265,72 @@ void kbd_slots_register(void) {
 ProtoSlot* kbd_cc1101_slot(void) { return s_cc1101; }
 ProtoSlot* kbd_nrf24_slot(void)  { return s_nrf24; }
 ProtoSlot* kbd_nfc_slot(void)    { return s_nfc; }
+
+// ── The keyboard leaving and coming back ─────────────────────────────
+
+// The keyboard set-up count the chips were last probed at; 0: no keyboard.
+static uint32_t s_dock_epoch = 0;
+// A keyboard set-up seen and not probed yet, and the millis it was first
+// seen at. The probe waits KBD_RADIO_SETTLE_MS from then: the set-up has
+// just switched the T-MixRF's supply on, and the nRF24L01+ takes no command
+// for 100 ms after power-on (product specification Table 16, Tpoweron).
+static bool     s_dock_wait = false;
+static uint32_t s_dock_wait_epoch = 0;
+static uint32_t s_dock_wait_ms = 0;
+#define KBD_RADIO_SETTLE_MS 300
+
+void kbd_slots_dock_boot(void) {
+    s_dock_epoch = input_dev_kbd_epoch();
+}
+
+void kbd_slots_dock_sync(void) {
+    const uint32_t now = input_dev_kbd_epoch();
+    if (now == s_dock_epoch && !s_dock_wait) return;
+    ProtoSlot* const rows[3] = { s_cc1101, s_nrf24, s_nfc };
+    if (s_dock_epoch != 0 && now != s_dock_epoch) {
+        // The chips of the set-up that was probed are gone: not present
+        // first, so the rows' sleep steps clock nothing into them.
+        kbd_chips_lost();
+        for (ProtoSlot* s : rows) {
+            if (strcmp(proto_slot_active(s), "none") == 0) continue;
+            const char* why = nullptr;
+            if (!proto_slot_apply(s, "none", false, &why)) {
+                SLog.printf("[KBDRF] the keyboard left: a slot kept its protocol (%s)\n", why ? why : "no reason given");
+            }
+        }
+        SLog.println("[KBDRF] the keyboard left: its radio slots are empty");
+        s_dock_epoch = 0;
+    }
+    if (now == 0) {
+        s_dock_wait = false;
+        return;
+    }
+    if (now == s_dock_epoch) {
+        s_dock_wait = false;
+        return;
+    }
+    if (!s_dock_wait || s_dock_wait_epoch != now) {
+        s_dock_wait = true;
+        s_dock_wait_epoch = now;
+        s_dock_wait_ms = millis();
+        return;
+    }
+    if ((uint32_t)(millis() - s_dock_wait_ms) < KBD_RADIO_SETTLE_MS) return;
+    s_dock_wait = false;
+    s_dock_epoch = now;
+    kbd_chips_probe();
+    for (ProtoSlot* s : rows) {
+        const char* saved = proto_slot_saved(s);
+        if (strcmp(saved, "none") == 0) continue;
+        const char* why = nullptr;
+        if (!proto_slot_apply(s, saved, false, &why)) {
+            char note[112];
+            snprintf(note, sizeof(note), "Keyboard radio protocol '%s' did not start after the keyboard came back: %s",
+                     saved, why ? why : "no reason given");
+            SLog.printf("[KBDRF] %s\n", note);
+            notify_post(note);
+        }
+    }
+}
 
 #endif // BOARD_TDISPLAY_P4

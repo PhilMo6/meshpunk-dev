@@ -25,6 +25,19 @@
 // Register the three slots, in the order cc1101, nrf24, nfc. Call once in
 // setup(), before the settings file is read.
 void kbd_slots_register(void);
+
+// The keyboard may be unplugged and plugged in while the P4 runs, and with
+// it the three chips lose power. kbd_slots_dock_boot(): call once in
+// setup(), after kbd_chips_probe() and the slots' start: it notes the
+// keyboard set-up (input_dev_kbd_epoch) the boot probe belongs to.
+// kbd_slots_dock_sync(): call from loop() on the task that runs Lua, once a
+// pass. When the keyboard's set-up count has changed since the chips were
+// last probed: a slot that holds a protocol is switched to "none" (not
+// saved; the protocol's stop() runs) and the three chips count as not
+// present; then, with a keyboard attached, kbd_chips_probe() runs again and
+// each slot's saved choice is applied, with a notice when it does not start.
+void kbd_slots_dock_boot(void);
+void kbd_slots_dock_sync(void);
 // The registered slots; NULL before kbd_slots_register().
 ProtoSlot* kbd_cc1101_slot(void);
 ProtoSlot* kbd_nrf24_slot(void);

@@ -109,13 +109,19 @@ static void IRAM_ATTR ISR_boot_btn() {
 }
 
 // ── Capabilities ───────────────────────────────────────────────────────────
-// The keyboard expansion is probed in input_dev_init (kbd_init below).
+// The keyboard expansion is probed in input_dev_init (kbd_init below) and,
+// while none was found, once a second by the keyboard poll. s_kbd_present:
+// its bus and device handles exist. s_kbd_gone: its scanner stopped
+// answering (unplugged, switched off); the poll sets it up again when it
+// answers. A keyboard is attached while the first is true and the second
+// false.
 static bool s_kbd_present = false;
+static bool s_kbd_gone    = false;
 
-bool input_dev_has_keyboard(void)      { return s_kbd_present; }
+bool input_dev_has_keyboard(void)      { return s_kbd_present && !s_kbd_gone; }
 bool input_dev_has_trackball(void)     { return false; }
 bool input_dev_has_touch(void)         { return true; }
-bool input_dev_has_kbd_backlight(void) { return s_kbd_present; }
+bool input_dev_has_kbd_backlight(void) { return s_kbd_present && !s_kbd_gone; }
 
 // ── GT9895 ─────────────────────────────────────────────────────────────────
 static i2c_master_dev_handle_t s_gt = NULL;
@@ -774,9 +780,20 @@ static uint8_t  s_key_down[TCA_KEYS + 1];       // 1 while held, by key number
 static uint8_t  s_key_prev[TCA_KEYS + 1];       // the previous poll's s_key_down
 static bool     s_caps = false;                 // Caps Lock latch (LED1 shows it)
 static uint32_t s_arrow_next_ms[4];             // auto-repeat deadlines: up, down, left, right
-static bool     s_kbd_read_failing  = false;
 static int      s_kbd_overflow_logs = 0;
 static bool     s_kbd_bl_ready      = false;
+static uint8_t  s_kbd_bl_boot       = 0;        // input_dev_init's backlight level
+// Completed kbd_setup() runs. The keyboard radios' seam compares it with the
+// count it last probed its chips at (input_dev_kbd_epoch).
+static uint32_t s_kbd_epoch         = 0;
+// The scanner's configuration register as it read back after kbd_setup():
+// the poll reads it once a second, and another value means the scanner lost
+// power since (its reset value is 0x00).
+static uint8_t  s_kbd_cfg_set       = 0;
+static uint32_t s_kbd_check_ms      = 0;        // millis of the last such read, or of the last probe without a keyboard
+static uint32_t s_kbd_setup_ms      = 0;        // millis of the last kbd_setup() attempt by the poll
+#define KBD_CHECK_MS        1000
+#define KBD_SETUP_RETRY_MS  250
 
 static bool kbd_exp_write(uint8_t reg, uint8_t val) {
   uint8_t buf[2] = { reg, val };
@@ -822,10 +839,10 @@ static void kbd_backlight_set(uint8_t value) {
   ledcWrite(KBD_BL_GPIO, value);
 }
 
-static bool kbd_init(uint8_t backlight_boot) {
-  pinMode(KBD_INT_GPIO, INPUT_PULLDOWN);
-  const bool int_high = digitalRead(KBD_INT_GPIO) == HIGH;
-
+// The keyboard's I2C bus, its two device handles and the port 0 lock. false
+// without a keyboard (the bus is deleted again; `say`: with a console line)
+// or when one of them could not be made.
+static bool kbd_open(bool int_high, bool say) {
   i2c_master_bus_config_t bus_cfg = {};
   bus_cfg.i2c_port = KBD_I2C_PORT;
   bus_cfg.sda_io_num = (gpio_num_t)KBD_I2C_SDA;
@@ -840,8 +857,10 @@ static bool kbd_init(uint8_t backlight_boot) {
     return false;
   }
   if (i2c_master_probe(s_kbd_bus, KBD_EXP_ADDR, 50) != ESP_OK) {
-    SLog.printf("[KBD] no keyboard expansion (XL9555 at 0x%02X silent, INT %s)\n",
-                KBD_EXP_ADDR, int_high ? "high" : "low");
+    if (say) {
+      SLog.printf("[KBD] no keyboard expansion (XL9555 at 0x%02X silent, INT %s)\n",
+                  KBD_EXP_ADDR, int_high ? "high" : "low");
+    }
     i2c_del_master_bus(s_kbd_bus);
     s_kbd_bus = NULL;
     return false;
@@ -867,15 +886,25 @@ static bool kbd_init(uint8_t backlight_boot) {
     SLog.println("[KBD] FAIL: XL9555 port 0 lock");
     return false;
   }
+  return true;
+}
 
+// What a keyboard needs after it got power, with kbd_open() done: at boot,
+// and from the poll when a keyboard that was unplugged or switched off
+// answers again (its expander and scanner are at their reset values then,
+// and its T-MixRF radio chips have lost power with it).
+static bool kbd_setup(void) {
   // Expander: LEDs off (high), T-MixRF power off (low), the scanner held in
   // reset (low); those five lines as outputs, the rest inputs. Then the
   // reset released (LilyGo: 10 ms low, 10 ms high) and the T-MixRF powered
   // (LilyGo's InitKeyboardExpansion: RF_EN written 0, made an output, then
   // written 1).
+  xSemaphoreTake(s_kbd_exp_lock, portMAX_DELAY);
   s_kbd_exp_out0 = KBD_XL_LED1 | KBD_XL_LED2 | KBD_XL_LED3;
-  if (!kbd_exp_write(KBD_XL_REG_OUT0, s_kbd_exp_out0) ||
-      !kbd_exp_write(KBD_XL_REG_CFG0, (uint8_t)~KBD_XL_OUTPUTS)) {
+  const bool exp_ok = kbd_exp_write(KBD_XL_REG_OUT0, s_kbd_exp_out0) &&
+                      kbd_exp_write(KBD_XL_REG_CFG0, (uint8_t)~KBD_XL_OUTPUTS);
+  xSemaphoreGive(s_kbd_exp_lock);
+  if (!exp_ok) {
     SLog.println("[KBD] FAIL: XL9555 setup");
     return false;
   }
@@ -910,13 +939,31 @@ static bool kbd_init(uint8_t backlight_boot) {
   memset(s_key_down, 0, sizeof(s_key_down));
   memset(s_key_prev, 0, sizeof(s_key_prev));
   s_caps = false;
+  uint8_t cfg = 0;
+  if (!tca_read(TCA_REG_CFG, &cfg)) {
+    SLog.println("[KBD] FAIL: TCA8418 configuration read");
+    return false;
+  }
+  s_kbd_cfg_set = cfg;
+  s_kbd_epoch++;
+  return true;
+}
 
-  // Backlight: the SY7200A EN pin PWM-dimmed by LEDC, 8-bit at 20 kHz.
+// The first set-up of a keyboard: at boot (`say` true), or from the poll
+// once one is plugged into a P4 that started without it.
+static bool kbd_init(uint8_t backlight_boot, bool say) {
+  pinMode(KBD_INT_GPIO, INPUT_PULLDOWN);
+  const bool int_high = digitalRead(KBD_INT_GPIO) == HIGH;
+  if (!kbd_open(int_high, say) || !kbd_setup()) return false;
+
+  // Backlight: the SY7200A EN pin PWM-dimmed by LEDC, 8-bit at 20 kHz. The
+  // PWM runs on the P4's pin, so it outlasts the keyboard being unplugged.
   s_kbd_bl_ready = ledcAttach(KBD_BL_GPIO, KBD_BL_PWM_HZ, 8);
   if (!s_kbd_bl_ready) SLog.println("[KBD] FAIL: backlight PWM attach");
   kbd_backlight_set(backlight_boot);
 
   s_kbd_present = true;
+  s_kbd_gone = false;
   SLog.printf("[KBD] T-Display-P4-Keyboard up: TCA8418 10x7 at 0x%02X, XL9555 at 0x%02X, I2C port %d (SDA %d, SCL %d), INT %s, backlight %u, T-MixRF powered\n",
               KBD_TCA_ADDR, KBD_EXP_ADDR, KBD_I2C_PORT, KBD_I2C_SDA, KBD_I2C_SCL,
               int_high ? "high" : "low", backlight_boot);
@@ -938,7 +985,8 @@ void input_dev_preinit(void) {
 
 void input_dev_init(uint8_t kbd_backlight_boot) {
   touch_init();
-  kbd_init(kbd_backlight_boot);
+  s_kbd_bl_boot = kbd_backlight_boot;
+  kbd_init(kbd_backlight_boot, true);
 }
 
 void input_dev_shutdown_prepare(void) {
@@ -960,22 +1008,53 @@ void input_dev_wake_pin_restore(void) {
 // waiting event (each read pops it). The key state is a pressed set kept
 // across polls; a FIFO overflow (the scanner flushed events, a release may
 // be among them) resets it until the next events.
+//
+// The keyboard may leave and come back while the P4 runs. No answer from
+// the scanner: it is gone, and no key stays held. An answer after that, or
+// a configuration register that no longer holds what kbd_setup() left
+// there (read once a second: the keyboard lost power between two polls or
+// during a standby): kbd_setup() runs again, at most every
+// KBD_SETUP_RETRY_MS while it fails. A P4 that started without a keyboard
+// looks for one once a second while the INT line reads high (pulled up on
+// the keyboard, pulled down here).
 void input_dev_kbd_poll(bool detect_legacy_fw) {
   (void)detect_legacy_fw;   // no legacy protocol on this keyboard
-  if (!s_kbd_present) return;
+  const uint32_t poll_ms = millis();
+  if (!s_kbd_present) {
+    if ((uint32_t)(poll_ms - s_kbd_check_ms) < KBD_CHECK_MS) return;
+    s_kbd_check_ms = poll_ms;
+    if (digitalRead(KBD_INT_GPIO) == HIGH) kbd_init(s_kbd_bl_boot, false);
+    return;
+  }
   memcpy(s_key_prev, s_key_down, sizeof(s_key_down));
 
   uint8_t st = 0, ec = 0;
   if (!tca_read(TCA_REG_INT_STAT, &st) || !tca_read(TCA_REG_KEY_LCK_EC, &ec)) {
-    if (!s_kbd_read_failing) {
-      SLog.println("[KBD] scanner read FAILING");
-      s_kbd_read_failing = true;
+    if (!s_kbd_gone) {
+      SLog.println("[KBD] keyboard gone (the scanner does not answer)");
+      s_kbd_gone = true;
+      memset(s_key_down, 0, sizeof(s_key_down));
+      memset(s_key_prev, 0, sizeof(s_key_prev));
     }
     return;
   }
-  if (s_kbd_read_failing) {
-    SLog.println("[KBD] scanner read recovered");
-    s_kbd_read_failing = false;
+  bool lost = false;
+  if (!s_kbd_gone && (uint32_t)(poll_ms - s_kbd_check_ms) >= KBD_CHECK_MS) {
+    s_kbd_check_ms = poll_ms;
+    uint8_t cfg = 0;
+    lost = tca_read(TCA_REG_CFG, &cfg) && cfg != s_kbd_cfg_set;
+  }
+  if (s_kbd_gone || lost) {
+    if (s_kbd_gone && (uint32_t)(poll_ms - s_kbd_setup_ms) < KBD_SETUP_RETRY_MS) return;
+    s_kbd_setup_ms = poll_ms;
+    if (!s_kbd_gone) {
+      SLog.println("[KBD] keyboard lost its settings (it lost power)");
+      s_kbd_gone = true;
+    }
+    if (!kbd_setup()) return;
+    s_kbd_gone = false;
+    SLog.println("[KBD] keyboard back: set up again, T-MixRF powered");
+    return;
   }
 
   const int n = ec & 0x0F;
@@ -1069,7 +1148,7 @@ void input_dev_kbd_backlight_default(uint8_t value) { (void)value; }
 // leaves them in. The shadow and the registers change under s_kbd_exp_lock,
 // through the I2C device handle the LED writes use.
 bool input_dev_kbd_rf_switch(bool drive, bool io1, bool io2) {
-  if (!s_kbd_present) return false;
+  if (!s_kbd_present || s_kbd_gone) return false;
   xSemaphoreTake(s_kbd_exp_lock, portMAX_DELAY);
   bool ok;
   if (drive) {
@@ -1087,6 +1166,13 @@ bool input_dev_kbd_rf_switch(bool drive, bool io1, bool io2) {
 // ── Nav click level ────────────────────────────────────────────────────────
 // No select button: BOOT is the input-mode button.
 bool input_dev_nav_click_held(void) { return false; }
+
+// 0 while no keyboard is attached, else the count of kbd_setup() runs that
+// completed: it changes each time a keyboard has been set up, so each time
+// its T-MixRF chips have been powered anew.
+uint32_t input_dev_kbd_epoch(void) {
+  return (s_kbd_present && !s_kbd_gone) ? s_kbd_epoch : 0;
+}
 
 bool input_dev_aux_btn_take(void) {
   if (!s_aux_pending) return false;

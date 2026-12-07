@@ -474,9 +474,14 @@ void kbd_chips_probe(void) {
         return;
     }
     lines_take();
+    s_cc1101 = s_nrf24 = s_nfc = false;
     cc1101_probe();
     nrf24_probe();
     nfc_probe();
+}
+
+void kbd_chips_lost(void) {
+    s_cc1101 = s_nrf24 = s_nfc = false;
 }
 
 // ── CC1101 filter switch ────────────────────────────────────────────────────
