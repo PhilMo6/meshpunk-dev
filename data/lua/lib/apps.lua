@@ -731,7 +731,7 @@ end
 -- false with no UI touched. The active protocol is fixed per boot (firmware
 -- lora_protocol pref).
 function M.proto_gate(required)
-    local active = (type(_lora_proto) == "function") and _lora_proto() or "meshcore"
+    local active = require("lib/protopick").active("lora")
     if active == required then return false end
     local lvgl  = require("lvgl")
     local theme = require("lib/theme")

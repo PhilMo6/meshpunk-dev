@@ -1,14 +1,14 @@
 // meshcore.loraproto.elf — the MeshCore protocol package.
 //
 // lib/MeshCore core + Crypto compile and link against the host classes below
-// (radio/clock/RNG/board over the MeshHostApi); punkmesh.cpp supplies the
+// (radio/clock/RNG/board over the LoraHostApi); punkmesh.cpp supplies the
 // Mesh subclass (the_mesh) and mclua.cpp its Lua surface.
 //
 // Host classes:
 //   McPolledRadio  mesh::Radio over the polled host radio ops — the package
 //                  counterpart of src/radio/punk_polled_radio.h (R-1's
 //                  hw-proven state machine, H->radio_* instead of radio_hal_*)
-//   McClock        MillisecondClock over H->millis32
+//   McClock        MillisecondClock over H->host.millis32
 //   McRTC          RTCClock: reads the host clock; setCurrentTime routes to
 //                  clock_suggest (the host authority decides — tier PHONE)
 //   McRNG          mesh::RNG over the host TRNG
@@ -176,7 +176,7 @@ public:
 // ── Clock / RNG / board over the host ───────────────────────────────────────
 class McRTC : public mesh::RTCClock {
 public:
-    uint32_t getCurrentTime() override { return MCH->clock_now(); }
+    uint32_t getCurrentTime() override { return MCH->host.clock_now(); }
     void setCurrentTime(uint32_t t) override {
         // Companion/CLI time-set path; the host clock authority arbitrates
         // (tier 2 = phone-grade, GPS and manual outrank).
@@ -188,7 +188,7 @@ class McBoard : public mesh::MainBoard {
 public:
     uint16_t getBattMilliVolts() override { return MCH->batt_mv(); }
     const char* getManufacturerName() const override { return "Meshpunk"; }
-    void reboot() override { MCH->log("REFUSED: protocol module reboot request"); }
+    void reboot() override { MCH->host.log("REFUSED: protocol module reboot request"); }
     uint8_t getStartupReason() const override { return BD_STARTUP_NORMAL; }
 };
 
@@ -231,10 +231,13 @@ static SimpleMeshTables tables;
 #define MC_PREAMBLE_LEN 16
 
 // ── LoraProtoOps ────────────────────────────────────────────────────────────
-static bool mc_init(const MeshHostApi* host, const char* proto_dir) {
-    (void)proto_dir;
-    if (!host || host->abi < 3) return false;   // needs the v3 radio ops
-    MCH = host;
+// host: the firmware's const LoraHostApi*; dir: this module's install folder
+// (unused).
+static bool mc_init(const void* host, const char* dir) {
+    (void)dir;
+    const LoraHostApi* api = (const LoraHostApi*)host;
+    if (!api || api->host.abi < 4) return false;   // the ProtoHost layout
+    MCH = api;
 
     // RX→UI events (drained by lua_tick, step 5d), passed task to task only.
     // The queue's storage, 32 x sizeof(RxEvent), is in PSRAM: the host's
@@ -242,11 +245,11 @@ static bool mc_init(const MeshHostApi* host, const char* proto_dir) {
     rx_event_queue = xQueueCreateWithCaps(32, sizeof(RxEvent), HOST_CAPS_PSRAM_8BIT);
 
     // MeshCore's data lives at the MESH-STORAGE ROOT (zero migration: the
-    // package finds everything the built-in wrote). The loader hands the
-    // root directly for this package; stripping a "/meshcore" tail is a
-    // belt for a host that handed the generic per-id dir.
+    // package finds everything the built-in wrote). The LoRa slot hands the
+    // root as host.data_dir() for this package; stripping a "/meshcore" tail
+    // is a belt for a host that hands the generic per-id dir.
     static char root[128];
-    snprintf(root, sizeof(root), "%s", MCH->data_dir());
+    snprintf(root, sizeof(root), "%s", MCH->host.data_dir());
     size_t rl = strlen(root);
     const char* tail = "/meshcore";
     size_t tl = strlen(tail);
@@ -254,7 +257,7 @@ static bool mc_init(const MeshHostApi* host, const char* proto_dir) {
 
     the_mesh = new PunkMesh(s_radio, fast_rng, s_rtc, tables);
     the_mesh->setStorage(strncmp(root, "/sd", 3) == 0 ? &SD : &LittleFS, root);
-    MCH->log("meshcore package: init (data root %s)", root);
+    MCH->host.log("meshcore package: init (data root %s)", root);
     return true;
 }
 
@@ -275,8 +278,8 @@ static bool mc_start(void) {
     s_radio.setSpreadingFactor(the_mesh->getSpreadingFactorPref());
     if (the_mesh->_prefs.rx_boost) MCH->radio_set_rx_boost(true);
     bool rx = MCH->radio_start_receive();
-    MCH->log("meshcore package: start config=%d rx=%d node='%s'",
-             (int)ok, (int)rx, the_mesh->_prefs.node_name);
+    MCH->host.log("meshcore package: start config=%d rx=%d node='%s'",
+                  (int)ok, (int)rx, the_mesh->_prefs.node_name);
     return ok && rx;
 }
 
@@ -360,7 +363,7 @@ extern void mc_drain_rx_events(lua_State* L);
 
 static void mc_lua_open(void* L) {
     mc_lua_register((lua_State*)L);
-    MCH->log("meshcore package: %s", "_mesh_ bindings registered");
+    MCH->host.log("meshcore package: %s", "_mesh_ bindings registered");
 }
 
 static void mc_lua_tick(void* L) {
@@ -424,24 +427,35 @@ static bool mc_set_config(const char* key, const char* val) {
     return false;
 }
 
+// The build this module is (proto_abi.h): build.ps1 passes MC_PAIR_ID, made
+// from the package's sources, to this elf and to the companion elf. The
+// firmware links the companion against this module only when the companion's
+// proto_needs names this string.
+#define MC_STR2(x) #x
+#define MC_STR(x)  MC_STR2(x)
+extern "C" const char proto_pair[] = MC_STR(MC_PAIR_ID);
+
 extern "C" const LoraProtoOps loraproto_ops = {
-    LORA_PROTO_ABI_VERSION,
-    "meshcore",
-    "MeshCore",
-    mc_init,
-    mc_start,
-    mc_loop,
-    mc_stop,
+    {
+        LORA_PROTO_ABI_VERSION,
+        "meshcore",
+        "MeshCore",
+        nullptr,                 // needs: depends on no other protocol
+        mc_init,
+        mc_start,
+        mc_loop,
+        mc_stop,
+        mc_flush,
+        mc_lua_open,
+        nullptr,                 // lua_close: no lua_State held (drain gets L
+                                 // per tick; queued events wait for rebuild,
+                                 // the firmware's exact ELF-run behavior)
+        mc_lua_tick,
+    },
     mc_send_channel_text,
     mc_send_text,
     mc_get_peers,
     mc_get_config,
     mc_set_config,
     nullptr, nullptr,            // prepare_sleep, note_wake (polled model)
-    mc_flush,
-    mc_lua_open,
-    nullptr,                     // lua_close: no lua_State held (drain gets L
-                                 // per tick; queued events wait for rebuild,
-                                 // the firmware's exact ELF-run behavior)
-    mc_lua_tick,
 };

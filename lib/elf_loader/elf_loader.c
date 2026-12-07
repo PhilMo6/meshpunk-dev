@@ -196,7 +196,7 @@ struct elf_module {
     // C++ static-constructor lists (.ctors reversed / .init_array forward),
     // recorded at load (pointers into the loaded segment, entries already
     // relocated data-side). Run only when the caller asks (elf_run_ctors):
-    // the radio-stack/BLE-proto loaders do; game modules keep their own
+    // the protocol module loader does; game modules keep their own
     // historical self-init behavior untouched.
     uint32_t*   ctors;                 // .ctors entries (run in REVERSE)
     uint32_t    ctors_count;
@@ -211,6 +211,11 @@ struct elf_module {
     // allocator (e.g. the USB driver pool).
     elf_free_fn seg_free;
     void*       seg_ctx;
+
+    // Import resolver of this load (elf_load_ex); NULL = none. Used only
+    // while the module's relocations are processed.
+    elf_import_fn import;
+    void*         import_ctx;
 };
 
 // ---------------------------------------------------------------------------
@@ -251,47 +256,70 @@ static void* elf_alloc(size_t size, bool executable) {
 }
 
 #if defined(CONFIG_IDF_TARGET_ESP32P4)
-// Make a range written through the data path fetchable as code: write the
-// data cache back to memory, then invalidate the instruction-cache lines
-// covering it. esp_cache_msync accepts an unaligned range for the writeback
-// but rejects ESP_CACHE_MSYNC_FLAG_UNALIGNED for an invalidation
-// (esp_mm/esp_cache_msync.c), so the invalidation range is widened to the
-// line size of the cache level that covers the address, found with the same
-// two HAL calls esp_cache_msync uses for its own check (L1 for internal
-// SRAM, L2 for PSRAM: hal/esp32p4/include/hal/cache_ll.h). Dropping the
-// neighbouring instruction lines only costs a refetch.
+// The longest cache line of the caches a loaded image passes through: the L1
+// instruction and data caches and L2 (hal/esp32p4/include/hal/cache_ll.h).
+static uint32_t p4_code_line(void) {
+    uint32_t line = cache_hal_get_cache_line_size(1, CACHE_TYPE_INSTRUCTION);
+    const uint32_t l1d = cache_hal_get_cache_line_size(1, CACHE_TYPE_DATA);
+    const uint32_t l2  = cache_hal_get_cache_line_size(2, CACHE_TYPE_DATA);
+    if (l1d > line) line = l1d;
+    if (l2 > line)  line = l2;
+    return line;
+}
+
+// n rounded up to whole cache lines.
+static uint32_t p4_line_up(uint32_t n) {
+    const uint32_t line = p4_code_line();
+    return (n + line - 1) & ~(line - 1);
+}
+
+// Make an image written through the data path fetchable as code: write its
+// data-cache lines back to memory, then drop the cached copies of the range,
+// so the next fetch reads the new code. esp_cache_msync's invalidation drops
+// every cache type of the range, written back or not
+// (cache_hal_invalidate_addr with CACHE_TYPE_ALL: the L1 instruction caches,
+// the L1 data cache and L2), and so takes whole cache lines only
+// (esp_mm/esp_cache_msync.c). addr and size are whole lines that hold
+// nothing but the image (image_block_size, image_start): no line carries
+// another block's data.
 static esp_err_t p4_code_sync(void* addr, size_t size) {
     esp_err_t err = esp_cache_msync(addr, size,
                                     ESP_CACHE_MSYNC_FLAG_DIR_C2M |
-                                    ESP_CACHE_MSYNC_FLAG_TYPE_DATA |
-                                    ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+                                    ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
     if (err != ESP_OK) return err;
-    uint32_t level = 0, id = 0;
-    if (!cache_hal_vaddr_to_cache_level_id((uint32_t)addr, size, &level, &id))
-        return ESP_ERR_INVALID_ARG;
-    uint32_t line = cache_hal_get_cache_line_size(level, CACHE_TYPE_INSTRUCTION);
-    if (line == 0) return ESP_ERR_INVALID_STATE;
-    uint32_t lo = (uint32_t)addr & ~(line - 1);
-    uint32_t hi = ((uint32_t)addr + size + line - 1) & ~(line - 1);
-    return esp_cache_msync((void*)lo, hi - lo,
+    return esp_cache_msync(addr, size,
                            ESP_CACHE_MSYNC_FLAG_DIR_M2C |
                            ESP_CACHE_MSYNC_FLAG_TYPE_INST);
 }
 #endif
 
+// The block a module's segments are loaded into, for segments that span
+// `span` bytes, and where the image starts in it. On the ESP32-P4 the image
+// occupies whole cache lines of its own (p4_code_sync says why): the block
+// is the span rounded up to whole lines plus the room to start on a line
+// boundary. Elsewhere the block is the span and the image starts with it.
+static uint32_t image_block_size(uint32_t span) {
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+    return p4_line_up(span) + p4_code_line() - 1;
+#else
+    return span;
+#endif
+}
+
+static void* image_start(void* block) {
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+    return (void*)p4_line_up((uint32_t)block);
+#else
+    return block;
+#endif
+}
+
 // Forward declaration — defined after module struct
 static uint32_t remap_if_text(const elf_module_t* mod, uint32_t addr);
 
-// Cross-module import fallback: a dependent module may import symbols an
-// already-loaded module exports (the BLE-slot protocol elf importing the
-// radio stack elf's). Consulted only after the host exports and the module
-// itself miss; the host sets it around a dependent load and clears it after.
-static void* (*s_symbol_fallback)(const char* name) = NULL;
-
-void elf_set_symbol_fallback(void* (*fn)(const char* name)) {
-    s_symbol_fallback = fn;
-}
-
+// Order: the host exports, the module's own definition, then the load's
+// import resolver (elf_load_ex's `import`: a dependent module importing
+// symbols that an already-loaded module exports).
 static void* resolve_symbol(const elf_module_t* mod,
                              const Elf32_Sym* sym,
                              const char* name) {
@@ -310,8 +338,8 @@ static void* resolve_symbol(const elf_module_t* mod,
         return (void*)remap_if_text(mod, addr);
     }
 
-    if (s_symbol_fallback)
-        return s_symbol_fallback(name);
+    if (mod->import)
+        return mod->import(name, (elf_module_t*)mod, mod->import_ctx);
 
     return NULL;
 }
@@ -519,7 +547,7 @@ static bool load_span(const Elf32_Phdr* phdr, int phnum,
 
 elf_module_t* elf_load(const void* data, size_t size,
                        const elf_symbol_t* exports) {
-    return elf_load_ex(data, size, exports, NULL, NULL, NULL);
+    return elf_load_ex(data, size, exports, NULL, NULL, NULL, NULL, NULL);
 }
 
 uint32_t elf_image_size(const void* data, size_t size) {
@@ -531,7 +559,7 @@ uint32_t elf_image_size(const void* data, size_t size) {
     Elf32_Addr lo, hi;
     if (!load_span((const Elf32_Phdr*)((const uint8_t*)data + ehdr->e_phoff),
                    ehdr->e_phnum, &lo, &hi)) return 0;
-    return hi - lo;
+    return image_block_size(hi - lo);
 }
 
 void* elf_image_alloc(size_t size) {
@@ -541,7 +569,8 @@ void* elf_image_alloc(size_t size) {
 elf_module_t* elf_load_ex(const void* data, size_t size,
                           const elf_symbol_t* exports,
                           elf_alloc_fn seg_alloc, elf_free_fn seg_free,
-                          void* seg_ctx) {
+                          void* seg_ctx,
+                          elf_import_fn import, void* import_ctx) {
     const uint8_t* raw = (const uint8_t*)data;
 
     // Validate ELF header
@@ -601,6 +630,8 @@ elf_module_t* elf_load_ex(const void* data, size_t size,
         return NULL;
     }
     mod->exports = exports;
+    mod->import = import;
+    mod->import_ctx = import_ctx;
 
     // First pass: find total virtual address range across all PT_LOAD segments
     const Elf32_Phdr* phdr = (const Elf32_Phdr*)(raw + ehdr->e_phoff);
@@ -615,18 +646,22 @@ elf_module_t* elf_load_ex(const void* data, size_t size,
     // This simplifies relocation since relative offsets between segments
     // are preserved from the linker's layout.
     uint32_t total_size = vaddr_hi - vaddr_lo;
-    LOG_I("total load size: %u bytes (vaddr 0x%08x..0x%08x)",
-          total_size, vaddr_lo, vaddr_hi);
+    const uint32_t block_size = image_block_size(total_size);
+    LOG_I("total load size: %u bytes (vaddr 0x%08x..0x%08x), block %u bytes",
+          total_size, vaddr_lo, vaddr_hi, block_size);
 
-    void* load_base = seg_alloc ? seg_alloc(total_size, seg_ctx)
-                                : elf_alloc(total_size, true);
-    if (!load_base) {
-        LOG_E("failed to allocate %u bytes for segments", total_size);
+    void* block = seg_alloc ? seg_alloc(block_size, seg_ctx)
+                            : elf_alloc(block_size, true);
+    if (!block) {
+        LOG_E("failed to allocate %u bytes for segments", block_size);
         free(mod);
         return NULL;
     }
+    // Where the image starts in the block (image_block_size). elf_unload
+    // frees the block.
+    void* load_base = image_start(block);
     memset(load_base, 0, total_size); // zero .bss
-    mod->seg_mem[0] = load_base;
+    mod->seg_mem[0] = block;
     mod->seg_count = 1;
     mod->base = (uint32_t)load_base - vaddr_lo;
     mod->seg_free = seg_free;
@@ -815,15 +850,13 @@ elf_module_t* elf_load_ex(const void* data, size_t size,
     Cache_WriteBack_All();
 #elif defined(CONFIG_IDF_TARGET_ESP32P4)
     // The P4 fetches code through the same L1/L2 cache hierarchy the data
-    // path wrote. esp_cache_msync (esp_mm) pushes each written range out of
-    // the data cache and then drops the instruction-cache lines covering it,
-    // so the first fetch reads the new code; fence.i then orders this hart's
-    // own instruction stream behind the writes (RISC-V Zifencei). A failed
-    // sync fails the load.
+    // path wrote. p4_code_sync writes the image's cache lines back and then
+    // drops their cached copies, so the first fetch reads the new code;
+    // fence.i then orders this hart's own instruction stream behind the
+    // writes (RISC-V Zifencei). A failed sync fails the load. The hot
+    // section stays in the image on RISC-V, so there is no second range.
     {
-        esp_err_t err = p4_code_sync(load_base, total_size);
-        if (err == ESP_OK && mod->hot_mem)
-            err = p4_code_sync(mod->hot_mem, mod->hot_hi - mod->hot_lo);
+        esp_err_t err = p4_code_sync(load_base, p4_line_up(total_size));
         if (err != ESP_OK) {
             LOG_E("cache sync of the loaded code failed: %s", esp_err_to_name(err));
             elf_unload(mod);

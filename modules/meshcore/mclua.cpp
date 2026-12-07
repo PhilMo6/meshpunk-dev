@@ -236,7 +236,7 @@ static int lua_mesh_import_private_key(lua_State *L) {
     // MC-PKG divergence: a protocol module never restarts the device (the
     // firmware version rebooted here). Identity is SAVED; the caller reboots
     // via _system_reboot — 5f parity item for the Settings/Identity flow.
-    MCH->log("identity imported and saved - reboot required");
+    MCH->host.log("identity imported and saved - reboot required");
     lua_pushboolean(L, 1);
     lua_pushstring(L, "reboot required");
     return 2;
@@ -259,7 +259,7 @@ static int lua_mesh_generate_identity(lua_State *L) {
   if (ok) {
     // MC-PKG divergence: no device restart from a protocol module (see
     // import above) — saved; the caller reboots via _system_reboot.
-    MCH->log("new identity generated and saved - reboot required");
+    MCH->host.log("new identity generated and saved - reboot required");
     lua_pushboolean(L, 1);
     lua_pushstring(L, "reboot required");
     return 2;

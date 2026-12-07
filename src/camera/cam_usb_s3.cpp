@@ -105,7 +105,8 @@ static bool codec_start(void) {
     SLog.printf("[CAM] FAIL: cannot read the decoder %s\n", path);
     return false;
   }
-  s_codec_mod = elf_load_ex(file, size, camcodec_exports, codec_seg_alloc, codec_seg_free, NULL);
+  s_codec_mod = elf_load_ex(file, size, camcodec_exports, codec_seg_alloc, codec_seg_free, NULL,
+                            NULL, NULL);
   heap_caps_free(file);
   if (!s_codec_mod) {
     SLog.printf("[CAM] FAIL: the decoder %s did not load (the lines above say why)\n", path);

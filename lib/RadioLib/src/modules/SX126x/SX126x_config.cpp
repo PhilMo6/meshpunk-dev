@@ -833,8 +833,8 @@ int16_t SX126x::config(uint8_t modem) {
   RADIOLIB_ASSERT(state);
 
   // calibrate all blocks
-  data[0] = RADIOLIB_SX126X_CALIBRATE_ALL;
-  state = this->mod->SPIwriteStream(RADIOLIB_SX126X_CMD_CALIBRATE, data, 1, true, false);
+  // MESHPUNK: through calibrate(), which also empties the image band record
+  state = this->calibrate(RADIOLIB_SX126X_CALIBRATE_ALL);
   RADIOLIB_ASSERT(state);
 
   // wait for calibration completion

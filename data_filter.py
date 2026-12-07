@@ -25,7 +25,8 @@
 # Arch comes from the board's MCU (board_build / board JSON "build.mcu"):
 # esp32s3 -> "xtensa", esp32p4 -> "rv32". Software for hardware that only
 # some boards have ships on those boards alone (BOARD_ONLY; board name =
-# platformio.ini `board`): every other board gets it from the App Library.
+# platformio.ini `board`); the App Library has it for the other boards that
+# can use it.
 # Board-specific skips go into BOARD_SKIP, empty today.
 #
 # The Xtensa module files in data/ are ESP-IDF 5 builds: the S3 boards'
@@ -38,12 +39,13 @@ import shutil
 
 # Files that exist for one architecture only. A file matches the first rule
 # whose pattern fits (fnmatch on the forward-slash path relative to data/,
-# with a leading '/'); files that match no rule ship everywhere.
+# with a leading '/'); files that match no rule ship everywhere. A protocol
+# of any slot is "<id>.<slot>proto.elf" (Xtensa) or "<id>.<slot>proto.rv32.elf"
+# (RISC-V; the first rule takes it).
 ARCH_RULES = [
     ("*.rv32.elf",      {"rv32"}),
     ("*.app.elf",       {"xtensa"}),
-    ("*.loraproto.elf", {"xtensa"}),
-    ("*.bleproto.elf",  {"xtensa"}),
+    ("*proto.elf",      {"xtensa"}),
     ("*.drv.elf",       {"xtensa"}),
     ("*.plugin.elf",    {"xtensa"}),
     ("*.camcodec.elf",  {"xtensa"}),
@@ -53,10 +55,13 @@ ARCH_RULES = [
 # first rule whose pattern fits, and ARCH_RULES still applies to it). The
 # T-Display P4 (board "esp32-p4") has a camera: its image carries the Camera
 # and QR Scanner apps and the webcam driver. The other boards have none and
-# install the three from the App Library.
+# install the three from the App Library. The P4's keyboard dock carries
+# three radio chips that no other board has: its image alone carries their
+# Settings page (Settings/Keyboard Radios).
 BOARD_ONLY = [
     ("/lua/apps/Tools/Camera/*",     {"esp32-p4"}),
     ("/lua/apps/Tools/QR Scanner/*", {"esp32-p4"}),
+    ("/lua/apps/Settings/Keyboard Radios/*", {"esp32-p4"}),
     ("/usb_drivers/uvc/*",           {"esp32-p4"}),
 ]
 

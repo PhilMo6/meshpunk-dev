@@ -651,7 +651,8 @@ static bool touch_init(void) {
 // keyboard is attached. Probed once in input_dev_init: absent, this board
 // stays touch-only. The keyboard's T-MixRF module is powered (XL9555 IO0
 // high), as LilyGo's lilygo_device_driver and bmorcelli's Launcher power
-// it; its radios are not used.
+// it; its three radio chips are driven only by radio/kbd_chips_tdisplay_p4.cpp
+// (the boot probe reads each one and puts each one that answers to sleep).
 // They sit on the board's radio SPI bus (SCLK 2, MOSI 3, MISO 4, through
 // the 2x8 expansion header) with their chip selects on GPIO 27 (ST25R3916),
 // 36 (CC1101) and 54 (nRF24L01) (LilyGo v1 keyboard_expansion_config.h);
@@ -670,17 +671,24 @@ static bool touch_init(void) {
 #define KBD_TCA_ADDR   0x34
 
 // XL9555 (PCA9535-compatible, the registers of the board's XL9535): port 0
-// output register 0x02, configuration register 0x06 (bit 1 = input). Lines
-// on port 0: IO0 T-MixRF enable, IO3/IO4/IO5 LEDs (low = lit), IO6 TCA8418
-// reset.
+// output register 0x02, configuration registers 0x06 (port 0) and 0x07
+// (port 1) (bit 1 = input). Lines on port 0: IO0 T-MixRF enable,
+// IO3/IO4/IO5 LEDs (low = lit), IO6 TCA8418 reset. Port 1 carries the
+// T-MixRF LR1121 position's NRESET (P10), NSS (P11) and BUSY (P12) (keyboard
+// schematic V1.1, U22); the firmware drives none of port 1.
 #define KBD_XL_REG_OUT0   0x02
 #define KBD_XL_REG_CFG0   0x06
+#define KBD_XL_REG_CFG1   0x07
 #define KBD_XL_TMIXRF_EN  0x01
 #define KBD_XL_LED1       0x08
 #define KBD_XL_LED2       0x10
 #define KBD_XL_LED3       0x20
 #define KBD_XL_TCA_RST    0x40
 #define KBD_XL_OUTPUTS    (KBD_XL_TMIXRF_EN | KBD_XL_LED1 | KBD_XL_LED2 | KBD_XL_LED3 | KBD_XL_TCA_RST)
+// IO1 / IO2: the T-MixRF CC1101's filter switch, inputs unless
+// input_dev_kbd_rf_switch drives them.
+#define KBD_XL_RF_IO1     0x02
+#define KBD_XL_RF_IO2     0x04
 
 // TCA8418 registers (datasheet): CFG 0x01 (bit 7 auto-increment, bit 5
 // overflow flush), INT_STAT 0x02 (bit 3 FIFO overflow, bit 0 key events;
@@ -756,6 +764,12 @@ static i2c_master_bus_handle_t s_kbd_bus = NULL;
 static i2c_master_dev_handle_t s_kbd_exp = NULL;
 static i2c_master_dev_handle_t s_tca     = NULL;
 static uint8_t  s_kbd_exp_out0 = 0;             // XL9555 port 0 output shadow
+// Port 0 is written by the keyboard poll (the Caps Lock LED through
+// kbd_exp_out: the loop task's LVGL keyboard read, the ELF input task during
+// a module run) and by input_dev_kbd_rf_switch (the keyboard radios' seam, on
+// its caller's task). Each holds this lock while it changes the shadow and
+// writes the registers; kbd_init creates it.
+static SemaphoreHandle_t s_kbd_exp_lock = NULL;
 static uint8_t  s_key_down[TCA_KEYS + 1];       // 1 while held, by key number
 static uint8_t  s_key_prev[TCA_KEYS + 1];       // the previous poll's s_key_down
 static bool     s_caps = false;                 // Caps Lock latch (LED1 shows it)
@@ -770,9 +784,12 @@ static bool kbd_exp_write(uint8_t reg, uint8_t val) {
 }
 
 static bool kbd_exp_out(uint8_t mask, bool high) {
+  xSemaphoreTake(s_kbd_exp_lock, portMAX_DELAY);
   if (high) s_kbd_exp_out0 |= mask;
   else      s_kbd_exp_out0 &= (uint8_t)~mask;
-  return kbd_exp_write(KBD_XL_REG_OUT0, s_kbd_exp_out0);
+  const bool ok = kbd_exp_write(KBD_XL_REG_OUT0, s_kbd_exp_out0);
+  xSemaphoreGive(s_kbd_exp_lock);
+  return ok;
 }
 
 // The LEDs sink current through the expander: low = lit.
@@ -845,6 +862,11 @@ static bool kbd_init(uint8_t backlight_boot) {
     SLog.println("[KBD] FAIL: TCA8418 device add");
     return false;
   }
+  s_kbd_exp_lock = xSemaphoreCreateMutex();
+  if (!s_kbd_exp_lock) {
+    SLog.println("[KBD] FAIL: XL9555 port 0 lock");
+    return false;
+  }
 
   // Expander: LEDs off (high), T-MixRF power off (low), the scanner held in
   // reset (low); those five lines as outputs, the rest inputs. Then the
@@ -855,6 +877,13 @@ static bool kbd_init(uint8_t backlight_boot) {
   if (!kbd_exp_write(KBD_XL_REG_OUT0, s_kbd_exp_out0) ||
       !kbd_exp_write(KBD_XL_REG_CFG0, (uint8_t)~KBD_XL_OUTPUTS)) {
     SLog.println("[KBD] FAIL: XL9555 setup");
+    return false;
+  }
+  // Every port-1 line an input. The XL9555 keeps its registers while the
+  // keyboard has power, across P4 restarts: a line left an output by earlier
+  // code would otherwise stay driven (P12 is an output of an LR1121).
+  if (!kbd_exp_write(KBD_XL_REG_CFG1, 0xFF)) {
+    SLog.println("[KBD] FAIL: XL9555 port 1 setup");
     return false;
   }
   delay(10);
@@ -1031,6 +1060,29 @@ void input_dev_kbd_backlight(uint8_t value) { kbd_backlight_set(value); }
 // The T-Deck's keyboard MCU keeps an idle level of its own; this keyboard has
 // one PWM level, set by input_dev_kbd_backlight.
 void input_dev_kbd_backlight_default(uint8_t value) { (void)value; }
+
+// The T-MixRF CC1101's filter switch, expander IO1 and IO2, for the keyboard
+// radios' seam (radio/kbd_chips_tdisplay_p4.cpp kbd_cc1101_band). drive: the
+// output register gets the two levels, then the configuration register makes
+// both lines outputs, so they leave input mode at those levels. !drive: the
+// configuration register alone makes both inputs again, the state kbd_init
+// leaves them in. The shadow and the registers change under s_kbd_exp_lock,
+// through the I2C device handle the LED writes use.
+bool input_dev_kbd_rf_switch(bool drive, bool io1, bool io2) {
+  if (!s_kbd_present) return false;
+  xSemaphoreTake(s_kbd_exp_lock, portMAX_DELAY);
+  bool ok;
+  if (drive) {
+    s_kbd_exp_out0 = (uint8_t)((s_kbd_exp_out0 & ~(KBD_XL_RF_IO1 | KBD_XL_RF_IO2)) |
+                               (io1 ? KBD_XL_RF_IO1 : 0) | (io2 ? KBD_XL_RF_IO2 : 0));
+    ok = kbd_exp_write(KBD_XL_REG_OUT0, s_kbd_exp_out0) &&
+         kbd_exp_write(KBD_XL_REG_CFG0, (uint8_t)~(KBD_XL_OUTPUTS | KBD_XL_RF_IO1 | KBD_XL_RF_IO2));
+  } else {
+    ok = kbd_exp_write(KBD_XL_REG_CFG0, (uint8_t)~KBD_XL_OUTPUTS);
+  }
+  xSemaphoreGive(s_kbd_exp_lock);
+  return ok;
+}
 
 // ── Nav click level ────────────────────────────────────────────────────────
 // No select button: BOOT is the input-mode button.

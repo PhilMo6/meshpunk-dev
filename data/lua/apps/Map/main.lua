@@ -812,11 +812,10 @@ local proto_layers = {
 -- live from the contact table (and in the same red, for meshcore), so the
 -- toggle could only ever duplicate what is on screen. These layers exist to
 -- show the protocol that is NOT running this boot.
-local active_proto = nil
-do
-    local ok, act = pcall(_lora_proto)
-    if ok and type(act) == "string" then active_proto = act end
-end
+-- protopick.active gives "none" on a device without a LoRa slot, which is
+-- neither layer's key. Required inline: this chunk is near Lua's 200-local
+-- limit.
+local active_proto = require("lib/protopick").active("lora")
 
 local function proto_layer_fetch(pl)
     local ok, nodes = pcall(_map_nodes, pl.key)

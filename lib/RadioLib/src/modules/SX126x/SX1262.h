@@ -135,8 +135,9 @@ class SX1262: public SX126x {
 
     /*!
       \brief Sets carrier frequency. Allowed values are in range from 150.0 to 960.0 MHz.
-      Will automatically perform image calibration if the frequency changes by
-      more than RADIOLIB_SX126X_CAL_IMG_FREQ_TRIG MHz.
+      Will automatically perform image calibration if the frequency lies outside
+      the band the last image calibration covered (MESHPUNK; upstream: a change
+      of more than RADIOLIB_SX126X_CAL_IMG_FREQ_TRIG MHz).
       \param freq Carrier frequency to be set in MHz.
       \returns \ref status_codes
     */
@@ -144,8 +145,9 @@ class SX1262: public SX126x {
 
     /*!
       \brief Sets carrier frequency. Allowed values are in range from 150.0 to 960.0 MHz.
-      Will automatically perform image calibration if the frequency changes by
-      more than RADIOLIB_SX126X_CAL_IMG_FREQ_TRIG_MHZ.
+      Will automatically perform image calibration if the frequency lies outside
+      the band the last image calibration covered (MESHPUNK; upstream: a change
+      of more than RADIOLIB_SX126X_CAL_IMG_FREQ_TRIG_MHZ).
       \param freq Carrier frequency to be set in MHz.
       \param skipCalibration Skip automated image calibration.
       \returns \ref status_codes

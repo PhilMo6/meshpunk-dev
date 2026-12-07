@@ -50,6 +50,7 @@ public:
   }
 
   int16_t setFrequency(float mhz) override             { return r->setFrequency(mhz); }
+  int16_t retune(float mhz) override                   { return r->setFrequency(mhz); }
   int16_t setBandwidth(float khz) override             { return r->setBandwidth(khz); }
   int16_t setSpreadingFactor(uint8_t sf) override      { return r->setSpreadingFactor(sf); }
   int16_t setCodingRate(uint8_t cr) override           { return r->setCodingRate(cr); }
@@ -94,13 +95,13 @@ public:
   // Calibrate(ALL) refreshes the ADC/PLL/image calibration, then the image
   // calibration is redone for the operating band (Calibrate defaults it to
   // 902-928 MHz) and the wiring + rx boost the calibration cleared come
-  // back. Calibrate goes through Module (RADIOLIB_GODMODE, lib/RadioLib
-  // src/BuildOpt.h).
+  // back. Calibrate goes through SX126x::calibrate(), which also empties
+  // RadioLib's image calibration record; the BUSY wait reads the Module
+  // (RADIOLIB_GODMODE, lib/RadioLib src/BuildOpt.h).
   void recalibrate(float freq_mhz, bool rx_boost) override {
     r->sleep(true);
     r->standby(RADIOLIB_SX126X_STANDBY_RC, true);
-    uint8_t calData = RADIOLIB_SX126X_CALIBRATE_ALL;
-    r->mod->SPIwriteStream(RADIOLIB_SX126X_CMD_CALIBRATE, &calData, 1, true, false);
+    r->calibrate(RADIOLIB_SX126X_CALIBRATE_ALL);
     r->mod->hal->delay(5);
     uint32_t start = millis();
     while (r->mod->hal->digitalRead(r->mod->getGpio())) {

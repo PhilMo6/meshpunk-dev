@@ -15,10 +15,10 @@
 
 #include <stdarg.h>
 
-const MeshHostApi* MCH = nullptr;
+const LoraHostApi* MCH = nullptr;
 
 unsigned long millis() {
-    return MCH ? MCH->millis32() : 0;
+    return MCH ? MCH->host.millis32() : 0;
 }
 
 // Arduino random over the host TRNG.
@@ -43,14 +43,14 @@ fs::FS SD;
 QueueHandle_t rx_event_queue = nullptr;
 
 // Line-buffered: MeshCore prints fragments (getLogDateTime, printf pieces,
-// printHex chars); a line is handed to H->log on '\n' or overflow.
+// printHex chars); a line is handed to H->host.log on '\n' or overflow.
 static char   s_line[192];
 static size_t s_line_len = 0;
 
 static void line_flush() {
     if (!s_line_len) return;
     s_line[s_line_len] = '\0';
-    if (MCH) MCH->log("%s", s_line);
+    if (MCH) MCH->host.log("%s", s_line);
     s_line_len = 0;
 }
 
@@ -96,18 +96,18 @@ MpSerialStub Serial;
 // -nostdlib C++ with abstract classes: the vtable slot for unimplemented
 // pure virtuals must exist. Reaching it is a bug; make it loud.
 extern "C" void __cxa_pure_virtual(void) {
-    if (MCH) MCH->log("FATAL: pure virtual call");
+    if (MCH) MCH->host.log("FATAL: pure virtual call");
     for (;;) {}
 }
 
 // C++ allocator set over the boot-reserved protocol pool (-nostdlib supplies
 // none; virtual destructors emit the sized deletes even when never reached).
-void* operator new(size_t n)                 { return MCH->mem_alloc(n); }
-void* operator new[](size_t n)               { return MCH->mem_alloc(n); }
-void  operator delete(void* p)               { if (p) MCH->mem_free(p); }
-void  operator delete[](void* p)             { if (p) MCH->mem_free(p); }
-void  operator delete(void* p, size_t)       { if (p) MCH->mem_free(p); }
-void  operator delete[](void* p, size_t)     { if (p) MCH->mem_free(p); }
+void* operator new(size_t n)                 { return MCH->host.mem_alloc(n); }
+void* operator new[](size_t n)               { return MCH->host.mem_alloc(n); }
+void  operator delete(void* p)               { if (p) MCH->host.mem_free(p); }
+void  operator delete[](void* p)             { if (p) MCH->host.mem_free(p); }
+void  operator delete(void* p, size_t)       { if (p) MCH->host.mem_free(p); }
+void  operator delete[](void* p, size_t)     { if (p) MCH->host.mem_free(p); }
 
 // rweather Crypto's global RNG object (header included at the very top —
 // see the SEED_SIZE note). The only reachable caller is

@@ -5,8 +5,7 @@
 #include <SPI.h>
 #include "storage/sd_dev.h"
 #include <Ticker.h> // Include ticker for LVGL timing
-#include <WiFi.h>
-#include <esp_wifi.h>      // driver calls: scan start/stop, modem sleep mode
+#include <WiFi.h>          // WiFiClient (the download and tile streams)
 #include <errno.h>         // a failed download write reports its errno
 #include <Wire.h>
 #include <esp_heap_caps.h> // DMA-capable buffer allocation for LVGL
@@ -60,9 +59,19 @@
 #include <helpers/radiolib/CustomSX1262.h>   // RADIO_CLASS (build flag) resolves to this
 #include "radio/punk_polled_radio.h"
 #include "radio/radio_hal.h"
-#include "radio/proto_loader.h"
+#include "radio/lora_slot.h"
 #include "radio/proto_pool.h"
-#include "radio/ble_proto.h"
+#include "radio/proto_slot.h"
+#include "radio/ble_slot.h"
+#include "radio/ble_transport.h"
+#include "radio/wifi_radio.h"     // the WiFi seam: keep-awake for the download
+#include "radio/wifi_slot.h"
+#include "radio/wifi_station.h"   // boot pieces, bindings, saved-network file names
+#if defined(BOARD_TDISPLAY_P4)
+#include "radio/kbd_chips_tdisplay_p4.h"   // the keyboard's radio chips: boot probe
+#include "radio/kbd_slots_tdisplay_p4.h"   // their protocol slots
+#endif
+#include "net_boot.h"             // net_boot_crypto_residents
 #include <esp_system.h>   // esp_reset_reason (the [BOOT] reset-reason line)
 #include "panic_record.h" // the last panic's place (the [BOOT] panic-record line)
 #include <Mesh.h>         // mesh::Utils (pkt_poll hex), MAX_PATH/HASH sizes
@@ -153,7 +162,7 @@ ESP32Board board;
 // (the ISR-era PunkSX1262Wrapper is retired; see radio/punk_polled_radio.h).
 PunkPolledRadio radio_driver(board);
 
-// Board battery reading for protocol modules (MeshHostApi v3 batt_mv).
+// Board battery reading for LoRa protocol modules (LoraHostApi batt_mv).
 uint16_t firmware_batt_mv() { return board.getBattMilliVolts(); }
 
 // TX power is RADIATED dBm everywhere in the UI and prefs; boards with a PA
@@ -280,19 +289,12 @@ static String  tz_setting_str = "auto";
 static bool    dst_enabled = false;
 
 // Firmware-level preferences (unified in /firmware_prefs)
-static bool   use_sd_pref = true;
+bool   use_sd_pref = true;   // also read by the WiFi station (radio/wifi_station.h)
 static String clock_fmt_str = "12";
 bool   ble_bond_clear_pref = false;
 // Newest messages the companion sync serves per conversation file (0 = all).
 static uint16_t ble_sync_max_per_channel = 100;
-static bool   wifi_enabled_pref = true;
 static bool   eth_enabled_pref  = false;   // wired Ethernet on boards with a port (ethernet.h); off until Settings > WiFi turns it on
-// Saved WiFi networks (multi-slot). /wifi_creds holds alternating ssid/pass
-// lines, so the legacy single-network file (2 lines) reads as one entry.
-#define WIFI_MAX_NETS 8
-static String wifi_saved_ssid[WIFI_MAX_NETS];
-static String wifi_saved_pass[WIFI_MAX_NETS];
-static int    wifi_saved_count = 0;
 
 // ── Audio ─────────────────────────────────────────────────────────────────
 static Audio*    audio = nullptr;          // ESP32-audioI2S player, created in setup()
@@ -421,12 +423,16 @@ static void write_firmware_prefs(fs::FS& fs, const char* path) {
   f.printf("auto_standby_mins=%d\n", auto_standby_mins);
   f.printf("notify_kbd=%d\n", notify_kbd_enabled ? 1 : 0);
   f.printf("notify_sound=%d\n", notify_sound_enabled ? 1 : 0);
-  f.printf("ble_protocol=%s\n", ble_proto_requested());
+  // Each protocol slot's saved choice, under the slot's pref_key.
+  for (int i = 0; i < proto_slot_count(); i++) {
+    ProtoSlot* ps = proto_slot_at(i);
+    const ProtoSlotDesc* pd = proto_slot_desc(ps);
+    if (pd && pd->pref_key)
+      f.printf("%s=%s\n", pd->pref_key, proto_slot_saved(ps));
+  }
   f.printf("ble_bond_clear=%d\n", ble_bond_clear_pref ? 1 : 0);
   f.printf("ble_sync_max=%d\n", ble_sync_max_per_channel);
-  f.printf("wifi_enabled=%d\n", wifi_enabled_pref ? 1 : 0);
   f.printf("eth_enabled=%d\n", eth_enabled_pref ? 1 : 0);
-  f.printf("lora_protocol=%s\n", lora_proto_requested());
   f.printf("antenna=%s\n", radio_hal_antenna_external() ? "external" : "internal");
   f.printf("ota_channel=%s\n", ota_channel_requested());
   f.printf("trackball_sens=%d\n", input_ui_trackball_sens_get());
@@ -466,443 +472,6 @@ static void firmware_prefs_save() {
     sd_spi_take();
     write_firmware_prefs(sd_dev_fs(), "/meshpunk/firmware_prefs");
     sd_spi_release();
-  }
-}
-
-static void write_wifi_creds(fs::FS& fs, const char* path) {
-  File f = fs.open(path, "w", true);
-  if (!f) { SLog.printf("[WIFI_CREDS] cannot write %s\n", path); return; }
-  for (int i = 0; i < wifi_saved_count; i++) {
-    f.println(wifi_saved_ssid[i].c_str());
-    f.println(wifi_saved_pass[i].c_str());
-  }
-  f.close();
-}
-
-static void wifi_creds_save() {
-  write_wifi_creds(LittleFS, "/wifi_creds");
-  if (sd_mounted && use_sd_pref) {
-    sd_spi_take();
-    write_wifi_creds(sd_dev_fs(), "/meshpunk/wifi_creds");
-    sd_spi_release();
-    SLog.println("[WIFI_CREDS] Saved to SD");
-  }
-}
-
-static void wifi_creds_load() {
-  File f = LittleFS.open("/wifi_creds", "r");
-  if (!f) return;
-  wifi_saved_count = 0;
-  while (f.available() && wifi_saved_count < WIFI_MAX_NETS) {
-    String ssid = f.readStringUntil('\n'); ssid.trim();
-    String pass = f.readStringUntil('\n'); pass.trim();
-    if (ssid.length() == 0) continue;   // blank line / trailing newline
-    wifi_saved_ssid[wifi_saved_count] = ssid;
-    wifi_saved_pass[wifi_saved_count] = pass;
-    wifi_saved_count++;
-  }
-  f.close();
-  if (wifi_saved_count > 0) {
-    SLog.printf("[WIFI_CREDS] loaded %d saved network(s)\n", wifi_saved_count);
-  }
-}
-
-static void wifi_creds_clear() {
-  for (int i = 0; i < wifi_saved_count; i++) {
-    wifi_saved_ssid[i] = "";
-    wifi_saved_pass[i] = "";
-  }
-  wifi_saved_count = 0;
-  LittleFS.remove("/wifi_creds");
-  if (sd_mounted && use_sd_pref) {
-    sd_spi_take();
-    sd_dev_fs().remove("/meshpunk/wifi_creds");
-    sd_spi_release();
-  }
-}
-
-static int wifi_creds_find(const char *ssid) {
-  for (int i = 0; i < wifi_saved_count; i++) {
-    if (wifi_saved_ssid[i].equals(ssid)) return i;
-  }
-  return -1;
-}
-
-// Add or update a saved network. At capacity the oldest entry is evicted.
-static void wifi_creds_upsert(const char *ssid, const char *pass) {
-  int idx = wifi_creds_find(ssid);
-  if (idx < 0) {
-    if (wifi_saved_count >= WIFI_MAX_NETS) {
-      SLog.printf("[WIFI_CREDS] full — dropping oldest (%s)\n", wifi_saved_ssid[0].c_str());
-      for (int i = 1; i < wifi_saved_count; i++) {
-        wifi_saved_ssid[i - 1] = wifi_saved_ssid[i];
-        wifi_saved_pass[i - 1] = wifi_saved_pass[i];
-      }
-      wifi_saved_count--;
-    }
-    idx = wifi_saved_count++;
-    wifi_saved_ssid[idx] = ssid;
-  }
-  wifi_saved_pass[idx] = pass;
-  wifi_creds_save();
-}
-
-static bool wifi_creds_forget(const char *ssid) {
-  int idx = wifi_creds_find(ssid);
-  if (idx < 0) return false;
-  for (int i = idx + 1; i < wifi_saved_count; i++) {
-    wifi_saved_ssid[i - 1] = wifi_saved_ssid[i];
-    wifi_saved_pass[i - 1] = wifi_saved_pass[i];
-  }
-  wifi_saved_count--;
-  wifi_saved_ssid[wifi_saved_count] = "";
-  wifi_saved_pass[wifi_saved_count] = "";
-  wifi_creds_save();
-  return true;
-}
-
-// ── WiFi auto-connect: bounded rounds ───────────────────────────────────────
-// The Arduino stack's own auto-reconnect retries an unreachable network
-// forever — nonstop scan+auth attempts that drain the battery, and while the
-// STA is mid-connect esp_wifi_scan_start() fails, which is why the Wireless
-// app showed "No networks found" whenever a network was saved. So:
-// auto-reconnect is OFF (setup() calls WiFi.setAutoReconnect(false)) and all
-// connect policy lives here as bounded rounds: one async scan (and a second
-// one in the case wifi_auto_on_scan_done describes), then a begin() per
-// known network heard, strongest first, and one more for a network whose
-// join the driver reports as failed. If nothing connects the radio is
-// parked (WIFI_OFF) until the next trigger — boot,
-// WiFi toggled on, a scan/join in the Wireless app, or an app calling
-// _wifi_auto_connect (the downloader does before fetching). After an
-// unexpected AP loss one grace round runs ~10s later; if that fails the
-// radio parks rather than retrying forever.
-//
-// Everything here runs on Core 0 (loop()/Lua context) — the same thread as
-// the Lua WiFi bindings, so no locking is needed.
-enum WifiAutoState : uint8_t { WA_IDLE, WA_SCANNING, WA_CONNECTING };
-static WifiAutoState wa_state = WA_IDLE;
-static uint32_t wa_deadline = 0;         // current phase timeout (millis)
-static int      wa_cand[WIFI_MAX_NETS];  // saved-cred indices, strongest first
-static uint8_t  wa_cand_chan[WIFI_MAX_NETS];  // the channel the scan heard each candidate on
-static int32_t  wa_cand_rssi[WIFI_MAX_NETS];  // its RSSI in that scan
-static int      wa_cand_count = 0;
-static int      wa_cand_next = 0;
-static bool     wa_second_pass = false;   // the round's second scan pass is the one in progress
-static uint8_t  wa_scan_retries = 0;
-static bool     wa_user_scan = false;     // Wireless app is waiting on this scan
-static bool     wa_was_connected = false; // successful connect since last failure
-static uint32_t wa_reconnect_at = 0;      // pending grace round after AP loss
-// Join outcome from the driver events. Arduino's WiFi.begin() leaves the
-// station status of the previous attempt in place (only driver events change
-// it), so a round's join is judged by the events after its own begin(): a
-// STA_DISCONNECTED for the network being joined, with any reason except
-// ASSOC_LEAVE (our own disconnect), bumps wa_join_fails. The event task
-// writes wa_join_fails; wifi_auto_tick() reads it.
-static volatile uint32_t wa_join_fails = 0;
-static uint32_t wa_join_fails_at_begin = 0;   // wa_join_fails at the round's latest begin()
-static char     wa_join_ssid[33] = "";         // the network the round is joining
-static uint8_t  wa_join_attempt = 0;           // 1 or 2: which join of that network is in progress
-static bool     wa_join_again = false;         // the second join of it begins at the next tick
-// Scan outcome from the driver events. Scans are started in
-// wifi_scan_begin(). Arduino's WiFi class copies the driver's records at the
-// scan-done event (_scanDone(), WiFiScan.cpp), at a failed scan's event as
-// at a finished one; Arduino core 3 does so only for a scan its own
-// scanNetworks() started. WiFi.scanComplete(), SSID(i), RSSI(i), channel(i)
-// and scanDelete() read and free that copy. A scan is followed by its own
-// done event: the event task stores the event count (upper 24 bits) and the
-// latest event's status (lower 8 bits: 0 = done, 1 = failed) in
-// wa_scan_event with one write. wa_scan_mark is that count as it was before
-// the scan was started; wa_scan_started says the start was accepted.
-static volatile uint32_t wa_scan_event = 0;
-static uint32_t wa_scan_mark = 0;
-static bool     wa_scan_started = false;
-
-enum WifiScanState : uint8_t {
-  WS_NONE,      // nothing to wait for: no scan started, or the start was refused
-  WS_RUNNING,   // started, its done event has not arrived
-  WS_DONE,      // the driver finished it; WiFi.scanComplete() is its network count
-  WS_FAILED     // the driver ended it with status 1
-};
-static WifiScanState wifi_scan_state() {
-  if (!wa_scan_started) return WS_NONE;
-  uint32_t ev = wa_scan_event;
-  if ((ev >> 8) == wa_scan_mark) return WS_RUNNING;
-  return (ev & 0xFF) == 0 ? WS_DONE : WS_FAILED;
-}
-
-// How long a scan listens on each channel, in ms. What follows is ESP-IDF
-// 4.4's driver, as read for the S3 boards' Arduino 2 builds. Under its
-// default country policy (auto),
-// which is in force here, a station that is not connected scans 14
-// channels: 1 to 11 actively, 12 to 14 passively. For an active channel the
-// driver takes a min and a max time: it leaves the channel after min when
-// nothing was heard there by then, and after max otherwise. For a passive
-// channel it takes one time (360 ms when the config gives 0). While
-// Bluetooth coexistence is active it takes its time per channel from the
-// coexistence scheme instead. Its join search (esp_wifi_connect) sets no
-// times of its own for a station; it runs on the times of the latest scan
-// config.
-static const uint32_t WIFI_SCAN_LISTEN_MS = 300;
-
-// Start an async scan; the radio must already be in station mode. Every
-// call arms a fresh 12 s deadline for the WA_SCANNING phase. While a scan
-// started here still waits for its done event no second one is started, and
-// that scan's done event is the one waited for.
-// The scan is started with WiFi.scanNetworks(), with the active min and max
-// WIFI_SCAN_LISTEN_MS; Arduino core 3 copies the records only of a scan its
-// own scanNetworks() started.
-// Returns true when a scan is running.
-static bool wifi_scan_begin() {
-  if (wifi_scan_state() != WS_RUNNING) {
-    wa_scan_mark = wa_scan_event >> 8;   // taken before the start: the next done event is this scan's
-    WiFi.setScanActiveMinTime(WIFI_SCAN_LISTEN_MS);
-    wa_scan_started =
-        WiFi.scanNetworks(true, false, false, WIFI_SCAN_LISTEN_MS) == WIFI_SCAN_RUNNING;
-  }
-  wa_deadline = millis() + 12000;
-  return wa_scan_started;
-}
-
-// The network count of the scan wifi_scan_state() reports as WS_DONE:
-// Arduino's copy of the driver's records, made at that done event. A
-// negative value means Arduino holds no finished scan (its done flag is
-// clear); the next done event is then the one followed.
-static int wifi_scan_take() {
-  int n = WiFi.scanComplete();
-  if (n < 0) wa_scan_mark = wa_scan_event >> 8;
-  return n;
-}
-
-static void wifi_radio_park(const char *why) {
-  UsbFlashGuard _g;
-  WiFi.disconnect(true);   // true = radio off too
-  SLog.printf("[WIFI] radio parked: %s\n", why);
-}
-
-// Start a connect round (scan phase). Returns false when there is nothing to
-// do (disabled / no saved networks); true when connected or a round is going.
-static bool wifi_auto_kick() {
-  if (!wifi_enabled_pref || wifi_saved_count == 0) return false;
-  if (WiFi.status() == WL_CONNECTED) return true;
-  if (wa_state != WA_IDLE) return true;   // round already in the works
-  SLog.println("[WIFI] connect round: scanning for known networks");
-  {
-    UsbFlashGuard _g;          // mode/begin can write PHY cal to NVS
-    WiFi.mode(WIFI_STA);       // radio may be parked
-    WiFi.disconnect();         // abort any in-flight begin() so the scan can start
-    wifi_scan_begin();         // async; tick retries if it couldn't start yet
-  }
-  wa_state = WA_SCANNING;
-  wa_scan_retries = 0;
-  wa_second_pass = false;
-  return true;
-}
-
-// True while this chip's Bluetooth controller is started (Arduino's
-// btStarted(): the controller's status). The S3
-// boards' controller is on the chip (SOC_BT_SUPPORTED). The T-Display P4's
-// controller is on its C6 radio chip and comes up with the BLE transport;
-// this reads false there.
-#include <soc/soc_caps.h>
-static bool bt_controller_started() {
-#if SOC_BT_SUPPORTED
-  return btStarted();
-#else
-  return false;
-#endif
-}
-
-// End a connect round that did not connect. A station that is connected at
-// this point keeps its connection and the radio stays on; otherwise the
-// radio is parked.
-static void wifi_auto_fail_round(const char *why) {
-  wa_state = WA_IDLE;
-  if (WiFi.status() == WL_CONNECTED) return;
-  wa_was_connected = false;
-  wa_reconnect_at = 0;
-  wifi_radio_park(why);
-}
-
-// Begin a join of saved network idx as one step of a connect round. attempt
-// is 1 for a candidate's first join and 2 for the one more it gets when the
-// driver reports the first as failed. channel is the one the round's scan
-// heard it on; it goes into the station config, and the driver's join
-// search starts its channel list there.
-static void wifi_round_begin(int idx, uint8_t channel, uint8_t attempt) {
-  wa_join_attempt = attempt;
-  wa_join_again = false;
-  strncpy(wa_join_ssid, wifi_saved_ssid[idx].c_str(), sizeof(wa_join_ssid) - 1);
-  wa_join_ssid[sizeof(wa_join_ssid) - 1] = '\0';
-  wa_join_fails_at_begin = wa_join_fails;
-  { UsbFlashGuard _g; WiFi.begin(wifi_saved_ssid[idx].c_str(), wifi_saved_pass[idx].c_str(), channel); }
-  wa_deadline = millis() + 10000;
-}
-
-// The round's scanning is over: join its strongest candidate, or end the
-// round when no saved network was heard.
-static void wifi_round_join_first() {
-  wa_second_pass = false;
-  if (wa_cand_count == 0) {
-    wifi_auto_fail_round("the scan heard no saved network");
-    return;
-  }
-  int pos = wa_cand_next++;
-  int idx = wa_cand[pos];
-  SLog.printf("[WIFI] connecting to %s (channel %d; %d known network(s) in range)\n",
-              wifi_saved_ssid[idx].c_str(), (int)wa_cand_chan[pos], wa_cand_count);
-  wifi_round_begin(idx, wa_cand_chan[pos], 1);
-  wa_state = WA_CONNECTING;
-}
-
-// A scan of the connect round finished with n results in Arduino's copy.
-// The saved networks among them go into the candidate list, strongest
-// first; one the round's first pass listed keeps that entry. Arduino's copy
-// is freed here (a caller that needs the results reads them first). While
-// the Bluetooth controller is started (the driver's coexistence scheme sets
-// a scan's time per channel then) and a saved network is still unheard
-// after the first pass, the round scans a second time. Otherwise, and after
-// the second pass, the strongest candidate is joined.
-static void wifi_auto_on_scan_done(int n) {
-  if (!wa_second_pass) wa_cand_count = 0;
-  wa_cand_next = 0;
-  for (int i = 0; i < n; i++) {
-    int idx = wifi_creds_find(WiFi.SSID(i).c_str());
-    if (idx < 0) continue;
-    bool listed = false;
-    for (int k = 0; k < wa_cand_count; k++) listed = listed || (wa_cand[k] == idx);
-    if (listed) continue;
-    int32_t r = WiFi.RSSI(i);
-    int pos = wa_cand_count++;
-    while (pos > 0 && wa_cand_rssi[pos - 1] < r) {   // insertion sort, RSSI desc
-      wa_cand[pos] = wa_cand[pos - 1];
-      wa_cand_chan[pos] = wa_cand_chan[pos - 1];
-      wa_cand_rssi[pos] = wa_cand_rssi[pos - 1];
-      pos--;
-    }
-    wa_cand[pos] = idx;
-    wa_cand_chan[pos] = (uint8_t)WiFi.channel(i);
-    wa_cand_rssi[pos] = r;
-  }
-  WiFi.scanDelete();
-  if (WiFi.status() == WL_CONNECTED) {   // user scan while connected — done
-    wa_state = WA_IDLE;
-    wa_second_pass = false;
-    return;
-  }
-  if (!wa_second_pass && bt_controller_started() && wa_cand_count < wifi_saved_count) {
-    wa_second_pass = true;
-    wifi_scan_begin();
-    return;
-  }
-  wifi_round_join_first();
-}
-
-static void wifi_auto_tick() {
-  static uint32_t next_ms = 0;
-  uint32_t now = millis();
-  if ((int32_t)(now - next_ms) < 0) return;
-  next_ms = now + 250;
-  if (!wifi_enabled_pref) return;
-
-  switch (wa_state) {
-  case WA_IDLE: {
-    if (WiFi.status() == WL_CONNECTED) {
-      wa_was_connected = true;
-      wa_reconnect_at = 0;
-    } else if (wa_was_connected && wifi_saved_count > 0) {
-      // AP dropped on us: one grace round after a short settle, then park.
-      if (wa_reconnect_at == 0) {
-        wa_reconnect_at = now + 10000;
-        SLog.println("[WIFI] connection lost — grace round in 10s");
-      } else if ((int32_t)(now - wa_reconnect_at) >= 0) {
-        wa_reconnect_at = 0;
-        wa_was_connected = false;   // the grace round is one-shot
-        wifi_auto_kick();
-      }
-    }
-    break;
-  }
-  case WA_SCANNING: {
-    WifiScanState ss = wifi_scan_state();
-    bool expired = (int32_t)(now - wa_deadline) >= 0;
-    if (ss == WS_DONE) {
-      // A user scan's results are consumed by lua_wifi_scan_results (which
-      // feeds them back here); only take over if the app never collects.
-      if (!wa_user_scan || expired) {
-        int n = wifi_scan_take();
-        if (n >= 0) {
-          wa_user_scan = false;
-          wa_scan_started = false;
-          wifi_auto_on_scan_done(n);
-        }
-      }
-    } else if (ss == WS_NONE || ss == WS_FAILED) {
-      // WS_NONE: the driver refused the start (STA still tearing down a
-      // connect attempt). WS_FAILED: the driver ended the scan with status 1;
-      // the records Arduino took over from it are deleted. Both are retried.
-      if (ss == WS_FAILED) WiFi.scanDelete();
-      if (wa_scan_retries++ < 8) {
-        wifi_scan_begin();
-      } else {
-        wa_user_scan = false;
-        wa_scan_started = false;
-        if (wa_second_pass) {   // the round goes on with what its first pass heard
-          wifi_round_join_first();
-        } else {
-          wifi_auto_fail_round("no scan completed in 9 starts");
-        }
-      }
-    } else if (expired) {   // WS_RUNNING for 12 s: no done event from the driver
-      esp_wifi_scan_stop();
-      WiFi.scanDelete();
-      wa_user_scan = false;
-      wa_scan_started = false;
-      if (wa_second_pass) {   // the round goes on with what its first pass heard
-        wifi_round_join_first();
-      } else {
-        wifi_auto_fail_round("the scan did not finish within 12 s");
-      }
-    }
-    break;
-  }
-  case WA_CONNECTING: {
-    if (wa_join_again) {   // the second join of the candidate, a tick after its disconnect()
-      int pos = wa_cand_next - 1;
-      wifi_round_begin(wa_cand[pos], wa_cand_chan[pos], 2);
-      break;
-    }
-    wl_status_t st = WiFi.status();
-    bool failed = wa_join_fails != wa_join_fails_at_begin;   // a failure event since this begin()
-    if (st == WL_CONNECTED) {
-      wa_state = WA_IDLE;
-      wa_was_connected = true;
-      wa_reconnect_at = 0;
-      SLog.printf("[WIFI] connected to %s (%s)\n",
-                  WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
-    } else if (failed || (int32_t)(now - wa_deadline) >= 0) {
-      if (failed && wa_join_attempt == 1) {
-        // A join the driver reports as failed gets one more of the same
-        // network. Arduino's event handler restarts the first failed join of
-        // a boot itself (first_connect: WiFiGeneric.cpp in core 2, STA.cpp
-        // in core 3); disconnect() ends that attempt. The second join begins
-        // at the next tick, 250 ms later, after the driver's event for the
-        // ended one.
-        WiFi.disconnect();
-        wa_join_again = true;
-      } else if (wa_cand_next < wa_cand_count) {
-        int pos = wa_cand_next++;
-        int idx = wa_cand[pos];
-        SLog.printf("[WIFI] trying next candidate: %s (channel %d)\n",
-                    wifi_saved_ssid[idx].c_str(), (int)wa_cand_chan[pos]);
-        wifi_round_begin(idx, wa_cand_chan[pos], 1);
-      } else {
-        char why[48];
-        snprintf(why, sizeof(why), "no known network connected (%d tried)", wa_cand_count);
-        wifi_auto_fail_round(why);
-      }
-    }
-    break;
-  }
   }
 }
 
@@ -991,23 +560,25 @@ static void firmware_prefs_load() {
       notify_kbd_enabled = (atoi(val) == 1);
     } else if (strcmp(key, "notify_sound") == 0) {
       notify_sound_enabled = (atoi(val) == 1);
-    } else if (strcmp(key, "ble_protocol") == 0) {
-      ble_proto_set_requested(val);
+    } else if (ProtoSlot* ps = proto_slot_by_pref_key(key)) {
+      // A protocol slot's saved choice under the slot's pref_key
+      // (lora_protocol=, wifi_protocol=, ble_protocol=).
+      proto_slot_set_saved(ps, val);
     } else if (strcmp(key, "ble_enabled") == 0) {
-      // Legacy on/off pref (pre BLE-slot): maps onto the slot; a later
-      // ble_protocol= line wins. Rewritten as ble_protocol= at next save.
-      ble_proto_set_requested(atoi(val) == 1 ? "meshcore_companion" : "none");
+      // On/off key of older settings files: maps onto the BLE slot; a later
+      // ble_protocol= line wins. The next save writes it as ble_protocol=.
+      proto_slot_set_saved(ble_slot(), atoi(val) == 1 ? "meshcore_companion" : "none");
     } else if (strcmp(key, "ble_bond_clear") == 0) {
       ble_bond_clear_pref = (atoi(val) == 1);
     } else if (strcmp(key, "ble_sync_max") == 0) {
       int v = atoi(val);
       if (v >= 0 && v <= 5000) ble_sync_max_per_channel = (uint16_t)v;
     } else if (strcmp(key, "wifi_enabled") == 0) {
-      wifi_enabled_pref = (atoi(val) == 1);
+      // On/off key of older settings files: maps onto the WiFi slot; a later
+      // wifi_protocol= line wins. The next save writes it as wifi_protocol=.
+      proto_slot_set_saved(wifi_slot(), atoi(val) == 1 ? "station" : "none");
     } else if (strcmp(key, "eth_enabled") == 0) {
       eth_enabled_pref = (atoi(val) == 1);
-    } else if (strcmp(key, "lora_protocol") == 0) {
-      lora_proto_set_requested(val);   // sanitizes; bad ids become "meshcore"
     } else if (strcmp(key, "antenna") == 0) {
       radio_hal_antenna_select(strcmp(val, "external") == 0);   // written by radio_hal_begin()
     } else if (strcmp(key, "ota_channel") == 0) {
@@ -2179,97 +1750,6 @@ static void btn_event_handler(lv_event_t *e) {
 void createUI() {
 }
 
-// WiFi function for Lua
-static int lua_wifi_connect(lua_State *L) {
-  const char *network = luaL_checkstring(L, 1);
-  const char *pass = luaL_checkstring(L, 2);
-
-  wa_state = WA_IDLE;   // manual join overrides any auto round
-  wa_reconnect_at = 0;
-  {
-    UsbFlashGuard _g;   // WiFi init can write PHY cal to NVS
-    WiFi.mode(WIFI_STA);   // radio may be parked
-    WiFi.begin(network, pass);
-  }
-
-  return 0;
-}
-
-// WiFi status function for Lua
-static int lua_wifi_status(lua_State *L) {
-  wl_status_t status = WiFi.status();
-  const char *status_str = "unknown";
-
-  if (ethernet_connected()) {
-    // The wired port has an address and carries the default route: it is
-    // what the apps' "connected" means. "Ethernet" sits in the SSID slot.
-    lua_pushstring(L, "connected");
-    lua_pushstring(L, ethernet_ip().toString().c_str());
-    lua_pushstring(L, "Ethernet");
-    return 3;
-  }
-
-  if (WiFi.getMode() == WIFI_MODE_NULL) {
-    // Radio parked (no known network reachable) — not an error state.
-    lua_pushstring(L, "off");
-    lua_pushstring(L, "");
-    lua_pushstring(L, "");
-    return 3;
-  }
-  if (status != WL_CONNECTED && wa_state == WA_CONNECTING) {
-    // A connect round is joining a known network — report it as one state so
-    // the UI doesn't flicker through disconnected/failed between candidates.
-    lua_pushstring(L, "connecting");
-    lua_pushstring(L, "");
-    lua_pushstring(L, "");
-    return 3;
-  }
-
-  switch (status) {
-  case WL_CONNECTED:
-    status_str = "connected";
-    break;
-  case WL_IDLE_STATUS:
-    status_str = "idle";
-    break;
-  case WL_DISCONNECTED:
-    status_str = "disconnected";
-    break;
-  case WL_CONNECT_FAILED:
-    status_str = "failed";
-    break;
-  case WL_CONNECTION_LOST:
-    status_str = "lost";
-    break;
-  case WL_NO_SSID_AVAIL:
-    status_str = "no_ssid";
-    break;
-  default:
-    status_str = "unknown";
-    break;
-  }
-
-  lua_pushstring(L, status_str);
-  if (status == WL_CONNECTED) {
-    lua_pushstring(L, WiFi.localIP().toString().c_str());
-    lua_pushstring(L, WiFi.SSID().c_str());
-  } else {
-    lua_pushstring(L, "");
-    lua_pushstring(L, "");
-  }
-
-  return 3; // Return status, IP, and SSID
-}
-
-// WiFi disconnect function for Lua
-static int lua_wifi_disconnect(lua_State *L) {
-  wa_state = WA_IDLE;
-  wa_was_connected = false;   // intentional disconnect — no grace round
-  wa_reconnect_at = 0;
-  WiFi.disconnect();
-  return 0;
-}
-
 // HTTP fetch function for Lua
 static int lua_wifi_fetch(lua_State *L) {
   const char *url = luaL_checkstring(L, 1);
@@ -2472,21 +1952,14 @@ static int wifi_dl_fail(lua_State *L, const char *err) {
   return 1;
 }
 
-// WiFi modem sleep off for the lifetime of the object; the previous mode is
-// put back by the destructor. Does nothing when the mode can't be read (WiFi
-// not running), sleep is already off, or the Bluetooth stack is up: with
-// Bluetooth enabled, WIFI_PS_NONE makes the WiFi library (libpp's
-// pm_set_sleep_type on the S3 boards) log "Should enable WiFi modem sleep
-// when both WiFi and Bluetooth are enabled" and call abort().
+// WiFi modem sleep off for the lifetime of the object: the constructor calls
+// wifi_radio_awake_begin(), the destructor wifi_radio_awake_end()
+// (radio/wifi_radio.h, which states when the mode is left unchanged).
 struct WifiSleepOff {
-  wifi_ps_type_t saved = WIFI_PS_NONE;
-  bool active = false;
-  WifiSleepOff() {
-    if (ble_transport_stack_running()) return;
-    if (esp_wifi_get_ps(&saved) == ESP_OK && saved != WIFI_PS_NONE)
-      active = (esp_wifi_set_ps(WIFI_PS_NONE) == ESP_OK);
-  }
-  ~WifiSleepOff() { if (active) esp_wifi_set_ps(saved); }
+  WifiSleepOff()  { wifi_radio_awake_begin(); }
+  ~WifiSleepOff() { wifi_radio_awake_end(); }
+  WifiSleepOff(const WifiSleepOff&) = delete;
+  WifiSleepOff& operator=(const WifiSleepOff&) = delete;
 };
 
 static int lua_wifi_download_file(lua_State *L) {
@@ -2671,108 +2144,6 @@ static int lua_wifi_download_end(lua_State *L) {
   return 0;
 }
 
-static int lua_wifi_scan_start(lua_State *L) {
-  if (!wifi_enabled_pref) {
-    lua_pushboolean(L, 0);
-    return 1;
-  }
-  {
-    UsbFlashGuard _g;
-    WiFi.mode(WIFI_STA);   // radio may be parked
-    // esp_wifi_scan_start() fails while the STA is mid-connect — this is why
-    // scans "found nothing" whenever a saved network was busy (re)connecting.
-    // Abort the attempt first; the connect round restarts from these results.
-    if (WiFi.status() != WL_CONNECTED) WiFi.disconnect();   // no-op when idle
-    wifi_scan_begin();   // a scan still running is kept and waited for
-  }
-  // Fold the user scan into the state machine: it retries starts that failed
-  // (disconnect needs a beat to land) and auto-joins known networks after.
-  wa_state = WA_SCANNING;
-  wa_scan_retries = 0;
-  wa_second_pass = false;
-  wa_user_scan = true;
-  lua_pushboolean(L, 1);
-  return 1;
-}
-
-static int lua_wifi_scan_results(lua_State *L) {
-  WifiScanState ss = wifi_scan_state();
-  if (ss == WS_RUNNING) {
-    lua_pushnil(L);
-    return 1;
-  }
-  if (ss != WS_DONE && wa_state == WA_SCANNING) {
-    // No finished scan yet and wifi_auto_tick is retrying (a refused start,
-    // or a scan the driver ended as failed) — report "still scanning", not
-    // an empty result. Once the retries are used up the machine leaves
-    // WA_SCANNING and this returns the empty table below.
-    lua_pushnil(L);
-    return 1;
-  }
-  int n = -1;
-  if (ss == WS_DONE) {
-    n = wifi_scan_take();
-    if (n < 0) {   // Arduino holds no finished scan: still scanning
-      lua_pushnil(L);
-      return 1;
-    }
-  } else if (ss == WS_FAILED) {
-    WiFi.scanDelete();   // the records Arduino took over from the failed scan
-    wa_scan_started = false;
-  }
-  lua_newtable(L);
-  if (n > 0) {
-    for (int i = 0; i < n && i < 16; i++) {
-      lua_newtable(L);
-      lua_pushstring(L, WiFi.SSID(i).c_str());
-      lua_setfield(L, -2, "ssid");
-      lua_pushinteger(L, WiFi.RSSI(i));
-      lua_setfield(L, -2, "rssi");
-      lua_pushboolean(L, WiFi.encryptionType(i) != WIFI_AUTH_OPEN);
-      lua_setfield(L, -2, "secure");
-      lua_rawseti(L, -2, i + 1);
-    }
-  }
-  if (n >= 0) {
-    wa_scan_started = false;
-    if (wa_state == WA_SCANNING) wifi_auto_on_scan_done(n);   // frees Arduino's copy
-    else WiFi.scanDelete();
-  }
-  wa_user_scan = false;
-  return 1;
-}
-
-static int lua_wifi_get_enabled(lua_State *L) {
-  lua_pushboolean(L, wifi_enabled_pref);
-  return 1;
-}
-
-// _wifi_set_enabled(on [, persist])
-// persist defaults to true. With persist = false the live radio and the
-// in-RAM pref both change but nothing is written, so the next boot restores
-// the saved state. Used to free internal SRAM for one ELF module run.
-static int lua_wifi_set_enabled(lua_State *L) {
-  wifi_enabled_pref = lua_toboolean(L, 1);
-  bool persist = lua_isnoneornil(L, 2) ? true : (bool)lua_toboolean(L, 2);
-  {
-    // WiFi mode/connect can write PHY calibration to NVS (internal flash) —
-    // pause any USB audio stream around it so the cache stall can't crash it.
-    UsbFlashGuard _g;
-    if (wifi_enabled_pref) {
-      WiFi.mode(WIFI_STA);
-    } else {
-      wa_state = WA_IDLE;
-      wa_was_connected = false;
-      wa_reconnect_at = 0;
-      WiFi.disconnect();
-      WiFi.mode(WIFI_OFF);
-    }
-  }
-  if (wifi_enabled_pref) wifi_auto_kick();
-  if (persist) firmware_prefs_save();
-  return 0;
-}
-
 // Wired Ethernet, on boards with a port (_device_caps().eth).
 // _eth_get_enabled() -> enabled, state ("off" | "nolink" | "link" |
 // "connected"), ip.
@@ -2792,77 +2163,6 @@ static int lua_eth_set_enabled(lua_State *L) {
   if (eth_enabled_pref) ethernet_begin(); else ethernet_end();
   firmware_prefs_save();
   return 0;
-}
-
-// Returns the saved-network list: { {ssid=..., has_password=...}, ... }
-static int lua_wifi_get_saved_creds(lua_State *L) {
-  lua_newtable(L);
-  for (int i = 0; i < wifi_saved_count; i++) {
-    lua_newtable(L);
-    lua_pushstring(L, wifi_saved_ssid[i].c_str());
-    lua_setfield(L, -2, "ssid");
-    lua_pushboolean(L, wifi_saved_pass[i].length() > 0);
-    lua_setfield(L, -2, "has_password");
-    lua_rawseti(L, -2, i + 1);
-  }
-  return 1;
-}
-
-static int lua_wifi_save_creds(lua_State *L) {
-  const char *ssid = luaL_checkstring(L, 1);
-  const char *pass = luaL_optstring(L, 2, "");
-  wifi_creds_upsert(ssid, pass);
-  return 0;
-}
-
-static int lua_wifi_clear_creds(lua_State *L) {
-  wifi_creds_clear();
-  return 0;
-}
-
-// _wifi_forget_cred(ssid) -> bool. Also drops the link if we're on that net.
-static int lua_wifi_forget_cred(lua_State *L) {
-  const char *ssid = luaL_checkstring(L, 1);
-  bool removed = wifi_creds_forget(ssid);
-  if (removed && WiFi.status() == WL_CONNECTED && WiFi.SSID().equals(ssid)) {
-    wa_state = WA_IDLE;
-    wa_was_connected = false;
-    wa_reconnect_at = 0;
-    WiFi.disconnect();
-  }
-  lua_pushboolean(L, removed ? 1 : 0);
-  return 1;
-}
-
-// _wifi_connect_saved(ssid) -> bool. Join a saved network with its stored
-// password (Lua never sees stored passwords, only has_password).
-static int lua_wifi_connect_saved(lua_State *L) {
-  const char *ssid = luaL_checkstring(L, 1);
-  int idx = wifi_creds_find(ssid);
-  if (idx < 0) {
-    lua_pushboolean(L, 0);
-    return 1;
-  }
-  wa_state = WA_IDLE;   // manual join overrides any auto round
-  wa_reconnect_at = 0;
-  {
-    UsbFlashGuard _g;
-    WiFi.mode(WIFI_STA);   // radio may be parked
-    WiFi.begin(wifi_saved_ssid[idx].c_str(), wifi_saved_pass[idx].c_str());
-  }
-  lua_pushboolean(L, 1);
-  return 1;
-}
-
-static int lua_wifi_auto_connect(lua_State *L) {
-  if (WiFi.status() == WL_CONNECTED) {
-    lua_pushboolean(L, 1);
-    return 1;
-  }
-  // Async: kicks a connect round; callers poll _wifi_status() for "connected"
-  // (downloader.wifi_wait already does exactly that).
-  lua_pushboolean(L, wifi_auto_kick() ? 1 : 0);
-  return 1;
 }
 
 // ── Raw packet capture (Packets monitor app) ─────────────────────────
@@ -3131,25 +2431,22 @@ static int lua_mesh_set_max_messages(lua_State *L) {
 // time in seconds while the queue runs, 0 when it does not (set_config key
 // "sd_wear"; protocols without the key ignore it).
 static void wear_forward_to_protocol() {
-  const LoraProtoOps* ops = lora_proto_ops();
-  if (!ops || !ops->set_config) return;
+  const LoraProtoOps* ops = lora_slot_ops();
+  if (!ops->set_config) return;
   char b[12];
   snprintf(b, sizeof(b), "%u", mstore::wear_active() ? (unsigned)mstore::wear_secs() : 0u);
   MESH_LOCK(); ops->set_config("sd_wear", b); MESH_UNLOCK();
 }
 
-// Planned restart or power-off: the protocol's lazy saves, the BLE
-// protocol's state and the store's waiting records reach the card, the mesh
+// Planned restart or power-off: every protocol's lazy saves and state and
+// the store's waiting records reach the card, the mesh
 // task stops and the card is unmounted. Callers: system_shutdown(), the OTA
 // handoff (ota_update.cpp), the _system_reboot binding and the BLE
-// protocol's reboot (ble_proto.cpp).
+// protocol's reboot (ble_slot.cpp).
 void meshpunk_persist_and_quiesce(const char* why) {
-  MESH_LOCK();
-  lora_proto_flush();   // ops->flush: pending mesh writes hit disk first
-  MESH_UNLOCK();
+  proto_slot_flush_all();   // every protocol's flush(), under the mesh lock
   mesh_task_paused = true;
   delay(60);   // let an in-flight dispatcher tick finish
-  ble_proto_flush();
   mstore::wear_flush_all();
   if (sd_mounted) {
     sd_spi_take();
@@ -3860,8 +3157,9 @@ static int lua_storage_set_use_sd(lua_State *L) {
     sd_spi_release();
   }
 
-  // Switch the shared store. The active protocol's own data home (set at
-  // select_and_load) does not move until the next boot. Leaving the SD card
+  // Switch the shared store. The LoRa protocol's own data home (set by the
+  // LoRa slot's selected hook at proto_slot_select) does not move until the
+  // next boot. Leaving the SD card
   // writes the wear-protection queue's records and stops it (set_storage).
   MESH_LOCK();
   mstore::set_storage(newFS, newPrefix.c_str());
@@ -5490,29 +4788,18 @@ void setupLuaVGL() {
   lua_register(L, "_usbdrive_ping", lua_usbdrive_ping);
   lua_register(L, "_usbdrive_status", lua_usbdrive_status);
 
-  // Register WiFi functions
-  lua_register(L, "_wifi_connect", lua_wifi_connect);
-  lua_register(L, "_wifi_status", lua_wifi_status);
-  lua_register(L, "_wifi_disconnect", lua_wifi_disconnect);
+  // Register WiFi functions: the station's control and status bindings
+  // (radio/wifi_station.h), then the network transfers.
+  wifi_station_lua_register(L);
   lua_register(L, "_wifi_fetch", lua_wifi_fetch);
   lua_register(L, "_wifi_download_file", lua_wifi_download_file);
   lua_register(L, "_wifi_download_end", lua_wifi_download_end);
-  lua_register(L, "_wifi_scan_start", lua_wifi_scan_start);
-  lua_register(L, "_wifi_scan_results", lua_wifi_scan_results);
-  lua_register(L, "_wifi_get_enabled", lua_wifi_get_enabled);
-  lua_register(L, "_wifi_set_enabled", lua_wifi_set_enabled);
-  lua_register(L, "_wifi_get_saved_creds", lua_wifi_get_saved_creds);
-  lua_register(L, "_wifi_save_creds", lua_wifi_save_creds);
-  lua_register(L, "_wifi_clear_creds", lua_wifi_clear_creds);
-  lua_register(L, "_wifi_forget_cred", lua_wifi_forget_cred);
-  lua_register(L, "_wifi_connect_saved", lua_wifi_connect_saved);
-  lua_register(L, "_wifi_auto_connect", lua_wifi_auto_connect);
   lua_register(L, "_eth_get_enabled", lua_eth_get_enabled);
   lua_register(L, "_eth_set_enabled", lua_eth_set_enabled);
   lua_register(L, "_inflate", lua_inflate);
 
   // Mesh bridge: the _mesh_* surface is the active protocol's
-  // (lora_proto_lua_open below registers it last); the stub block first, so
+  // (proto_slot_lua_open below registers it last); the stub block first, so
   // a stale app's call gets (nil, reason) under any protocol.
   lua_register(L, "_mesh_pkt_capture", lua_mesh_pkt_capture);
   lua_register(L, "_mesh_pkt_poll", lua_mesh_pkt_poll);
@@ -5583,7 +4870,7 @@ void setupLuaVGL() {
     // The plugin loader's ABI version (plugin/plugin_abi.h).
     lua_pushinteger(L, PLUGIN_ABI_VERSION);         lua_setfield(L, -2, "plugin");
     lua_pushboolean(L, radio_hal_antenna_switch()); lua_setfield(L, -2, "antenna_switch");
-    lua_pushstring(L, lora_proto_active());         lua_setfield(L, -2, "lora_proto");
+    lua_pushstring(L, proto_slot_active(lora_slot())); lua_setfield(L, -2, "lora_proto");
     return 1;
   });
 
@@ -5600,26 +4887,89 @@ void setupLuaVGL() {
     return 1;
   });
 
-  // Active LoRa protocol this boot, plus the persisted user choice (they
-  // differ when the requested protocol failed to load — the boot then runs
-  // the no-radio floor).
-  // Usage: local active, requested = _lora_proto()
-  lua_register(L, "_lora_proto", [](lua_State *L) -> int {
-    lua_pushstring(L, lora_proto_active());
-    lua_pushstring(L, lora_proto_requested());
-    return 2;
+  // ── Protocol slots (radio/proto_slot.h), one surface for every slot ──────
+  // Registered before the LoRa slot's Lua surface opens below, so a
+  // protocol cannot bind these names (proto_slot_lua_bind skips a name that
+  // is already a global).
+  // _proto_slots() -> { { slot, label, saved, active, running, live, chip }, ... }
+  // in registration order. slot, label, saved, active: strings ("none" for
+  // an empty slot's active); running: the protocol runs; live: a new choice
+  // runs at once (false: after a restart); chip: false when the slot's chip
+  // did not answer at boot (ProtoSlotDesc.present), else true.
+  // Usage: for _, s in ipairs(_proto_slots()) do ... end
+  lua_register(L, "_proto_slots", [](lua_State *L) -> int {
+    const int n = proto_slot_count();
+    lua_createtable(L, n, 0);
+    for (int i = 0; i < n; i++) {
+      ProtoSlot* ps = proto_slot_at(i);
+      const ProtoSlotDesc* pd = proto_slot_desc(ps);
+      lua_createtable(L, 0, 7);
+      lua_pushstring(L, pd->slot);                 lua_setfield(L, -2, "slot");
+      lua_pushstring(L, pd->label);                lua_setfield(L, -2, "label");
+      lua_pushstring(L, proto_slot_saved(ps));     lua_setfield(L, -2, "saved");
+      lua_pushstring(L, proto_slot_active(ps));    lua_setfield(L, -2, "active");
+      lua_pushboolean(L, proto_slot_running(ps));  lua_setfield(L, -2, "running");
+      lua_pushboolean(L, pd->live);                lua_setfield(L, -2, "live");
+      lua_pushboolean(L, !pd->present || pd->present()); lua_setfield(L, -2, "chip");
+      lua_rawseti(L, -2, i + 1);
+    }
+    return 1;
   });
 
-  // Persist the boot protocol choice (takes effect on reboot). Returns the
-  // sanitized id actually stored — an invalid id becomes "meshcore".
-  // Usage: local stored = _lora_proto_set("mtlite")
-  lua_register(L, "_lora_proto_set", [](lua_State *L) -> int {
-    const char* id = luaL_checkstring(L, 1);
-    lora_proto_set_requested(id);
-    firmware_prefs_save();
-    SLog.printf("[PROTO] boot protocol set to '%s' (reboot to apply)\n",
-                lora_proto_requested());
-    lua_pushstring(L, lora_proto_requested());
+  // _proto_list(slot) -> { { id = "<id>", builtin = <bool> }, ... }: the ids
+  // proto_slot_list gives for the slot (its built-ins, then the folders under
+  // the slot's dir that hold a module for this CPU), without "none". The
+  // engine leaves out a built-in "none"; a module folder named "none" is
+  // left out here. nil when the device has no slot of that name.
+  // Usage: local rows = _proto_list("ble")
+  lua_register(L, "_proto_list", [](lua_State *L) -> int {
+    ProtoSlot* ps = proto_slot_find(luaL_checkstring(L, 1));
+    if (!ps) { lua_pushnil(L); return 1; }
+    // (lua_register is a macro: a comma outside parentheses would split its
+    // third argument, so ctx is filled by assignment.)
+    struct ListCtx { lua_State* L; int n; };
+    ListCtx ctx;
+    ctx.L = L;
+    ctx.n = 0;
+    lua_newtable(L);
+    proto_slot_list(ps, [](const char* id, bool builtin, void* p) {
+      ListCtx* c = (ListCtx*)p;
+      if (strcmp(id, "none") == 0) return;
+      lua_newtable(c->L);
+      lua_pushstring(c->L, id);        lua_setfield(c->L, -2, "id");
+      lua_pushboolean(c->L, builtin);  lua_setfield(c->L, -2, "builtin");
+      lua_rawseti(c->L, -2, ++c->n);
+    }, &ctx);
+    return 1;
+  });
+
+  // _proto_set(slot, id [, persist]) -> ok [, reason]. proto_slot_apply with
+  // persist (default true): a live slot switches now and a refusal changes
+  // nothing and names why; a slot that is not live starts nothing, records
+  // the choice when persist is true and gives the reason "restart to apply".
+  // ok and persist: the settings file is saved. persist false: the saved
+  // choice and the settings file stay as they are. An unknown slot name:
+  // false, "no such slot". An id that is not 1 to 23 characters of
+  // [a-z0-9_]: false, "invalid id".
+  // Usage: local ok, why = _proto_set("ble", "none", false)
+  lua_register(L, "_proto_set", [](lua_State *L) -> int {
+    ProtoSlot* ps = proto_slot_find(luaL_checkstring(L, 1));
+    const char* id = luaL_checkstring(L, 2);
+    bool persist = lua_isnoneornil(L, 3) ? true : (bool)lua_toboolean(L, 3);
+    if (!ps) {
+      lua_pushboolean(L, 0);
+      lua_pushstring(L, "no such slot");
+      return 2;
+    }
+    const char* reason = nullptr;
+    bool ok = proto_slot_apply(ps, id, persist, &reason);
+    if (ok && persist) {
+      firmware_prefs_save();
+      SLog.printf("[PROTO] %s slot: saved choice '%s'\n",
+                  proto_slot_desc(ps)->slot, proto_slot_saved(ps));
+    }
+    lua_pushboolean(L, ok);
+    if (reason) { lua_pushstring(L, reason); return 2; }
     return 1;
   });
 
@@ -5659,41 +5009,6 @@ void setupLuaVGL() {
       SLog.printf("[OTA] update channel set to '%s'\n", ota_channel_requested());
     }
     lua_pushstring(L, ota_channel_requested());
-    return 1;
-  });
-
-  // Installed protocol packages: subdirectory ids under /meshpunk/lora_protos
-  // on internal flash, then on the SD card when it mounted. An id present on
-  // both drives is listed once (the loader takes the internal copy).
-  lua_register(L, "_lora_proto_list", [](lua_State *L) -> int {
-    lua_newtable(L);
-    int idx = 1;
-    auto list_dir = [&](FS& fs, bool skip_if_internal) {
-      File root = fs.open("/meshpunk/lora_protos");
-      if (root && root.isDirectory()) {
-        File e = root.openNextFile();
-        while (e) {
-          if (e.isDirectory()) {
-            String base = e.name();
-            int slash = base.lastIndexOf('/');
-            if (slash >= 0) base = base.substring(slash + 1);
-            if (!(skip_if_internal &&
-                  LittleFS.exists(String("/meshpunk/lora_protos/") + base))) {
-              lua_pushstring(L, base.c_str());
-              lua_rawseti(L, -2, idx++);
-            }
-          }
-          e = root.openNextFile();
-        }
-        root.close();
-      }
-    };
-    list_dir(LittleFS, false);
-    if (sd_mounted) {
-      sd_spi_take();
-      list_dir(sd_dev_fs(), true);
-      sd_spi_release();
-    }
     return 1;
   });
 
@@ -5805,19 +5120,10 @@ void setupLuaVGL() {
   // ── Universal protocol-ops surface (_lora_proto_*) ─────────────────
   // The generic TX/peers/config surface over the active protocol's vtable
   // (ABI: called on Core 0 under MESH_LOCK).
-  lua_register(L, "_lora_proto_info", [](lua_State *L) -> int {
-    const LoraProtoOps* ops = lora_proto_ops();
-    lua_newtable(L);
-    lua_pushstring(L, ops->id);                lua_setfield(L, -2, "id");
-    lua_pushstring(L, ops->name ? ops->name : ops->id); lua_setfield(L, -2, "name");
-    lua_pushstring(L, lora_proto_active());   lua_setfield(L, -2, "active");
-    lua_pushstring(L, lora_proto_requested());lua_setfield(L, -2, "requested");
-    return 1;
-  });
   lua_register(L, "_lora_proto_send_channel", [](lua_State *L) -> int {
     const char* name = luaL_checkstring(L, 1);
     const char* text = luaL_checkstring(L, 2);
-    const LoraProtoOps* ops = lora_proto_ops();
+    const LoraProtoOps* ops = lora_slot_ops();
     bool ok = false;
     if (ops->send_channel_text) {
       MESH_LOCK(); ok = ops->send_channel_text(name, text); MESH_UNLOCK();
@@ -5827,7 +5133,7 @@ void setupLuaVGL() {
   lua_register(L, "_lora_proto_send_text", [](lua_State *L) -> int {
     const char* peer = luaL_checkstring(L, 1);
     const char* text = luaL_checkstring(L, 2);
-    const LoraProtoOps* ops = lora_proto_ops();
+    const LoraProtoOps* ops = lora_slot_ops();
     bool ok = false;
     if (ops->send_text) {
       MESH_LOCK(); ok = ops->send_text(peer, text); MESH_UNLOCK();
@@ -5838,7 +5144,7 @@ void setupLuaVGL() {
     int max = (int)luaL_optinteger(L, 1, 64);
     if (max < 1) max = 1;
     if (max > 128) max = 128;
-    const LoraProtoOps* ops = lora_proto_ops();
+    const LoraProtoOps* ops = lora_slot_ops();
     lua_newtable(L);
     if (!ops->get_peers) return 1;
     LoraProtoPeer* rows = (LoraProtoPeer*)heap_caps_malloc(
@@ -5870,10 +5176,10 @@ void setupLuaVGL() {
     // (base64url ChannelSet) runs ~600 chars.
     char buf[768];
     int n = 0;
-    if (id && strcmp(id, lora_proto_active()) != 0) {
+    if (id && strcmp(id, proto_slot_active(lora_slot())) != 0) {
       n = lora_proto_offline_config_get(id, key, buf, sizeof(buf));
     } else {
-      const LoraProtoOps* ops = lora_proto_ops();
+      const LoraProtoOps* ops = lora_slot_ops();
       if (ops->get_config) {
         MESH_LOCK(); n = ops->get_config(key, buf, sizeof(buf)); MESH_UNLOCK();
       }
@@ -5888,10 +5194,10 @@ void setupLuaVGL() {
     const char* val = luaL_checkstring(L, 2);
     const char* id  = luaL_optstring(L, 3, NULL);
     bool ok = false;
-    if (id && strcmp(id, lora_proto_active()) != 0) {
+    if (id && strcmp(id, proto_slot_active(lora_slot())) != 0) {
       ok = lora_proto_offline_config_set(id, key, val);
     } else {
-      const LoraProtoOps* ops = lora_proto_ops();
+      const LoraProtoOps* ops = lora_slot_ops();
       if (ops->set_config) {
         MESH_LOCK(); ok = ops->set_config(key, val); MESH_UNLOCK();
       }
@@ -5901,9 +5207,10 @@ void setupLuaVGL() {
 
   // ── Protocol-binding stubs ─────────────────────────────────────────
   // Every MeshCore-era protocol name gets a stub returning (nil, reason);
-  // the active protocol overrides the names it serves in lora_proto_lua_open
-  // below. A stray call from a stale app under any other protocol gets an
-  // error value, never a missing global. _mesh_unread_total (topbar) and the
+  // the LoRa slot's protocol replaces the names it serves when its Lua
+  // surface opens below (proto_slot_lua_open). A stray call from a stale app
+  // under any other protocol gets an error value, never a missing global.
+  // _mesh_unread_total (topbar) and the
   // _mesh_pkt_* capture aliases are excluded — those are protocol-agnostic
   // and registered above.
   {
@@ -5947,9 +5254,9 @@ void setupLuaVGL() {
   // Per-channel notification mode, keyed by channel NAME (see notify.h):
   // 0 = off, 1 = mention-only (default), 2 = every message.
   // Default surface: the mode store is the active protocol's. Registered
-  // before lora_proto_lua_open below, so a protocol's own pair replaces
-  // these (the meshcore package's, modules/meshcore/mclua_reg.inc); without
-  // one, reads return the shared default and writes are dropped.
+  // before the LoRa slot's Lua surface opens below, so a protocol's own pair
+  // replaces these (the meshcore package's, modules/meshcore/mclua_reg.inc);
+  // without one, reads return the shared default and writes are dropped.
   lua_register(L, "_notify_channel_get", [](lua_State* L) -> int {
     luaL_checkstring(L, 1);
     lua_pushinteger(L, NOTIFY_CHAN_MENTION);
@@ -5963,10 +5270,12 @@ void setupLuaVGL() {
     return 1;
   });
 
-  // ABI v2: the active protocol registers its OWN Lua bindings last (a
-  // package ships its Lua surface the way it ships its apps). No-op for
-  // protocols without one.
-  lora_proto_lua_open(L);
+  // The LoRa slot's protocol registers its own Lua bindings here (a package
+  // ships its Lua surface the way it ships its apps): they replace the
+  // firmware's stubs and defaults registered above, and firmware bindings
+  // registered below replace same-named ones of the protocol. Nothing is
+  // registered for a protocol without a Lua surface.
+  proto_slot_lua_open(lora_slot(), L);
 
   lua_register(L, "_emoji_preload", lua_emoji_preload);
   lua_register(L, "_emoji_compose", lua_emoji_compose);
@@ -6463,81 +5772,8 @@ void setupLuaVGL() {
     lua_pushboolean(L, notify_sound_enabled);
     return 1;
   });
-  // ── BLE protocol slot ──────────────────────────────────────────────────────
-  // _ble_proto_get() -> requested, active, running
-  lua_register(L, "_ble_proto_get", [](lua_State* L) -> int {
-    lua_pushstring(L, ble_proto_requested());
-    lua_pushstring(L, ble_proto_active());
-    lua_pushboolean(L, ble_proto_running());
-    return 3;
-  });
-  // _ble_proto_set(id [, persist]) -> ok [, reason]. Live switch: stops the
-  // running protocol, starts the new one. A dependency/unknown-id refusal
-  // changes NOTHING and names why. persist=false = this session only (the
-  // module-run internal-SRAM borrow keeps working through the compat alias).
-  lua_register(L, "_ble_proto_set", [](lua_State* L) -> int {
-    const char* id = luaL_checkstring(L, 1);
-    bool persist = lua_isnoneornil(L, 2) ? true : (bool)lua_toboolean(L, 2);
-    const char* reason = nullptr;
-    bool ok = ble_proto_apply(id, &reason);
-    if (ok && persist) firmware_prefs_save();
-    lua_pushboolean(L, ok);
-    if (reason) { lua_pushstring(L, reason); return 2; }
-    return 1;
-  });
-  // _ble_proto_list() -> { {id, name}, ... } — installed .bleproto.elf
-  // packages (L:/meshpunk/ble_protos/<id>/); "none" is implicit and always
-  // valid. name = id: display names live inside the elfs, which are not
-  // loaded at list time; a dependency shows in _ble_proto_set's refusal.
-  lua_register(L, "_ble_proto_list", [](lua_State* L) -> int {
-    lua_newtable(L);
-    int n = 0;
-    File root = LittleFS.open("/meshpunk/ble_protos");
-    if (root && root.isDirectory()) {
-      File d = root.openNextFile();
-      while (d) {
-        if (d.isDirectory()) {
-          String id = d.name();
-          int slash = id.lastIndexOf('/');
-          if (slash >= 0) id = id.substring(slash + 1);
-          bool has_elf = false;
-          File e = d.openNextFile();
-          while (e) {
-            String base = e.name();
-            if (!e.isDirectory() && base.endsWith(".bleproto" ELF_ARCH_EXT)) { has_elf = true; break; }
-            e = d.openNextFile();
-          }
-          if (has_elf) {
-            lua_newtable(L);
-            lua_pushstring(L, id.c_str());  lua_setfield(L, -2, "id");
-            lua_pushstring(L, id.c_str());  lua_setfield(L, -2, "name");
-            lua_rawseti(L, -2, ++n);
-          }
-        }
-        d = root.openNextFile();
-      }
-      root.close();
-    }
-    return 1;
-  });
+  // ── BLE ───────────────────────────────────────────────────────────────────
 #if BLE_COMPANION_ENABLED
-  // Compat aliases for RELEASED apps (Snes turns the radios off around a
-  // module run): "enabled" means the slot holds the companion rather than
-  // none. persist=false keeps the no-write borrow semantics — the in-RAM
-  // selection changes, the file does not, so the next boot restores it.
-  lua_register(L, "_ble_get_enabled", [](lua_State* L) -> int {
-    lua_pushboolean(L, strcmp(ble_proto_requested(), "none") != 0);
-    return 1;
-  });
-  lua_register(L, "_ble_set_enabled", [](lua_State* L) -> int {
-    bool v = lua_toboolean(L, 1);
-    bool persist = lua_isnoneornil(L, 2) ? true : (bool)lua_toboolean(L, 2);
-    const char* reason = nullptr;
-    bool ok = ble_proto_apply(v ? "meshcore_companion" : "none", &reason);
-    if (ok && persist) firmware_prefs_save();
-    lua_pushboolean(L, strcmp(ble_proto_requested(), "none") != 0);
-    return 1;
-  });
   lua_register(L, "_ble_is_connected", [](lua_State* L) -> int {
     lua_pushboolean(L, ble_transport_connected());
     return 1;
@@ -6562,26 +5798,14 @@ void setupLuaVGL() {
     if (v > 5000) v = 5000;
     ble_sync_max_per_channel = (uint16_t)v;
     // Forward to the active protocol via the config seam (boot-time push).
-    const LoraProtoOps* ops = lora_proto_ops();
-    if (ops && ops->set_config) {
+    const LoraProtoOps* ops = lora_slot_ops();
+    if (ops->set_config) {
       char b[8];
       snprintf(b, sizeof(b), "%u", (unsigned)ble_sync_max_per_channel);
       MESH_LOCK(); ops->set_config("ble_sync_max", b); MESH_UNLOCK();
     }
     firmware_prefs_save();
     lua_pushinteger(L, ble_sync_max_per_channel);
-    return 1;
-  });
-#else
-  // The same compat aliases in a build without BLE_COMPANION_ENABLED (every
-  // board's build defines it: platformio.ini, s3/ and p4/CMakeLists.txt): the
-  // slot always holds none, so both report false and nothing changes.
-  lua_register(L, "_ble_get_enabled", [](lua_State* L) -> int {
-    lua_pushboolean(L, 0);
-    return 1;
-  });
-  lua_register(L, "_ble_set_enabled", [](lua_State* L) -> int {
-    lua_pushboolean(L, 0);
     return 1;
   });
 #endif
@@ -7150,6 +6374,11 @@ void setupLuaVGL() {
   lua_register(L, "_list_all", lua_list_all);
   lua_register(L, "_list_all_sd", lua_list_all_sd);
 
+  // Every firmware binding is registered above. The running protocols whose
+  // Lua surface is not open yet (the BLE slot's) open it now: a name they
+  // bind through lua_bind is refused when it is a global already.
+  proto_slot_lua_open_all(L);
+
   // Add Lua loader for require function
   lua_getglobal(L, "package");
   lua_getfield(L, -1, "searchers");
@@ -7542,9 +6771,10 @@ void setupLuaVGL() {
 // recreated on ELF exit. See the plan in lua_arena_plan / meshprint_strt_frag.
 
 // Tear the whole Lua world down. Safe preconditions (audited):
-//  - The sole C->Lua pump, lora_proto_lua_tick(), is guarded by `!L`, and the
-//    protocol drops its lua_State references in lora_proto_lua_close(); the
-//    mesh task (Core 1) only enqueues RX events and never calls Lua.
+//  - The C->Lua pump, proto_slot_lua_tick_all(), is guarded by `!L`, and
+//    the protocols drop their lua_State references in
+//    proto_slot_lua_close_all(); the mesh task
+//    (Core 1) only enqueues RX events and never calls Lua.
 //  - Message persistence is C-side (mstore appends), so traffic during
 //    teardown is saved to disk and reloaded from the store later.
 //  - lua_close() runs luavgl __gc -> lv_obj_del on the whole widget tree, so
@@ -7560,9 +6790,8 @@ void luaTearDown() {
   if (!L) return;
   lua_State *dead = L;
   L = NULL;
-  // ABI v2: the protocol drops every lua_State reference before the state
-  // dies.
-  lora_proto_lua_close();
+  // Every protocol drops its lua_State references before the state dies.
+  proto_slot_lua_close_all();
   // The only reader of the capture ring dies with Lua; free it here so an
   // armed capture can't hold ~14KB of PSRAM through the ELF run. rcap is
   // protocol-agnostic, so this holds under every protocol module too.
@@ -7700,6 +6929,21 @@ void setup() {
   // macros no-op when the handle is null (not needed — this runs first —
   // but defensive).
   meshpunk_sync_init();
+
+  // The protocol slots (proto_slot.h), registered before anything reads a
+  // slot or the settings file (firmware_prefs_load below gives each slot its
+  // saved choice; firmware_prefs_save writes it): LoRa, then WiFi, then BLE.
+  // Standby and power-off stop the live slots from the last registered to the
+  // first (BLE, then WiFi); standby's wake resumes them in this order.
+  lora_slot_register();
+  wifi_slot_register();
+  ble_slot_register();
+#if defined(BOARD_TDISPLAY_P4)
+  // Then the keyboard's three radio slots (radio/kbd_slots_tdisplay_p4.h):
+  // CC1101, nRF24, NFC; with or without a keyboard docked, as the keyboard
+  // is probed after the settings file is read.
+  kbd_slots_register();
+#endif
 
   // The download transfer buffer (_wifi_download_file) is allocated HERE, at
   // boot, while the PSRAM heap is clean: it sits at a low address, below every
@@ -7906,17 +7150,19 @@ void setup() {
       }
     }
 
-    if (!LittleFS.exists("/wifi_creds") && sd_dev_fs().exists("/meshpunk/wifi_creds")) {
+    // The saved WiFi networks (radio/wifi_station.h), read by
+    // wifi_station_boot() below.
+    if (!LittleFS.exists(WIFI_CREDS_FILE) && sd_dev_fs().exists(WIFI_CREDS_SD_FILE)) {
       sd_spi_take();
-      bool ok = copyFile(sd_dev_fs(), "/meshpunk/wifi_creds", LittleFS, "/wifi_creds");
+      bool ok = copyFile(sd_dev_fs(), WIFI_CREDS_SD_FILE, LittleFS, WIFI_CREDS_FILE);
       sd_spi_release();
       SLog.printf("[WIFI_CREDS] %s from SD after reflash\n", ok ? "Imported" : "Import FAILED");
     }
 
     // The other direction: a card without a copy the internal drive has
-    // (a new card) gets one now. firmware_prefs_save() and wifi_creds_save()
-    // write the card copy only when they run, and wifi_creds_save() runs
-    // only when a network is added, changed or forgotten.
+    // (a new card) gets one now. firmware_prefs_save() and the station's
+    // saved-network save write the card copy only when they run, and the
+    // station's save runs only when a network is added, changed or forgotten.
     if (use_sd_pref && LittleFS.exists("/firmware_prefs") &&
         !sd_dev_fs().exists("/meshpunk/firmware_prefs")) {
       sd_spi_take();
@@ -7925,10 +7171,10 @@ void setup() {
       SLog.printf("[FW_PREFS] %s to SD\n", ok ? "Backed up" : "Backup FAILED");
     }
 
-    if (use_sd_pref && LittleFS.exists("/wifi_creds") &&
-        !sd_dev_fs().exists("/meshpunk/wifi_creds")) {
+    if (use_sd_pref && LittleFS.exists(WIFI_CREDS_FILE) &&
+        !sd_dev_fs().exists(WIFI_CREDS_SD_FILE)) {
       sd_spi_take();
-      bool ok = copyFile(LittleFS, "/wifi_creds", sd_dev_fs(), "/meshpunk/wifi_creds");
+      bool ok = copyFile(LittleFS, WIFI_CREDS_FILE, sd_dev_fs(), WIFI_CREDS_SD_FILE);
       sd_spi_release();
       SLog.printf("[WIFI_CREDS] %s to SD\n", ok ? "Backed up" : "Backup FAILED");
     }
@@ -7940,9 +7186,10 @@ void setup() {
   // leftover update job (ota_update.cpp).
   ota_init_report();
 
-  // LoRa-protocol selection: reserve the module pool, then resolve the
-  // firmware_prefs lora_protocol= choice (module load + validation live in
-  // proto_loader.cpp; the selection is honored unconditionally).
+  // LoRa-protocol selection: reserve the module pool (sized from the LoRa
+  // slot's saved choice, which firmware_prefs_load above set), then the slot
+  // engine resolves that choice (proto_slot_select: module load + checks; no
+  // other protocol is substituted for one that cannot run).
   // The shared store's backend must be decided BEFORE protocol selection: the
   // protocol's data home (peers/config/identity) lives on this storage — the
   // MeshCore contacts rule, so it survives reflashes when the user runs on SD.
@@ -7958,8 +7205,7 @@ void setup() {
   }
 
   proto_pool_init();
-  if (pack_unpack_ahead()) lora_proto_select_none_this_boot();
-  else                     lora_proto_select_and_load();
+  proto_slot_select(lora_slot(), pack_unpack_ahead());
 
   host_rtc = new VolatileRTCClock();
   // Hardware clock chip seed (rtc_dev.h; boards without a chip read false):
@@ -7970,23 +7216,23 @@ void setup() {
     if (rtc_dev_read(&rtc_epoch)) meshpunk_set_clock(CLOCK_TIER_SEED, rtc_epoch, "rtc-seed");
   }
 
-  // BLE protocol slot (two-slot model, docs/PROTOCOL_ABI.md §6): selected
-  // independently of the LoRa protocol. The companion protocol declares
-  // requires_lora="meshcore" and the selector enforces it loudly. This loads
+  // BLE protocol slot: selected independently of the LoRa protocol, by the
+  // slot engine (proto_slot_select). A protocol that depends on a LoRa
+  // protocol names it in ProtoOps.needs ("lora:meshcore" for the companion),
+  // and the engine refuses it when the LoRa slot runs another one. This loads
   // and inits the protocol module; the controller and host come up with the
   // transport when the protocol's start() opens the GATT service in
-  // ble_proto_start() below. On a boot that unpacks the data pack
-  // (pack_unpack_ahead) the slot stays at its initial "none", as for a
-  // "none" selection, and the boot restarts after the unpack.
-  if (pack_unpack_ahead())
-    SLog.printf("[BLEPROTO] active: none this boot ('%s' selected) - the data pack unpacks first, then a restart\n",
-                ble_proto_requested());
-  else
-    ble_proto_select_and_init();
+  // proto_slot_start() below. On a boot that unpacks the data pack
+  // (pack_unpack_ahead) the slot stays "none", as for a "none" selection,
+  // the engine logs that, and the boot restarts after the unpack.
+  proto_slot_select(ble_slot(), pack_unpack_ahead());
   // The S3's NimBLE builds: one Bluetooth controller start and stop here,
   // while the internal heap is still one large block, so the controller's
   // permanent interrupt descriptor is made now (ble_transport.cpp).
   ble_transport_boot_controller_cycle();
+  // The crypto hardware's lock and interrupts (TLS, the WPA2 join) are made
+  // here too, on core 1, at the low end of the internal heap (net_boot.h).
+  net_boot_crypto_residents();
   log_boot_mem("after BLE early");
 
   // The Core 1 task stacks join the other long-lived internal-RAM residents
@@ -7996,52 +7242,16 @@ void setup() {
 
   mstore::set_retain_days(msg_retain_days);  // routing/message retention window
 
-  wifi_creds_load();
-  // Creds live in LittleFS and we always call WiFi.begin() explicitly — stop
-  // Arduino from ALSO writing SSID/pass to NVS on every begin(). That's an
-  // internal-flash write that would crash an active USB audio stream, and it's
-  // pure redundancy here. Process-wide setting, so once at boot covers all
-  // later WiFi.begin() calls. (No UsbFlashGuard needed here: USB host is
-  // manually started from the launcher, well after this boot code runs.)
-  WiFi.persistent(false);
-  // The stack's own auto-reconnect retries an unreachable network forever
-  // (nonstop scan+auth = battery drain, and scans fail while it churns).
-  // All reconnect policy lives in wifi_auto_tick()'s bounded rounds instead.
-  WiFi.setAutoReconnect(false);
-  // WiFi driver events: each scan's end as the driver reported it (status
-  // 0 = done, 1 = failed), and a failed join of the network a connect round
-  // is joining.
-  WiFi.onEvent([](arduino_event_id_t event, arduino_event_info_t info) {
-    switch (event) {
-      case ARDUINO_EVENT_WIFI_SCAN_DONE:
-        // One write: the event count and this event's status (see wa_scan_event).
-        wa_scan_event = (((wa_scan_event >> 8) + 1) << 8) |
-                        (uint32_t)(info.wifi_scan_done.status & 0xFF);
-        break;
-      case ARDUINO_EVENT_WIFI_STA_DISCONNECTED: {
-        unsigned n = info.wifi_sta_disconnected.ssid_len;
-        if (n > 32) n = 32;
-        // A failed join of the network the connect round is joining (see
-        // wa_join_fails). ASSOC_LEAVE is our own disconnect, not a failure.
-        if (info.wifi_sta_disconnected.reason != WIFI_REASON_ASSOC_LEAVE &&
-            n == strlen(wa_join_ssid) &&
-            memcmp(info.wifi_sta_disconnected.ssid, wa_join_ssid, n) == 0) {
-          wa_join_fails = wa_join_fails + 1;
-        }
-        break;
-      }
-      default: break;
-    }
-  });
-  if (wifi_enabled_pref) {
-    WiFi.mode(WIFI_STA);
-    if (!wifi_auto_kick()) {
-      SLog.println("WiFi initialized in station mode (no saved network)");
-    }
-  } else {
-    WiFi.mode(WIFI_OFF);
-    SLog.println("WiFi disabled by preference");
-  }
+  // WiFi. wifi_station_boot() runs whatever the slot holds: the saved
+  // networks (Settings lists them with WiFi off), the driver defaults and the
+  // driver event hook. Then the WiFi protocol slot resolves its saved choice
+  // and starts it: station turns the radio on and starts a connect round;
+  // "none" leaves the radio off. On a boot that unpacks the data pack
+  // (pack_unpack_ahead) the slot stays "none", as the other slots do, the
+  // engine logs that, and the boot restarts after the unpack.
+  wifi_station_boot();
+  proto_slot_select(wifi_slot(), pack_unpack_ahead());
+  proto_slot_start(wifi_slot());
   log_boot_mem("after wifi");
   if (eth_enabled_pref) {
     ethernet_begin();
@@ -8062,10 +7272,11 @@ void setup() {
   usb_manager_init(firmware_prefs_save);   // USB audio route/speaker prefs persist here
   notify_init();   // pre-render the melody + pre-alloc the notification log
                    // (both C-owned PSRAM, placed BEFORE the Lua arena, survive lua_close)
-  // Deferred protocol boot notice (select ran before the notify system was up).
-  if (const char* sn = lora_proto_boot_notice()) notify_post(sn);
-  // Same for the BLE slot (dependency refused / init failed at select time).
-  if (const char* bn = ble_proto_boot_notice()) notify_post(bn);
+  // Deferred protocol boot notices, one per slot (a refusal or a failed init
+  // at select time; select ran before the notify system was up).
+  for (int i = 0; i < proto_slot_count(); i++) {
+    if (const char* pn = proto_slot_boot_notice(proto_slot_at(i))) notify_post(pn);
+  }
   // Crash report from the boot block above (stashed — notify was down then).
   if (crash_notice[0]) notify_post(crash_notice);
   // SD card wear protection that could not start (set_storage ran earlier).
@@ -8097,35 +7308,48 @@ void setup() {
   // live in the HAL; log lines are unchanged.
   radio_hal_init(&radio);
   radio_hal_begin();
+#if defined(BOARD_TDISPLAY_P4)
+  // The keyboard's radio chips share the bus radio_hal_begin() used: the
+  // probe reads each chip's identity and puts the chip to sleep
+  // (radio/kbd_chips_tdisplay_p4.h); then each of their slots resolves and
+  // starts its saved choice. These selects run after the boot-notice loop
+  // above, so their notices are posted here.
+  kbd_chips_probe();
+  {
+    ProtoSlot* const kbd_rows[3] = { kbd_cc1101_slot(), kbd_nrf24_slot(), kbd_nfc_slot() };
+    for (ProtoSlot* ks : kbd_rows) {
+      proto_slot_select(ks, pack_unpack_ahead());
+      proto_slot_start(ks);
+      if (const char* pn = proto_slot_boot_notice(ks)) notify_post(pn);
+    }
+  }
+#endif
 
   delay(100);
 
   // The protocol programs the radio through the host API and enters RX
-  // itself. A start failure leaves the protocol selected with the radio not
-  // running, logged + bell-noticed — see lora_proto_start().
-  SLog.printf("===== PROTO INIT: %s =====\n", lora_proto_active());
+  // itself. A start failure leaves the protocol held, with its loop and Lua
+  // surface and the radio not receiving; the slot engine logs it and posts
+  // the bell notice (proto_slot_start).
+  SLog.printf("===== PROTO INIT: %s =====\n", proto_slot_active(lora_slot()));
   // This board's label (board_pins.h) names the protocol's default node
   // ("Meshpunk <label>") and its BLE model name. Forwarded BEFORE start: it
   // sets the protocol's defaults, and a saved node name loaded by start()
   // replaces them. Protocols without the key ignore it.
   {
-    const LoraProtoOps* ops = lora_proto_ops();
-    if (ops && ops->set_config) {
+    const LoraProtoOps* ops = lora_slot_ops();
+    if (ops->set_config) {
       MESH_LOCK(); ops->set_config("board_label", MESHPUNK_BOARD_LABEL); MESH_UNLOCK();
     }
   }
-  if (!lora_proto_start()) {
-    // The load-failure notice site above already ran (notify is up by now):
-    // post the start-failure notice here.
-    if (const char* sn = lora_proto_boot_notice()) notify_post(sn);
-  }
+  proto_slot_start(lora_slot());
   // Boot-time config forwards via the seam: the BLE sync backlog cap
   // (persisted pref) and the board's radiated TX-power cap (per-board build
   // flag — 20 tdeck / 22 heltec; a protocol elf is board-neutral and must
   // not bake it).
   {
-    const LoraProtoOps* ops = lora_proto_ops();
-    if (ops && ops->set_config) {
+    const LoraProtoOps* ops = lora_slot_ops();
+    if (ops->set_config) {
       char b[8];
       snprintf(b, sizeof(b), "%u", (unsigned)ble_sync_max_per_channel);
       MESH_LOCK(); ops->set_config("ble_sync_max", b); MESH_UNLOCK();
@@ -8207,7 +7431,7 @@ void setup() {
 
   // Start the selected BLE protocol before spawning the mesh task — its
   // loop() ticks inside mesh_task_body on Core 1.
-  ble_proto_start();
+  proto_slot_start(ble_slot());
   log_boot_mem("after BLE start");
 
   // Hand off mesh + radio to Core 1 now that the protocol, Lua, and LVGL are
@@ -8399,11 +7623,19 @@ static void system_shutdown() {
   // Saves, mesh task paused (no dispatcher tick runs when the radio sleeps
   // below), card unmounted.
   meshpunk_persist_and_quiesce("power off");
-  if (ble_proto_running()) ble_proto_stop();
-  WiFi.mode(WIFI_OFF);
+  // Last registered first: (T-Display P4) the keyboard radios, whose stopped
+  // hooks put their chips to sleep, then Bluetooth, then WiFi (its stop
+  // turns the radio off).
+  proto_slot_stop_all_live();
   ethernet_end();   // PHY in reset; GPIO35 is the BOOT button again for the off-wake arm
+  // Standby first. A chip that "none" or a standby left asleep is woken: a
+  // command sent to a sleeping chip is not executed (it wakes on the frame's
+  // NSS fall and takes commands once BUSY is low, SX1261/2 datasheet 8.2.2,
+  // 13.1.1). A receiving chip leaves RX: the SX1262 takes SetSleep only in
+  // STDBY_RC or STDBY_XOSC (13.1.1).
   MESH_LOCK();
-  radio_driver.powerOff();   // SX1262 -> sleep (SPI-locked inside)
+  radio_hal_standby();
+  radio_driver.powerOff();   // the chip -> sleep (SPI-locked inside)
   MESH_UNLOCK();
   input_dev_shutdown_prepare();   // kbd backlight off; T-Deck: GT911 sleep
   gps_dev_power_down();           // T-Deck: CFG-SLEEP (always-on rail); Heltec: no-op
@@ -8431,10 +7663,12 @@ static bool standby_radio_in_rx() {
   return radio_hal_in_recv();
 }
 
-// Under the no-radio protocol there is no RX state to wait for and no DIO1 to
-// arm — standby sleeps on the button + timer wakes alone.
+// Under the no-radio protocol, and under a protocol that asked for no receive
+// through a standby (radio_hal_standby_rx() false), there is no RX state to
+// wait for and no DIO1 to arm — standby sleeps on the button + timer wakes
+// alone. standby_run() reads it once, as the standby begins.
 static bool standby_no_radio() {
-  return strcmp(lora_proto_active(), "none") == 0;
+  return strcmp(proto_slot_active(lora_slot()), "none") == 0 || !radio_hal_standby_rx();
 }
 
 static void standby_run() {
@@ -8460,21 +7694,45 @@ static void standby_run() {
   for (int i = 0; i < 3; i++) { lv_timer_handler(); delay(25); }
 
   notify_standby_defer(true);   // alerts are recorded, replayed on exit
-#if BLE_COMPANION_ENABLED
-  bool ble_was_on = ble_proto_running();
-  if (ble_was_on) ble_proto_stop();
-#endif
-  // Lua sockets close before the radio drops (TLS close_notify still has a
-  // link); apps see reason "standby" and reconnect after wake. A mic session
-  // in progress ends: its I2S DMA cannot run across the light-sleep freezes.
-  // A loaded plugin and push-to-talk stay as they are; the plugin's
-  // worker is frozen with every other task while the device sleeps.
+  // Lua sockets close before the radios drop (TLS close_notify still has a
+  // link); apps see reason "standby" and reconnect after wake.
+  lua_net_close_all("standby");
+  // Every running live protocol slot stops, last registered first: (T-Display
+  // P4) the keyboard radios, whose stopped hooks put their chips to sleep,
+  // then Bluetooth, then WiFi, whose stop turns the radio off; the engine
+  // remembers which ran for
+  // proto_slot_standby_leave() below.
+  proto_slot_standby_enter();
+  // The LoRa slot is not live, so its protocol keeps running. Once, with
+  // the mesh lock held: whether its chip receives through the sleeps is
+  // read (a change made during the standby counts from the next one), the
+  // protocol's prepare_sleep runs (lora_proto_abi.h), and a protocol that
+  // asked for no receive has its chip put to sleep, from standby (the
+  // SX1262 takes SetSleep only in STDBY_RC or STDBY_XOSC: SX1261/2
+  // datasheet 13.1.1). Under "none" the chip is not touched: none's
+  // start() sleeps it.
+  const LoraProtoOps* const lora_ops = lora_slot_ops();
+  MESH_LOCK();
+  const bool no_radio = standby_no_radio();
+  const bool lora_none = strcmp(proto_slot_active(lora_slot()), "none") == 0;
+  if (lora_ops->prepare_sleep) lora_ops->prepare_sleep();
+  if (no_radio && !lora_none) {
+    if (!radio_hal_standby()) {
+      SLog.println("[POWER] standby: LoRa chip not put to sleep (radio standby failed)");
+    } else if (!radio_hal_sleep()) {
+      SLog.println("[POWER] standby: LoRa chip not put to sleep (radio sleep failed)");
+    } else {
+      SLog.println("[POWER] standby: LoRa chip asleep (the protocol asked for no receive)");
+    }
+  }
+  MESH_UNLOCK();
+  // A mic session in progress ends: its I2S DMA cannot run across the
+  // light-sleep freezes. A loaded plugin and push-to-talk stay as they are;
+  // the plugin's worker is frozen with every other task while the device
+  // sleeps.
   mic_lua_close_session("standby");
   mic_capture_standby(true);    // a held microphone's hardware is down for the sleep
   cam_lua_standby(true);        // a camera session's hardware too; the session and its pictures stay
-  lua_net_close_all("standby");
-  bool wifi_was_on = (WiFi.getMode() != WIFI_OFF);
-  if (wifi_was_on) WiFi.mode(WIFI_OFF);
   // Ethernet does not run through light sleep, and its TXD1 pad is the wake
   // button: down before the pin is armed, up again after the wake.
   bool eth_was_on = ethernet_started();
@@ -8539,7 +7797,7 @@ static void standby_run() {
     // resumes at MESH_UNLOCK to drain whatever woke us.
     MESH_LOCK();
     bool slept = false;
-    bool arm_dio1 = !standby_no_radio();
+    bool arm_dio1 = !no_radio;
     if (!arm_dio1 || standby_radio_in_rx()) {
       // Level wakes: DIO1 idles LOW and goes HIGH for a packet (from its
       // valid header where DIO1 is a GPIO, so a packet still arriving
@@ -8672,11 +7930,17 @@ static void standby_run() {
   // re-attached above is live while that press can still be held
   // (input_ui.h).
   input_ui_ignore_click_until_release();
-  if (wifi_was_on && wifi_enabled_pref) { WiFi.mode(WIFI_STA); wifi_auto_kick(); }
   if (eth_was_on) ethernet_begin();
-#if BLE_COMPANION_ENABLED
-  if (ble_was_on) ble_proto_resume();
-#endif
+  // The LoRa protocol's note_wake, with the mesh lock held. A chip put to
+  // sleep as the standby began stays asleep: the protocol's radio_standby()
+  // or radio_start_receive() wakes it.
+  MESH_LOCK();
+  if (lora_ops->note_wake) lora_ops->note_wake();
+  MESH_UNLOCK();
+  // The slots proto_slot_standby_enter() stopped: WiFi (a radio the station
+  // had parked before the standby stays parked), then Bluetooth, then
+  // (T-Display P4) the keyboard radios.
+  proto_slot_standby_leave();
   gps_dev_wake();               // T-Deck: RXD activity wake; Heltec: no-op
   gps_notify_wake();            // fresh GPS sync cycle
   sound_resume();               // I2S back before the deferred alert replays
@@ -8729,9 +7993,11 @@ void loop() {
 
   // GPS one-shot time sync runs on Core 1 (gps_task). Nothing to do here.
 
-  // ABI v2: the active protocol's Core-0 Lua pump (its own RX-event drain).
-  // lua_State is single-threaded — always touched from Core 0.
-  if (L) lora_proto_lua_tick(L);
+  // The running protocols' Core-0 Lua pumps (each one's own RX-event drain;
+  // the WiFi station's bounded connect rounds, rate-limited to 4 Hz), in slot
+  // registration order. lua_State is single-threaded — always touched from
+  // Core 0.
+  if (L) proto_slot_lua_tick_all(L);
 
   // Mic-key notifications shortcut (flag set by the keyboard reader).
   dispatch_topbar_shortcut();
@@ -8761,10 +8027,6 @@ void loop() {
   // Incremental message/routing retention sweep (flagged on a new-day record or
   // at boot). One file per iteration; cheap no-op when nothing is due.
   mstore::prune_step(host_rtc ? host_rtc->getCurrentTime() : 0);
-
-  // Bounded WiFi auto-connect rounds (scan → join known networks → park the
-  // radio when nothing is reachable). Self-rate-limited to 4 Hz.
-  wifi_auto_tick();
 
   // ── Inactivity timeouts ─────────────────────────────────────────────────
   if (screen_timeout_secs > 0 && !screen_timed_out && !screen_hold_any()) {

@@ -58,7 +58,7 @@ bool     pop_oldest(PktCapture* out);
 uint16_t count();
 uint32_t take_dropped();          // overwritten-before-read since last call
 
-// One-call surface for protocol modules (MeshHostApi capture_frame): push a
+// One-call surface for protocol modules (LoraHostApi capture_frame): push a
 // complete frame with signal info; parsed=1, no score, no hash.
 void frame(uint8_t dir, const uint8_t* raw, int len, float snr, float rssi);
 

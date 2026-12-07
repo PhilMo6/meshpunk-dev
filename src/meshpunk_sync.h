@@ -136,8 +136,8 @@ void meshpunk_sync_init();
 void meshpunk_reserve_task_stacks();
 
 // Spawn the Core 1 mesh task on its reserved stack. Call once after
-// lora_proto_start(), once the radio is initialized and Lua is up. Defined in
-// meshpunk_tasks.cpp.
+// proto_slot_start() of the LoRa slot, once the radio is initialized and Lua
+// is up. Defined in meshpunk_tasks.cpp.
 void meshpunk_spawn_mesh_task();
 
 // Spawn the Core 1 GPS task on its reserved stack. Defined in

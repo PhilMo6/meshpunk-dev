@@ -41,6 +41,13 @@ int16_t SX126x::resetAGC() {
 }
 
 int16_t SX126x::calibrate(uint8_t params) {
+  // MESHPUNK: the image block calibrates 902-928 MHz (DS 9.2.1); the band
+  // record is cleared, so that setFrequency calibrates for its own
+  // frequency next
+  if(params & RADIOLIB_SX126X_CALIBRATE_IMAGE_ON) {
+    this->calImgMinMHz = 0;
+    this->calImgMaxMHz = 0;
+  }
   return(this->mod->SPIwriteStream(RADIOLIB_SX126X_CMD_CALIBRATE, &params, 1, true, false));
 }
 
@@ -55,6 +62,9 @@ int16_t SX126x::sleep(bool retainConfig) {
   uint8_t sleepMode = RADIOLIB_SX126X_SLEEP_START_WARM | RADIOLIB_SX126X_SLEEP_RTC_OFF;
   if(!retainConfig) {
     sleepMode = RADIOLIB_SX126X_SLEEP_START_COLD | RADIOLIB_SX126X_SLEEP_RTC_OFF;
+    // MESHPUNK: no image calibration band is known after a cold start
+    this->calImgMinMHz = 0;
+    this->calImgMaxMHz = 0;
   }
   int16_t state = this->mod->SPIwriteStream(RADIOLIB_SX126X_CMD_SET_SLEEP, &sleepMode, 1, false, false);
 
@@ -189,6 +199,16 @@ int16_t SX126x::setRfFrequency(uint32_t frf) {
 
 int16_t SX126x::calibrateImage(const uint8_t* data) {
   int16_t state = this->mod->SPIwriteStream(RADIOLIB_SX126X_CMD_CALIBRATE_IMAGE, data, 2);
+
+  // MESHPUNK: record the band calibrated (freq1 and freq2 in 4 MHz units),
+  // none after a failure
+  if(state == RADIOLIB_ERR_NONE) {
+    this->calImgMinMHz = 4.0f * (float)data[0];
+    this->calImgMaxMHz = 4.0f * (float)data[1];
+  } else {
+    this->calImgMinMHz = 0;
+    this->calImgMaxMHz = 0;
+  }
 
   // if something failed, show the device errors
   #if RADIOLIB_DEBUG_BASIC

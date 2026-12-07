@@ -5,8 +5,8 @@
 // allocation, the theme fonts, the 1MB Lua gap and the Lua arena — so
 // .loraproto.elf segments and the protocol's own state live low in PSRAM and
 // never fragment the coalescible region the ELF games need. Holds the
-// module's code/data segments plus the protocol's own heap via MeshHostApi
-// mem_alloc.
+// module's code/data segments plus the protocol's own heap via the host
+// API's mem_alloc.
 
 #include "proto_pool.h"
 
@@ -16,7 +16,7 @@
 #include <LittleFS.h>
 #include "../storage/sd_dev.h"
 
-#include "radio_hal.h"          // lora_proto_requested (pool sizing)
+#include "lora_slot.h"          // lora_slot, proto_slot_saved (pool sizing)
 #include "../meshpunk_sync.h"   // SLog, sd_spi_take
 
 extern bool sd_mounted;           // main.cpp — the card mounted at boot
@@ -34,12 +34,20 @@ extern void sd_spi_release();     // main.cpp
 
 static multi_heap_handle_t s_pool     = nullptr;
 static void*               s_pool_mem = nullptr;
+// The pool's lock: multi_heap takes it around each of its operations once
+// multi_heap_set_lock has named it (a heap from multi_heap_register has
+// none). Two tasks use the pool at the same time: the slot engine loads
+// modules on the Lua task without the mesh lock, and a running protocol
+// allocates on the mesh task.
+static portMUX_TYPE        s_pool_lock = portMUX_INITIALIZER_UNLOCKED;
 
 void proto_pool_init(void) {
     if (s_pool) return;
     size_t kb = PROTO_POOL_KB_DEFAULT;
-    if (strcmp(lora_proto_requested(), "meshcore") == 0) {
-        // The package may live on either drive (the loader looks in the
+    // The LoRa slot is registered and the settings file has given it its
+    // saved choice before this runs (setup()).
+    if (strcmp(proto_slot_saved(lora_slot()), "meshcore") == 0) {
+        // The package may live on either drive (the slot engine looks in the
         // same order: internal first, then the mounted card).
         bool have = LittleFS.exists("/meshpunk/lora_protos/meshcore");
         if (!have && sd_mounted) {
@@ -57,6 +65,7 @@ void proto_pool_init(void) {
         return;
     }
     s_pool = multi_heap_register(s_pool_mem, kb * 1024);
+    if (s_pool) multi_heap_set_lock(s_pool, &s_pool_lock);
     SLog.printf("[proto_pool] %uKB @%p (low PSRAM) for LoRa protocol modules\n",
                 (unsigned)kb, s_pool_mem);
 }

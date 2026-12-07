@@ -101,12 +101,14 @@ function wifi.resume(co)
   return true, result
 end
 
+-- WiFi is on while its protocol slot holds a protocol (lib/protopick).
 function wifi.isEnabled()
-  return _wifi_get_enabled()
+  return require("lib/protopick").active("wifi") ~= "none"
 end
 
+-- Puts the slot on "station" or "none" and saves the choice: ok [, reason].
 function wifi.setEnabled(enabled)
-  _wifi_set_enabled(enabled)
+  return _proto_set("wifi", enabled and "station" or "none")
 end
 
 function wifi.scanStart()

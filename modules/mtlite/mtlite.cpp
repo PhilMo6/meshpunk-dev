@@ -24,7 +24,7 @@
 
 #include "lora_proto_abi.h"
 
-// Firmware Lua headers (ABI v2 lua_open): same luaconf as the host (LUA_32BITS
+// Firmware Lua headers (lua_open): same luaconf as the host (LUA_32BITS
 // is baked into lib/lua/luaconf.h); the lua_* API resolves via proto_exports[].
 extern "C" {
 #include <lua.h>
@@ -39,9 +39,9 @@ extern "C" {
 #define IRQ_TX_DONE 0x0001u
 #define IRQ_RX_DONE 0x0002u
 
-static const MeshHostApi* H = nullptr;
+static const LoraHostApi* H = nullptr;
 static char s_dir[128];    // install dir (internal, always present)
-static char s_data[128];   // data home on the CHOSEN mesh storage (H->data_dir):
+static char s_data[128];   // data home on the CHOSEN mesh storage (H->host.data_dir):
                            // peers/config + the identity copy live here so they
                            // survive reflashes, the MeshCore contacts rule
 
@@ -128,7 +128,7 @@ static void cfg_save() {
     char path[160];
     snprintf(path, sizeof(path), "%s/cfg", s_data);
     FILE* f = fopen(path, "w");
-    if (!f) { if (H) H->log("cfg save failed: %s", path); return; }
+    if (!f) { if (H) H->host.log("cfg save failed: %s", path); return; }
     fprintf(f, "region=%d\n",     (int)CFG.region);
     fprintf(f, "preset=%d\n",     (int)CFG.preset);
     fprintf(f, "role=%d\n",       (int)CFG.role);
@@ -186,7 +186,7 @@ static void notify_prefs_save(void) {
     char path[160];
     snprintf(path, sizeof(path), "%s/notify", s_data);
     FILE* f = fopen(path, "w");
-    if (!f) { if (H) H->log("notify save failed: %s", path); return; }
+    if (!f) { if (H) H->host.log("notify save failed: %s", path); return; }
     for (int i = 0; i < s_notify_count; i++)
         fprintf(f, "%s\t%d\n", s_notify[i].name, s_notify[i].mode);
     fclose(f);
@@ -214,7 +214,7 @@ static bool notify_mode_set(const char* name, int mode) {
         return true;
     }
     if (found < 0) {
-        if (s_notify_count >= MAX_NOTIFY_PREFS) { H->log("notify prefs full"); return false; }
+        if (s_notify_count >= MAX_NOTIFY_PREFS) { H->host.log("notify prefs full"); return false; }
         found = s_notify_count++;
         strncpy(s_notify[found].name, name, sizeof(s_notify[0].name) - 1);
         s_notify[found].name[sizeof(s_notify[0].name) - 1] = 0;
@@ -338,7 +338,7 @@ static void channels_save(void) {
     char path[160];
     snprintf(path, sizeof(path), "%s/channels", s_data);
     FILE* f = fopen(path, "w");
-    if (!f) { if (H) H->log("channels save failed: %s", path); return; }
+    if (!f) { if (H) H->host.log("channels save failed: %s", path); return; }
     for (uint8_t i = 0; i < S.channels.count; i++) {
         const MeshChannel* ch = &S.channels.channels[i];
         char hex[70];
@@ -366,7 +366,7 @@ static void channels_load(void) {
             *tab = 0;
             uint8_t psk[34];
             int pl = hex_decode(tab + 1, psk, (int)sizeof(psk));
-            if (pl < 0) { H->log("channels: bad psk hex for '%s' — line skipped", line); continue; }
+            if (pl < 0) { H->host.log("channels: bad psk hex for '%s' — line skipped", line); continue; }
             S.channels.addChannel(line, psk, (uint8_t)pl, S.channels.count == 0);
         }
         fclose(f);
@@ -376,7 +376,7 @@ static void channels_load(void) {
         channels_save();                  // file is truth from the first boot
     }
     for (uint8_t i = 0; i < S.channels.count; i++)
-        H->log("channel %u '%s' hash %02x psk %uB", (unsigned)i,
+        H->host.log("channel %u '%s' hash %02x psk %uB", (unsigned)i,
                S.channels.effectiveName(i),
                (unsigned)S.channels.channels[i].hash,
                (unsigned)S.channels.channels[i].psk_raw_len);
@@ -529,25 +529,25 @@ static bool channel_set_import(const uint8_t* pb, size_t pblen) {
             return false;
         }
     }
-    if (nrows == 0) { H->log("channel_url: no channels in the set"); return false; }
+    if (nrows == 0) { H->host.log("channel_url: no channels in the set"); return false; }
     // A lora config WITHOUT use_preset carries custom bandwidth/sf/cr we
     // cannot represent — importing would silently mismatch the modem.
     if (have_lora && !w_use_preset) {
-        H->log("channel_url: custom modem params (use_preset=false) not supported");
+        H->host.log("channel_url: custom modem params (use_preset=false) not supported");
         return false;
     }
 
     int preset = -1, region = -1;
     if (w_preset >= 0) {
         preset = wire_to_preset((uint32_t)w_preset);
-        if (preset < 0) { H->log("channel_url: modem preset %d not supported", (int)w_preset); return false; }
+        if (preset < 0) { H->host.log("channel_url: modem preset %d not supported", (int)w_preset); return false; }
     }
     if (w_region >= 0) {
         region = wire_to_region((uint32_t)w_region);
-        if (region < 0) { H->log("channel_url: region %d not supported", (int)w_region); return false; }
+        if (region < 0) { H->host.log("channel_url: region %d not supported", (int)w_region); return false; }
     }
     if (w_ovr > 0.0f && (w_ovr < 150.0f || w_ovr > 960.0f)) {
-        H->log("channel_url: override %.3f MHz outside the SX1262 window", (double)w_ovr);
+        H->host.log("channel_url: override %.3f MHz outside the SX1262 window", (double)w_ovr);
         return false;
     }
 
@@ -564,7 +564,7 @@ static bool channel_set_import(const uint8_t* pb, size_t pblen) {
         CFG.freq_override = (w_ovr > 0.0f) ? w_ovr : 0.0f;
         cfg_save();
     }
-    H->log("channel_url imported: %d channel(s)%s — radio params at next boot",
+    H->host.log("channel_url imported: %d channel(s)%s — radio params at next boot",
            nrows, have_lora ? " + lora config" : "");
     return true;
 }
@@ -590,7 +590,7 @@ static void peer_archive(const Node* n);   // defined with the peers file code
 static Node* node_touch(uint32_t num, float snr, float rssi) {
     for (int i = 0; i < s_node_count; i++) {
         if (s_nodes[i].num == num) {
-            s_nodes[i].last_heard = H->clock_now();
+            s_nodes[i].last_heard = H->host.clock_now();
             s_nodes[i].snr = snr; s_nodes[i].rssi = rssi;
             return &s_nodes[i];
         }
@@ -608,7 +608,7 @@ static Node* node_touch(uint32_t num, float snr, float rssi) {
     Node* n = &s_nodes[s_node_count++];
     memset(n, 0, sizeof(Node));
     n->num = num;
-    n->last_heard = H->clock_now();
+    n->last_heard = H->host.clock_now();
     n->snr = snr; n->rssi = rssi;
     return n;
 }
@@ -655,7 +655,7 @@ static void peers_save(void) {
     snprintf(path, sizeof(path), "%s/peers", s_data);
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     FILE* f = fopen(tmp, "w");
-    if (!f) { H->log("peers save failed: %s", tmp); return; }
+    if (!f) { H->host.log("peers save failed: %s", tmp); return; }
     int written = 0;
     for (int i = 0; i < s_node_count; i++) {
         const Node* n = &s_nodes[i];
@@ -684,7 +684,7 @@ static void peers_save(void) {
     remove(path);
     rename(tmp, path);
     s_peers_dirty = false;
-    H->log("peers saved (%d records)", written);
+    H->host.log("peers saved (%d records)", written);
 }
 
 // Append one evicted node to the data home's archive (same record shape as
@@ -781,7 +781,7 @@ static void peers_load(void) {
         }
     }
     fclose(f);
-    if (loaded) H->log("peers loaded (%d records)", loaded);
+    if (loaded) H->host.log("peers loaded (%d records)", loaded);
 }
 
 // ── PKI keypair persistence (pki.bin: 32B public + 32B private) ──────────────
@@ -805,7 +805,7 @@ static void pki_save_to(const char* dir) {
     char path[160];
     snprintf(path, sizeof(path), "%s/pki.bin", dir);
     FILE* f = fopen(path, "w");
-    if (!f) { H->log("identity save failed: %s", path); return; }
+    if (!f) { H->host.log("identity save failed: %s", path); return; }
     fwrite(S.pki.public_key, 1, 32, f);
     fwrite(S.pki.private_key, 1, 32, f);
     fclose(f);
@@ -837,14 +837,14 @@ static bool tx_enqueue(const uint8_t* frame, size_t len, uint32_t delay_ms) {
         if (!s_txq[i].used) {
             memcpy(s_txq[i].frame, frame, len);
             s_txq[i].len   = (uint16_t)len;
-            s_txq[i].due_ms = H->millis32() + delay_ms;
+            s_txq[i].due_ms = H->host.millis32() + delay_ms;
             s_txq[i].used  = true;
             return true;
         }
     }
     // Silent drops here cost a debug cycle (a nodeinfo request vanished with
     // no trace) — every drop names itself now.
-    H->log("TX QUEUE FULL — frame dropped (%u bytes)", (unsigned)len);
+    H->host.log("TX QUEUE FULL — frame dropped (%u bytes)", (unsigned)len);
     return false;
 }
 
@@ -892,7 +892,7 @@ static void queue_ack(const MeshRxResult* r) {
                       CFG.hop_limit, false, r->packet.id);
     }
     if (n > 0 && tx_enqueue(frame, n, meshTxDelayMs((MeshModemPreset)CFG.preset))) {
-        H->log("ack -> !%08x for id %08x",
+        H->host.log("ack -> !%08x for id %08x",
                (unsigned)r->packet.from, (unsigned)r->packet.id);
     }
 }
@@ -950,7 +950,7 @@ static void queue_position(void) {
     }
     uint8_t pos_buf[32];
     size_t pos_len = meshEncodePosition(pos_buf, sizeof(pos_buf),
-                                        lat_i, lon_i, H->clock_now(),
+                                        lat_i, lon_i, H->host.clock_now(),
                                         prec < 32 ? prec : 0);
     if (pos_len == 0) return;
     uint8_t frame[256];
@@ -958,7 +958,7 @@ static void queue_position(void) {
                          pos_buf, pos_len, false, CFG.ok_to_mqtt != 0,
                          frame, CFG.hop_limit);
     if (n > 0 && tx_enqueue(frame, n, meshTxDelayMs((MeshModemPreset)CFG.preset)))
-        H->log("position broadcast queued");
+        H->host.log("position broadcast queued");
 }
 
 // Send our NodeInfo to `dest` — the official key-bootstrap exchange. NodeInfo
@@ -975,7 +975,7 @@ static void queue_nodeinfo_to(uint32_t dest, bool want_response) {
                                  S.pki.public_key, 32, CFG.hop_limit,
                                  want_response);
     if (n > 0 && tx_enqueue(frame, n, meshTxDelayMs((MeshModemPreset)CFG.preset))) {
-        H->log("nodeinfo -> !%08x queued (%u bytes%s)", (unsigned)dest,
+        H->host.log("nodeinfo -> !%08x queued (%u bytes%s)", (unsigned)dest,
                (unsigned)n, want_response ? ", response requested" : "");
     }
 }
@@ -988,9 +988,9 @@ static void queue_nodeinfo(void) {
 // request). Returns false when inside the per-node gap.
 static bool nodeinfo_tx_allowed(uint32_t num) {
     Node* n = node_touch(num, 0, 0);
-    uint32_t now = H->millis32();
+    uint32_t now = H->host.millis32();
     if (n->last_ni_tx_ms && (now - n->last_ni_tx_ms) < NODEINFO_TX_GAP_MS) {
-        H->log("nodeinfo tx to !%08x rate-limited (%us left)",
+        H->host.log("nodeinfo tx to !%08x rate-limited (%us left)",
                (unsigned)num,
                (unsigned)((NODEINFO_TX_GAP_MS - (now - n->last_ni_tx_ms)) / 1000));
         return false;
@@ -1015,7 +1015,7 @@ static void txq_cancel_relay(uint32_t from, uint32_t id) {
         const MeshPacketHeader* h = (const MeshPacketHeader*)s_txq[i].frame;
         if (h->from == from && h->id == id) {
             s_txq[i].used = false;
-            H->log("relay id %08x cancelled — overheard another node's", (unsigned)id);
+            H->host.log("relay id %08x cancelled — overheard another node's", (unsigned)id);
             return;
         }
     }
@@ -1033,7 +1033,7 @@ static void queue_rebroadcast(const uint8_t* raw, int len,
     uint32_t delay = meshRebroadcastDelayMs((MeshModemPreset)CFG.preset,
                                             (MeshRole)CFG.role, snr);
     if (tx_enqueue(frame, (size_t)len, delay)) {
-        H->log("relay id %08x from !%08x hop %u->%u in %ums",
+        H->host.log("relay id %08x from !%08x hop %u->%u in %ums",
                (unsigned)p->id, (unsigned)p->from,
                (unsigned)p->hop_limit, (unsigned)(p->hop_limit - 1),
                (unsigned)delay);
@@ -1047,7 +1047,7 @@ static void on_rx(const uint8_t* raw, int len, float rssi, float snr) {
     // All three work on the 16-byte header alone, BEFORE any decrypt.
     MeshRxPacket hdr;
     if (!meshParsePacket(raw, (size_t)len, &hdr)) {
-        H->log("rx DROP short frame len=%d", len);
+        H->host.log("rx DROP short frame len=%d", len);
         return;
     }
     if (hdr.from == S.node_num) return;      // our own packet relayed back
@@ -1078,20 +1078,20 @@ static void on_rx(const uint8_t* raw, int len, float rssi, float snr) {
         if (dup) return;                     // already diagnosed first time
         // Diagnose the drop — a silent drop here cost a debug cycle once.
         if (meshIsPkiCandidate(&hdr, S.node_num)) {
-            H->log("rx DROP pki-dm from !%08x id %08x len %u: no key for sender (or auth fail)",
+            H->host.log("rx DROP pki-dm from !%08x id %08x len %u: no key for sender (or auth fail)",
                    (unsigned)hdr.from, (unsigned)hdr.id, (unsigned)hdr.payload_len);
             // Official key bootstrap: our NodeInfo unicast with want_response —
             // the peer answers with its NodeInfo (channel-encrypted, key
             // attached) and the next DM decrypts.
             if (nodeinfo_tx_allowed(hdr.from)) queue_nodeinfo_to(hdr.from, true);
         } else {
-            H->log("rx DROP from !%08x to %08x hash %02x len %u: no channel match/decode",
+            H->host.log("rx DROP from !%08x to %08x hash %02x len %u: no channel match/decode",
                    (unsigned)hdr.from, (unsigned)hdr.to, (unsigned)hdr.channel_hash,
                    (unsigned)hdr.payload_len);
         }
         return;
     }
-    H->log("rx %s from !%08x port %u len %u hops %u/%u",
+    H->host.log("rx %s from !%08x port %u len %u hops %u/%u",
            r.is_pki ? "pki-dm" : "ch", (unsigned)r.packet.from,
            (unsigned)r.data.portnum, (unsigned)r.data.payload_len,
            (unsigned)r.packet.hop_limit, (unsigned)r.packet.hop_start);
@@ -1100,7 +1100,7 @@ static void on_rx(const uint8_t* raw, int len, float rssi, float snr) {
         // Retransmission. Re-ack (our previous ack may be the thing that got
         // lost — that is why they resent) but never store/notify twice.
         if (r.packet.want_ack && (r.is_pki || to_us)) queue_ack(&r);
-        H->log("rx dup id %08x — suppressed", (unsigned)r.packet.id);
+        H->host.log("rx dup id %08x — suppressed", (unsigned)r.packet.id);
         return;
     }
 
@@ -1120,7 +1120,7 @@ static void on_rx(const uint8_t* raw, int len, float rssi, float snr) {
         size_t tl = r.data.payload_len < sizeof(text) - 1 ? r.data.payload_len : sizeof(text) - 1;
         memcpy(text, r.data.payload, tl);
         text[tl] = 0;
-        uint32_t ts = H->clock_now();
+        uint32_t ts = H->host.clock_now();
         char nbuf[192];
         if (r.is_pki || r.packet.to == S.node_num) {
             // Direct message to us: always alerts + lands in the bell log
@@ -1128,7 +1128,7 @@ static void on_rx(const uint8_t* raw, int len, float rssi, float snr) {
             H->store_dm_msg(from, from, text, ts, snr, rssi, hops, direct);
             H->unread_bump_dm(from);
             snprintf(nbuf, sizeof(nbuf), "From %s: %s", from, text);
-            H->notify_post(nbuf);
+            H->host.notify_post(nbuf);
         } else {
             const char* ch = S.channels.effectiveName(
                 r.channel_idx >= 0 ? (uint8_t)r.channel_idx : 0);
@@ -1139,7 +1139,7 @@ static void on_rx(const uint8_t* raw, int len, float rssi, float snr) {
                 (nmode == NOTIFY_MENTION && (contains_mention(text, CFG.long_name) ||
                                              contains_mention(text, CFG.short_name)))) {
                 snprintf(nbuf, sizeof(nbuf), "#%s %s: %s", ch, from, text);
-                H->notify_post(nbuf);
+                H->host.notify_post(nbuf);
             }
         }
         break;
@@ -1155,7 +1155,7 @@ static void on_rx(const uint8_t* raw, int len, float rssi, float snr) {
             // processRx's meshLearnNodeKey stored the key if it was 32 bytes;
             // report what actually arrived — DMs both ways hinge on it.
             bool have_key = S.node_keys.getKey(r.packet.from) != nullptr;
-            H->log("nodeinfo !%08x id='%s' long='%s' short='%s' hw=%u key=%uB -> key %s",
+            H->host.log("nodeinfo !%08x id='%s' long='%s' short='%s' hw=%u key=%uB -> key %s",
                    (unsigned)r.packet.from, u.id, u.long_name, u.short_name,
                    (unsigned)u.hw_model, (unsigned)u.public_key_len,
                    have_key ? "KNOWN" : "MISSING");
@@ -1165,19 +1165,19 @@ static void on_rx(const uint8_t* raw, int len, float rssi, float snr) {
             if (r.data.want_response && nodeinfo_tx_allowed(r.packet.from))
                 queue_nodeinfo_to(r.packet.from, false);
         } else {
-            H->log("nodeinfo !%08x: USER DECODE FAILED len=%u",
+            H->host.log("nodeinfo !%08x: USER DECODE FAILED len=%u",
                    (unsigned)r.packet.from, (unsigned)r.data.payload_len);
         }
         break;
     }
     case PORT_ROUTING:
         // ACK/NAK for one of our packets (request_id = which).
-        H->log("routing from !%08x acks id %08x",
+        H->host.log("routing from !%08x acks id %08x",
                (unsigned)r.packet.from, (unsigned)r.data.request_id);
         if (s_pdm.active && r.data.request_id == s_pdm.id) {
             s_pdm.active = false;
             s_pdm.state  = 2;   // delivered — the chat app polls dm_status
-            H->log("dm id %08x DELIVERED", (unsigned)s_pdm.id);
+            H->host.log("dm id %08x DELIVERED", (unsigned)s_pdm.id);
         }
         break;
     case PORT_POSITION: {
@@ -1186,10 +1186,10 @@ static void on_rx(const uint8_t* raw, int len, float rssi, float snr) {
             (pos.latitude_i != 0 || pos.longitude_i != 0)) {
             n->lat_i    = pos.latitude_i;
             n->lon_i    = pos.longitude_i;
-            n->pos_time = H->clock_now();   // our clock, not the sender's claim
+            n->pos_time = H->host.clock_now();   // our clock, not the sender's claim
             n->pos_prec = (uint8_t)(pos.precision_bits < 32 ? pos.precision_bits : 0);
             s_peers_dirty = true;           // Map reads positions from the peers file
-            H->log("position !%08x %d.%07d %d.%07d",
+            H->host.log("position !%08x %d.%07d %d.%07d",
                    (unsigned)r.packet.from,
                    (int)(pos.latitude_i / 10000000), (int)(pos.latitude_i % 10000000 < 0 ? -(pos.latitude_i % 10000000) : pos.latitude_i % 10000000),
                    (int)(pos.longitude_i / 10000000), (int)(pos.longitude_i % 10000000 < 0 ? -(pos.longitude_i % 10000000) : pos.longitude_i % 10000000));
@@ -1204,17 +1204,18 @@ static void on_rx(const uint8_t* raw, int len, float rssi, float snr) {
 
 // ── LoraProtoOps ─────────────────────────────────────────────────────────────
 
-static bool mt_init(const MeshHostApi* host, const char* proto_dir) {
-    if (!host || host->abi != LORA_PROTO_ABI_VERSION) return false;
+static bool mt_init(const void* host_raw, const char* proto_dir) {
+    const LoraHostApi* host = (const LoraHostApi*)host_raw;
+    if (!host || host->host.abi < 4) return false;
     H = host;
     strncpy(s_dir, proto_dir ? proto_dir : "", sizeof(s_dir) - 1);
     s_dir[sizeof(s_dir) - 1] = 0;
-    // Data home on the chosen mesh storage; fall back to the install dir if
-    // the host gave none (never expected — belt for older hosts).
-    const char* dd = (H->data_dir) ? H->data_dir() : nullptr;
+    // Data home on the chosen mesh storage; the install dir when data_dir is
+    // NULL or returns an empty string.
+    const char* dd = (H->host.data_dir) ? H->host.data_dir() : nullptr;
     strncpy(s_data, (dd && dd[0]) ? dd : s_dir, sizeof(s_data) - 1);
     s_data[sizeof(s_data) - 1] = 0;
-    H->log("data home: %s", s_data);
+    H->host.log("data home: %s", s_data);
 
     // Vendor code (packet ids, CSMA slots) uses rand(); seed it from the TRNG.
     srand((unsigned)rand_u32());
@@ -1237,16 +1238,16 @@ static bool mt_init(const MeshHostApi* host, const char* proto_dir) {
         // Heal the missing copy (the MeshCore identity rule).
         if (from_install && !file_present(s_data, "pki.bin")) {
             pki_save_to(s_data);
-            H->log("identity copied to data home");
+            H->host.log("identity copied to data home");
         } else if (from_data) {
             pki_save_to(s_dir);
-            H->log("identity restored from data home (reflash survived)");
+            H->host.log("identity restored from data home (reflash survived)");
         }
     } else {
-        if (!S.pki.generate()) { H->log("keypair generation failed"); return false; }
+        if (!S.pki.generate()) { H->host.log("keypair generation failed"); return false; }
         pki_save_to(s_dir);
         pki_save_to(s_data);
-        H->log("new PKI keypair generated + saved (both locations)");
+        H->host.log("new PKI keypair generated + saved (both locations)");
     }
     uint8_t digest[32];
     mesh_sha256(S.pki.public_key, 32, digest);
@@ -1263,7 +1264,7 @@ static bool mt_init(const MeshHostApi* host, const char* proto_dir) {
     s_tx_inflight = false;
     peers_load();   // file is the peer database; this primes the RAM cache + keys
 
-    H->log("mtlite init: node !%08x region %s preset %s name '%s'",
+    H->host.log("mtlite init: node !%08x region %s preset %s name '%s'",
            (unsigned)S.node_num,
            meshGetRegion((MeshRegion)CFG.region)->name,
            meshPresetName((MeshModemPreset)CFG.preset), CFG.long_name);
@@ -1281,7 +1282,7 @@ static MeshRadioConfig effective_radio_config(void) {
 static bool mt_start(void) {
     MeshRadioConfig rc = effective_radio_config();
     if (CFG.freq_override > 0.0f)
-        H->log("frequency OVERRIDE active: %.3f MHz", rc.frequency_mhz);
+        H->host.log("frequency OVERRIDE active: %.3f MHz", rc.frequency_mhz);
     // Board reality on top of the region limit: our PA path tops out at
     // 22 dBm radiated; the HAL maps radiated->chip per board.
     int8_t pwr = rc.tx_power_dbm;
@@ -1290,19 +1291,19 @@ static bool mt_start(void) {
                          rc.spreading_factor, rc.coding_rate,
                          pwr, /*crc*/ true,
                          rc.sync_word, rc.preamble_length)) {
-        H->log("radio config failed");
+        H->host.log("radio config failed");
         return false;
     }
     if (!H->radio_start_receive()) {
-        H->log("start_receive failed");
+        H->host.log("start_receive failed");
         return false;
     }
-    H->log("radio up: %.3f MHz bw %.0f sf %d cr 4/%d sync 0x%02X pre %u tx %d",
+    H->host.log("radio up: %.3f MHz bw %.0f sf %d cr 4/%d sync 0x%02X pre %u tx %d",
            rc.frequency_mhz, rc.bandwidth_khz, (int)rc.spreading_factor,
            (int)rc.coding_rate, (unsigned)rc.sync_word,
            (unsigned)rc.preamble_length, (int)pwr);
-    s_next_nodeinfo_ms = H->millis32() + NODEINFO_FIRST_MS;
-    s_next_pos_ms      = H->millis32() + POSITION_FIRST_MS;
+    s_next_nodeinfo_ms = H->host.millis32() + NODEINFO_FIRST_MS;
+    s_next_pos_ms      = H->host.millis32() + POSITION_FIRST_MS;
     return true;
 }
 
@@ -1321,7 +1322,7 @@ static void mt_loop(void) {
     }
 
     if (!s_tx_inflight) {
-        uint32_t now = H->millis32();
+        uint32_t now = H->host.millis32();
         for (int i = 0; i < TXQ; i++) {
             if (s_txq[i].used && (int32_t)(now - s_txq[i].due_ms) >= 0) {
                 if (H->radio_start_send(s_txq[i].frame, s_txq[i].len)) {
@@ -1337,7 +1338,7 @@ static void mt_loop(void) {
         }
     }
 
-    uint32_t now = H->millis32();
+    uint32_t now = H->host.millis32();
     if (s_next_nodeinfo_ms && (int32_t)(now - s_next_nodeinfo_ms) >= 0) {
         queue_nodeinfo();
         s_next_nodeinfo_ms = now + (uint32_t)CFG.nodeinfo_mins * 60000u;
@@ -1354,12 +1355,12 @@ static void mt_loop(void) {
             s_pdm.next_ms = now + DM_RETRY_MS * 2;
             if (tx_enqueue(s_pdm.frame, s_pdm.len,
                            meshTxDelayMs((MeshModemPreset)CFG.preset)))
-                H->log("dm id %08x retry (%u left)",
+                H->host.log("dm id %08x retry (%u left)",
                        (unsigned)s_pdm.id, (unsigned)s_pdm.attempts_left);
         } else {
             s_pdm.active = false;
             s_pdm.state  = 3;   // failed — no ack after the full ladder
-            H->log("dm id %08x FAILED (no ack)", (unsigned)s_pdm.id);
+            H->host.log("dm id %08x FAILED (no ack)", (unsigned)s_pdm.id);
         }
     }
 
@@ -1383,26 +1384,26 @@ static void mt_stop(void) {
 static bool mt_send_channel_text(const char* channel, const char* text) {
     if (!channel || !text || !text[0]) return false;
     int idx = channel_idx_by_name(channel);
-    if (idx < 0) { H->log("send: no channel '%s'", channel); return false; }
+    if (idx < 0) { H->host.log("send: no channel '%s'", channel); return false; }
     uint8_t frame[256];
     size_t n = S.buildTextTx((uint8_t)idx, MESH_ADDR_BROADCAST, text, false,
                              CFG.ok_to_mqtt != 0, frame, CFG.hop_limit);
     if (n == 0) return false;
     if (!tx_enqueue(frame, n, meshTxDelayMs((MeshModemPreset)CFG.preset))) {
-        H->log("tx queue full — channel text dropped");
+        H->host.log("tx queue full — channel text dropped");
         return false;
     }
     // Own echo into the shared store (we never hear our own frame).
     H->store_channel_msg(S.channels.effectiveName((uint8_t)idx), idx,
-                         CFG.long_name, text, H->clock_now(), 0, 0, 0, true);
+                         CFG.long_name, text, H->host.clock_now(), 0, 0, 0, true);
     return true;
 }
 
 static bool mt_send_text(const char* peer, const char* text) {
     if (!peer || !text || !text[0]) return false;
     uint32_t to;
-    if (!node_by_name(peer, &to)) { H->log("dm: peer '%s' not in NodeDB", peer); return false; }
-    H->log("dm: '%s' -> !%08x key=%s", peer, (unsigned)to,
+    if (!node_by_name(peer, &to)) { H->host.log("dm: peer '%s' not in NodeDB", peer); return false; }
+    H->host.log("dm: '%s' -> !%08x key=%s", peer, (unsigned)to,
            S.node_keys.getKey(to) ? "known" : "MISSING");
     uint8_t frame[256];
     uint32_t pkt_id = 0;
@@ -1411,12 +1412,12 @@ static bool mt_send_text(const char* peer, const char* text) {
                            /*want_ack*/ true, frame, rand_u32,
                            CFG.hop_limit, /*request_id*/ 0, &pkt_id);
     if (n == 0) {
-        H->log("dm to %s: no key yet — requesting their nodeinfo, retry shortly", peer);
+        H->host.log("dm to %s: no key yet — requesting their nodeinfo, retry shortly", peer);
         if (nodeinfo_tx_allowed(to)) queue_nodeinfo_to(to, true);
         return false;
     }
     if (!tx_enqueue(frame, n, meshTxDelayMs((MeshModemPreset)CFG.preset))) {
-        H->log("tx queue full — DM dropped");
+        H->host.log("tx queue full — DM dropped");
         return false;
     }
     // Arm the retry ladder for this frame (replaces any earlier pending one).
@@ -1425,10 +1426,10 @@ static bool mt_send_text(const char* peer, const char* text) {
     s_pdm.id            = pkt_id;
     s_pdm.to            = to;
     s_pdm.attempts_left = DM_ATTEMPTS - 1;
-    s_pdm.next_ms       = H->millis32() + DM_RETRY_MS;
+    s_pdm.next_ms       = H->host.millis32() + DM_RETRY_MS;
     s_pdm.state         = 1;
     s_pdm.active        = true;
-    H->store_dm_msg(peer, CFG.long_name, text, H->clock_now(), 0, 0, 0, true);
+    H->store_dm_msg(peer, CFG.long_name, text, H->host.clock_now(), 0, 0, 0, true);
     return true;
 }
 
@@ -1462,7 +1463,7 @@ static int mt_get_config(const char* key, char* out, int out_sz) {
         for (int i = 0; i < s_node_count; i++)
             if (s_nodes[i].num == num) { nd = &s_nodes[i]; break; }
         if (!nd) return 0;
-        uint32_t now = H->clock_now();
+        uint32_t now = H->host.clock_now();
         int w = snprintf(out, out_sz,
             "id: !%08x\nname: %s\nshort: %s\nDM key: %s\nheard: %us ago\n",
             (unsigned)num,
@@ -1566,7 +1567,7 @@ static int mt_get_config(const char* key, char* out, int out_sz) {
     else if (!strcmp(key, "channel_url")) {
         uint8_t pb[512];
         size_t pblen = channel_set_encode(pb, sizeof(pb));
-        if (pblen == 0) { H->log("channel_url: encode failed"); return 0; }
+        if (pblen == 0) { H->host.log("channel_url: encode failed"); return 0; }
         char b64[700];
         b64url_encode(pb, (int)pblen, b64, (int)sizeof(b64));
         n = snprintf(out, out_sz, "https://meshtastic.org/e/#%s", b64);
@@ -1588,10 +1589,10 @@ static bool mt_set_config(const char* key, const char* val) {
         // auto-requesting every stranger heard would be mesh spam.
         uint32_t to;
         if (!node_by_name(val, &to)) {
-            H->log("request_nodeinfo: '%s' not resolvable", val);
+            H->host.log("request_nodeinfo: '%s' not resolvable", val);
             return false;
         }
-        H->log("request_nodeinfo: user tap for !%08x", (unsigned)to);
+        H->host.log("request_nodeinfo: user tap for !%08x", (unsigned)to);
         if (!nodeinfo_tx_allowed(to)) return false;   // per-node 30s rate limit (logs)
         queue_nodeinfo_to(to, true);
         return true;
@@ -1600,7 +1601,7 @@ static bool mt_set_config(const char* key, const char* val) {
         // My-node action: announce ourselves now (name + public key), the
         // MeshCore advert equivalent.
         queue_nodeinfo();
-        H->log("nodeinfo broadcast: user tap");
+        H->host.log("nodeinfo broadcast: user tap");
         return true;
     }
     if (!strcmp(key, "set_private_key")) {
@@ -1610,14 +1611,14 @@ static bool mt_set_config(const char* key, const char* val) {
         // regenerate_identity: active after reboot.
         uint8_t prv[32];
         if (strlen(val) != 64 || hex_decode(val, prv, 32) != 32) {
-            H->log("set_private_key: need 64 hex chars");
+            H->host.log("set_private_key: need 64 hex chars");
             return false;
         }
         prv[0] &= 248; prv[31] &= 127; prv[31] |= 64;
         uint8_t pub[32];
         static const uint8_t BASE[32] = { 9 };
         if (!mesh_x25519_dh(prv, BASE, pub)) {
-            H->log("set_private_key: derivation failed");
+            H->host.log("set_private_key: derivation failed");
             return false;
         }
         MeshPkiIdentity fresh;
@@ -1630,7 +1631,7 @@ static bool mt_set_config(const char* key, const char* val) {
         pki_save_to(s_dir);
         pki_save_to(s_data);
         S.pki = keep;
-        H->log("private key imported (on disk; active after reboot)");
+        H->host.log("private key imported (on disk; active after reboot)");
         return true;
     }
     if (!strcmp(key, "regenerate_identity")) {
@@ -1639,20 +1640,20 @@ static bool mt_set_config(const char* key, const char* val) {
         // live swap would broadcast the new key under the old address.
         MeshPkiIdentity fresh;
         fresh.init();
-        if (!fresh.generate()) { H->log("regenerate: keypair generation failed"); return false; }
+        if (!fresh.generate()) { H->host.log("regenerate: keypair generation failed"); return false; }
         MeshPkiIdentity keep = S.pki;
         S.pki = fresh;
         pki_save_to(s_dir);
         pki_save_to(s_data);
         S.pki = keep;
-        H->log("identity regenerated (on disk; active after reboot)");
+        H->host.log("identity regenerated (on disk; active after reboot)");
         return true;
     }
     // Per-channel notify mode: its own file (<s_data>/notify), not the cfg
     // chain below — same audit-log rule as every accepted config write.
     if (!strncmp(key, "notify_ch:", 10)) {
         if (!notify_mode_set(key + 10, atoi(val))) return false;
-        H->log("config saved: %s=%s", key, val);
+        H->host.log("config saved: %s=%s", key, val);
         return true;
     }
     // Channel management. Applies LIVE (channels never touch radio params:
@@ -1670,7 +1671,7 @@ static bool mt_set_config(const char* key, const char* val) {
         frag = frag ? frag + 1 : val;
         uint8_t pb[512];
         int pblen = b64_decode(frag, pb, (int)sizeof(pb));
-        if (pblen <= 0) { H->log("channel_url: bad base64"); return false; }
+        if (pblen <= 0) { H->host.log("channel_url: bad base64"); return false; }
         return channel_set_import(pb, (size_t)pblen);
     }
     if (!strcmp(key, "channel_add")) {
@@ -1684,27 +1685,27 @@ static bool mt_set_config(const char* key, const char* val) {
         if (strchr(name, '\n')) return false;
         if (tab && tab[1]) {
             psk_len = b64_decode(tab + 1, psk, (int)sizeof(psk));
-            if (psk_len < 0 || psk_len > 32) { H->log("channel_add: bad psk base64"); return false; }
+            if (psk_len < 0 || psk_len > 32) { H->host.log("channel_add: bad psk base64"); return false; }
         }
-        if (S.channels.count >= MESH_MAX_CHANNELS) { H->log("channel_add: table full (8)"); return false; }
-        if (channel_idx_by_name(name) >= 0) { H->log("channel_add: '%s' exists", name); return false; }
+        if (S.channels.count >= MESH_MAX_CHANNELS) { H->host.log("channel_add: table full (8)"); return false; }
+        if (channel_idx_by_name(name) >= 0) { H->host.log("channel_add: '%s' exists", name); return false; }
         int idx = S.channels.addChannel(name, psk, (uint8_t)psk_len, S.channels.count == 0);
         if (idx < 0) return false;
         channels_save();
-        H->log("channel added '%s' idx %d hash %02x", name, idx,
+        H->host.log("channel added '%s' idx %d hash %02x", name, idx,
                (unsigned)S.channels.channels[idx].hash);
         return true;
     }
     if (!strcmp(key, "channel_del")) {
         int idx = channel_idx_by_name(val);
         if (idx < 0) return false;
-        if (idx == 0) { H->log("channel_del: primary is not deletable"); return false; }
+        if (idx == 0) { H->host.log("channel_del: primary is not deletable"); return false; }
         ChanRow rows[MESH_MAX_CHANNELS];
         int n;
         channels_snapshot(rows, &n);
         for (int i = idx; i < n - 1; i++) rows[i] = rows[i + 1];
         channels_rebuild(rows, n - 1);
-        H->log("channel deleted '%s'", val);
+        H->host.log("channel deleted '%s'", val);
         return true;
     }
     if (!strcmp(key, "channel_psk")) {
@@ -1716,7 +1717,7 @@ static bool mt_set_config(const char* key, const char* val) {
         memcpy(name, val, nl); name[nl] = 0;
         uint8_t psk[34];
         int psk_len = tab[1] ? b64_decode(tab + 1, psk, (int)sizeof(psk)) : 0;
-        if (psk_len < 0 || psk_len > 32) { H->log("channel_psk: bad psk base64"); return false; }
+        if (psk_len < 0 || psk_len > 32) { H->host.log("channel_psk: bad psk base64"); return false; }
         int idx = channel_idx_by_name(name);
         if (idx < 0) return false;
         ChanRow rows[MESH_MAX_CHANNELS];
@@ -1725,7 +1726,7 @@ static bool mt_set_config(const char* key, const char* val) {
         memcpy(rows[idx].psk, psk, sizeof(rows[idx].psk));
         rows[idx].psk_len = (uint8_t)psk_len;
         channels_rebuild(rows, n);
-        H->log("channel '%s' psk changed (%dB) hash %02x", name, psk_len,
+        H->host.log("channel '%s' psk changed (%dB) hash %02x", name, psk_len,
                (unsigned)S.channels.channels[idx].hash);
         return true;
     }
@@ -1757,12 +1758,12 @@ static bool mt_set_config(const char* key, const char* val) {
     cfg_save();
     // Audit trail: a region once changed with no record of who or when —
     // every accepted config write names itself now.
-    H->log("config saved: %s=%s", key, val);
+    H->host.log("config saved: %s=%s", key, val);
     // Radio parameters apply on the next boot (the settings app says so).
     return true;
 }
 
-// ── Protocol-registered Lua bindings (ABI v2) ────────────────────────────────
+// ── Protocol-registered Lua bindings ─────────────────────────────────────────
 // Registered into every fresh lua_State by mt_lua_open. The functions live in
 // module text: they die with the PROTOCOL, never with Lua — a teardown drops the
 // whole state and the next bring-up re-registers. First surface: the DM
@@ -1806,17 +1807,24 @@ static void mt_lua_open(void* L_raw) {
     lua_setglobal(L, "_mtlite_dm_status");
     lua_pushcfunction(L, lua_mt_store_summaries);
     lua_setglobal(L, "_store_summaries");
-    H->log("lua bindings registered (_mtlite_dm_status, _store_summaries)");
+    H->host.log("lua bindings registered (_mtlite_dm_status, _store_summaries)");
 }
 
 extern "C" const LoraProtoOps loraproto_ops = {
-    LORA_PROTO_ABI_VERSION,
-    "mtlite",
-    "MTLite",
-    mt_init,
-    mt_start,
-    mt_loop,
-    mt_stop,
+    {
+        LORA_PROTO_ABI_VERSION,
+        "mtlite",
+        "MTLite",
+        nullptr,      // needs: depends on no other protocol
+        mt_init,
+        mt_start,
+        mt_loop,
+        mt_stop,
+        mt_flush,     // peers write-behind lands on file; cfg/pki persist at write time
+        mt_lua_open,  // protocol-registered Lua bindings
+        nullptr,      // lua_close: nothing holds a lua_State reference
+        nullptr,      // lua_tick: no push events — apps poll the store
+    },
     mt_send_channel_text,
     mt_send_text,
     mt_get_peers,
@@ -1824,8 +1832,4 @@ extern "C" const LoraProtoOps loraproto_ops = {
     mt_set_config,
     nullptr,   // prepare_sleep: none needed — polled model, DIO1 wake is chip-level
     nullptr,   // note_wake
-    mt_flush,  // peers write-behind lands on file; cfg/pki persist at write time
-    mt_lua_open,  // v2: protocol-registered Lua bindings
-    nullptr,      // lua_close: nothing holds a lua_State reference
-    nullptr,      // lua_tick: no push events yet — apps poll the store
 };

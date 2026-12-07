@@ -1,12 +1,14 @@
--- Settings/Wifi — WiFi-specific settings (the WiFi half of the retired
--- Wireless app, unchanged mechanics): on/off, saved multi-network creds with
--- Connect/Forget, scan + join. BLE lives in Settings > BLE now.
+-- Settings/Wifi — the WiFi protocol slot and the WiFi settings: the slot
+-- picker ("station" joins networks, "none" turns WiFi off), saved
+-- multi-network creds with Connect/Forget, scan + join, and wired Ethernet on
+-- boards with a port. BLE settings are in Settings > BLE.
 local lvgl  = require("lvgl")
 local apps  = require("lib/apps")
 local nav   = require("lib/nav")
 local theme = require("lib/theme")
+local protopick = require("lib/protopick")
 
-local wifi_avail = type(_wifi_get_enabled) == "function"
+local wifi_avail = protopick.slot("wifi") ~= nil
 
 local root = apps.new_root()
 root:set { w = lvgl.HOR_RES(), h = lvgl.VER_RES(), pad_all = 0, border_width = 0, bg_opa = 0 }
@@ -32,27 +34,42 @@ local scan_timer = nil
 
 if wifi_avail then
 
-local wifi_on = _wifi_get_enabled()
-local btn_wifi = content:Button { w = lvgl.PCT(60), h = 30 }
-local lbl_wifi = btn_wifi:Label { align = lvgl.ALIGN.CENTER }
+-- Heading "-- WiFi protocol --", the rows "station (joins networks)" and
+-- "none (WiFi off)"; a tap switches at once, saves the choice and reports
+-- "WiFi: <id>", "WiFi off" or the refusal in the status line.
+local picker = protopick.section(content, "wifi", {
+    status = status,
+    names = { station = "station (joins networks)" },
+})
 
-local function refresh_wifi_toggle()
-    wifi_on = _wifi_get_enabled()
-    lbl_wifi.text = wifi_on and "ON" or "OFF"
+local function wifi_off()
+    return protopick.active("wifi") == "none"
 end
-refresh_wifi_toggle()
 
-btn_wifi:onClicked(function()
-    _wifi_set_enabled(not wifi_on)
-    refresh_wifi_toggle()
-    status.text = "WiFi: " .. (wifi_on and "ON" or "OFF")
-end)
+-- A join needs the slot to run station. An empty slot, or a station that is
+-- not running, is put on station first (the choice is saved). Returns true,
+-- or false after writing the reason to the status line.
+local function station_up()
+    local rec = protopick.slot("wifi")
+    if rec.active == "station" and rec.running then return true end
+    if rec.active ~= "none" and rec.active ~= "station" then
+        status.text = "WiFi runs " .. rec.active .. ": select station first"
+        return false
+    end
+    local ok, reason = _proto_set("wifi", "station")
+    picker.refresh()
+    if not ok then
+        status.text = "WiFi did not turn on: " .. tostring(reason)
+        return false
+    end
+    return true
+end
 
 -- WiFi status display
 local wifi_status_lbl = content:Label { text = "", w = lvgl.PCT(100), h = 16 }
 
 local function refresh_wifi_status()
-    if not _wifi_get_enabled() then
+    if wifi_off() then
         wifi_status_lbl.text = "Disabled"
         return
     end
@@ -181,9 +198,11 @@ refresh_saved()
 
 connect_btn:onClicked(function()
     if #saved_sel == 0 then return end
-    _wifi_connect_saved(saved_sel)
-    status.text = "Joining " .. saved_sel .. "..."
+    local ssid = saved_sel
     hide_saved_actions()
+    if not station_up() then return end
+    _wifi_connect_saved(ssid)
+    status.text = "Joining " .. ssid .. "..."
 end)
 
 forget_btn:onClicked(function()
@@ -250,9 +269,10 @@ local function show_password_popup(ssid)
         local pass = pass_input.text or ""
         close()
         _wifi_save_creds(ssid, pass)
+        refresh_saved()
+        if not station_up() then return end
         _wifi_connect(ssid, pass)
         status.text = "Joining " .. ssid .. "..."
-        refresh_saved()
     end
 
     join_btn:onevent(lvgl.EVENT.RELEASED, do_join)
@@ -296,23 +316,27 @@ local function show_scan_results(results)
                 show_password_popup(net.ssid)
             else
                 _wifi_save_creds(net.ssid, "")
+                refresh_saved()
+                if not station_up() then return end
                 _wifi_connect(net.ssid, "")
                 status.text = "Joining " .. net.ssid .. "..."
-                refresh_saved()
             end
         end)
     end
 end
 
 scan_btn:onClicked(function()
-    if not _wifi_get_enabled() then
+    if wifi_off() then
         status.text = "Enable WiFi first"
         return
     end
     scan_container:clean()
-    scan_container:Label { text = "Scanning...", w = lvgl.PCT(100), h = 16 }
-    _wifi_scan_start()
     if scan_timer then scan_timer:delete(); scan_timer = nil end
+    if not _wifi_scan_start() then
+        status.text = "Scan did not start: station is not running"
+        return
+    end
+    scan_container:Label { text = "Scanning...", w = lvgl.PCT(100), h = 16 }
     scan_timer = lvgl.Timer { period = 500, cb = function()
         local results = _wifi_scan_results()
         if results then
@@ -322,9 +346,10 @@ scan_btn:onClicked(function()
     end }
 end)
 
--- Periodic WiFi status refresh
+-- Periodic WiFi status and picker row refresh
 apps.add_timer { period = 2000, cb = function()
     refresh_wifi_status()
+    picker.refresh()
 end }
 
 else

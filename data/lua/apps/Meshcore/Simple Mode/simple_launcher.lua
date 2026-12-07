@@ -36,6 +36,7 @@ local utils    = require("lib/utils")
 local sound    = require("lib/sound")
 local fileman  = require("lib/fileman")
 local messages = require("lib/mesh/messages")
+local protopick = require("lib/protopick")
 
 local W, H = lvgl.HOR_RES(), lvgl.VER_RES()
 local TOP = 20                       -- topbar height
@@ -889,8 +890,7 @@ end
 -- off: the normal launcher is put back and built in this same call. The picks
 -- stay saved for the next Start.
 local function meshcore_running()
-    if type(_lora_proto) ~= "function" then return true end
-    return _lora_proto() == "meshcore"
+    return protopick.active("lora") == "meshcore"
 end
 
 local function create_launcher()

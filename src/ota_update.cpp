@@ -62,7 +62,6 @@ typedef esp_partition_mmap_handle_t ota_mmap_handle_t;
 #include "meshpunk_sync.h"       // SLog, sd_spi_take, MESH_LOCK, mesh_task_paused
 #include "usb_manager.h"         // UsbFlashGuard(If), usbdrive_active
 #include "boards/board_pins.h"   // MESHPUNK_BOARD_NAME
-#include "radio/proto_loader.h"
 #include "ota_tag.h"
 
 extern bool sd_mounted;        // main.cpp

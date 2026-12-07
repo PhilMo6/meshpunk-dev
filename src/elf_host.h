@@ -57,16 +57,23 @@ void elf_input_inject(unsigned char key, int pressed);
 void* elf_usb_driver_load(const char* path, const void** out_ops);
 void  elf_usb_driver_unload(void* mod);
 
-// LoRa-protocol module load/unload (segments in the protocol pool; ops
-// struct is the module's exported `loraproto_ops`). See
-// src/radio/proto_loader.cpp.
-void* elf_loraproto_load(const char* path, const void** out_ops);
-void  elf_loraproto_unload(void* mod);
-// BLE-slot protocol modules: same pool/exports, plus unresolved imports fall
-// back to the loaded LoRa protocol elf (coupled protocols link against it at
-// load; the miss under any other LoRa protocol IS the dependency check).
-void* elf_bleproto_load(const char* path, const void** out_ops);
-void  elf_bleproto_unload(void* mod);
+// A protocol module of any slot (src/radio/proto_slot.cpp): segments in the
+// protocol pool, imports from proto_exports[]. `resolve` (may be NULL) is
+// called at most once, at the module's first import that table lacks, with
+// what the module declares, read before it is linked: abi = the first word
+// of its exported table `export_sym` (0 when it exports none), needs = its
+// exported string `proto_needs` (NULL when it exports none; proto_abi.h). It
+// returns the loaded module those imports are linked against, or NULL, which
+// fails the load. tag: console tag without brackets. *out_ops: the module's
+// exported table. Returns the module handle, NULL on any failure (logged).
+typedef void* (*elf_proto_resolve_fn)(const char* needs, uint32_t abi, void* ctx);
+void* elf_proto_load(const char* path, const char* export_sym,
+                     elf_proto_resolve_fn resolve, void* ctx,
+                     const char* tag, const void** out_ops);
+void  elf_proto_unload(void* mod, const char* tag);
+// The address of a symbol a loaded protocol module defines (its exported
+// `proto_pair` string, for example); NULL when it defines none of that name.
+const void* elf_proto_lookup(void* mod, const char* name);
 
 // ---------------------------------------------------------------------------
 // Host functions exported to loaded ELF modules.

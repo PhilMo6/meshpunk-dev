@@ -788,6 +788,42 @@
 //                  microphone whose build takes USB microphones (the
 //                  Heltec's), and `_device_caps().usb_mic` is true on every
 //                  build that takes them. No ELF host_export.
+//                  ALSO this level, protocol slots (radio/proto_slot.h,
+//                  docs/PROTOCOL_ABI.md): every radio has one slot, with a
+//                  saved choice and one running protocol: lora, wifi, ble,
+//                  and cc1101, nrf24, nfc for the three radios of the
+//                  T-Display P4's keyboard. One Lua surface serves them
+//                  all: `_proto_slots()` -> { { slot, label, saved, active,
+//                  running, live, chip }, ... }; `_proto_list(slot)` -> { {
+//                  id, builtin }, ... }; `_proto_set(slot, id [, persist])`
+//                  -> ok [, reason] (a live slot switches at once; the LoRa
+//                  slot switches at a restart, reason "restart to apply");
+//                  `_proto_launch_pause(slot, on)` stops a slot's protocol
+//                  for one module run. They replace `_lora_proto`,
+//                  `_lora_proto_set`, `_lora_proto_list`,
+//                  `_lora_proto_info`, `_ble_proto_get`, `_ble_proto_set`,
+//                  `_ble_proto_list`, `_ble_get_enabled`,
+//                  `_ble_set_enabled`, `_ble_launch_pause`,
+//                  `_wifi_get_enabled` and `_wifi_set_enabled`, which are
+//                  gone (Lua: lib/protopick). WiFi is a slot whose built-in
+//                  protocol "station" joins the saved networks ("none" =
+//                  WiFi off). The settings file keys are `lora_protocol=`,
+//                  `ble_protocol=`, `wifi_protocol=`, `cc1101_protocol=`,
+//                  `nrf24_protocol=` and `nfc_protocol=`. A protocol module
+//                  is `<id>.<slot>proto.elf` (`.rv32.elf` on the T-Display
+//                  P4) in `L:/meshpunk/<slot>_protos/<id>/`; every slot's
+//                  function table and host API start with the shared part
+//                  in radio/proto_abi.h. Slot ABI versions: LoRa 4 and BLE
+//                  2 (modules of the earlier layouts are refused), WiFi 1,
+//                  the keyboard radios 1. Host calls that came with the
+//                  slots: LoRa `radio_chip`, `radio_set_frequency`,
+//                  `radio_standby_rx`; BLE `scan_open`, `scan_close`,
+//                  `scan_start`, `scan_stop`, `scan_read` (the observer
+//                  role is built in); WiFi `up`, `down`, `scan_start`,
+//                  `scan_done`, `scan_read`; the keyboard radios `xfer` and
+//                  their lines (`gdo_read`, `band_set`, `ce_set`,
+//                  `irq_read`). The catalog token `slots` holds on firmware
+//                  that has `_proto_slots`.
 #define MESHPUNK_FW_API 17
 
 // BLE companion protocol identity (reported in the DEVICE_INFO frame — see

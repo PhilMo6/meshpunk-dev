@@ -30,18 +30,30 @@ elf_module_t* elf_load(const void* data, size_t size,
 // on the normal heap). Used by the USB driver loader to place driver
 // segments in the boot-reserved low-PSRAM pool; games use plain elf_load.
 // `seg_free` is remembered and used by elf_unload. NULL fns = default heap.
+// `import` (NULL = none): asked for every import that neither `exports` nor
+// the module itself defines; it returns the address to link, or NULL, which
+// fails the load. `loading` is the module being loaded: its segments are in
+// place and its symbol table is readable, so elf_lookup() on it finds the
+// symbols it defines; its data is not fully relocated yet, so only data that
+// holds no pointers may be read through them. This is how a module that
+// depends on another loaded module (a protocol naming one in its exported
+// `proto_needs` string) is linked against it.
 typedef void* (*elf_alloc_fn)(size_t size, void* ctx);
 typedef void  (*elf_free_fn)(void* ptr, void* ctx);
+typedef void* (*elf_import_fn)(const char* name, elf_module_t* loading, void* ctx);
 elf_module_t* elf_load_ex(const void* data, size_t size,
                           const elf_symbol_t* exports,
                           elf_alloc_fn seg_alloc, elf_free_fn seg_free,
-                          void* seg_ctx);
+                          void* seg_ctx,
+                          elf_import_fn import, void* import_ctx);
 
 // The size in bytes of the block elf_load() allocates for a module's
 // segments, computed from the first `size` bytes of its ELF file (`data`,
 // 4-byte aligned). 0 when those bytes do not hold an ELF header together
 // with the whole program header table it points to, or the table has no
-// PT_LOAD entry.
+// PT_LOAD entry. On the ESP32-P4 the block is larger than the segments'
+// span: the image starts on a cache line boundary inside it and fills whole
+// lines (up to two lines less a byte more than the span).
 uint32_t elf_image_size(const void* data, size_t size);
 
 // Allocate a block the way elf_load() allocates the one for a module's
@@ -60,13 +72,9 @@ void* elf_lookup(elf_module_t* mod, const char* name);
 // Code addresses returned instruction-side (cross-module imports call them).
 void* elf_lookup_remapped(elf_module_t* mod, const char* name);
 // Run the module's C++ static constructors (.ctors reversed + .init_array).
-// Explicit by design — see the definition; stack/BLE-proto loads call it,
+// Explicit by design — see the definition; protocol module loads call it,
 // game modules keep their historical behavior.
 void elf_run_ctors(elf_module_t* mod);
-// Import fallback for dependent modules (a BLE protocol elf importing the
-// loaded radio stack's symbols): consulted after host exports + self miss.
-// Host sets around a dependent load, clears after; NULL disables.
-void elf_set_symbol_fallback(void* (*fn)(const char* name));
 
 // Executable range of the loaded module (instruction-side addresses) — for
 // crash attribution of PCs to a resident driver module.

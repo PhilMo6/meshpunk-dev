@@ -419,8 +419,10 @@ class LR2021: public LRxxxx {
     /*!
       \brief Sets carrier frequency. Allowed values are in range from 150.0 to 960.0 MHz,
       1900 - 2200 MHz and 2400 - 2500 MHz.
-      Will automatically perform image calibration if the frequency changes by
-      more than RADIOLIB_LR2021_CAL_IMG_FREQ_TRIG MHz.
+      Will automatically perform front-end calibration if the frequency lies
+      more than 10 MHz from the frequency the last one was made at (MESHPUNK;
+      upstream: a change of more than RADIOLIB_LR2021_CAL_IMG_FREQ_TRIG MHz
+      from the frequency set last).
       NOTE: When switching between sub-GHz and high-frequency bands, after changing the frequency,
       setOutputPower() must be called in order to set the correct power amplifier!
       \param freq Carrier frequency to be set in MHz.
@@ -431,8 +433,10 @@ class LR2021: public LRxxxx {
     /*!
       \brief Sets carrier frequency. Allowed values are in range from 150.0 to 960.0 MHz,
       1900 - 2200 MHz and 2400 - 2500 MHz.
-      Will automatically perform image calibration if the frequency changes by
-      more than RADIOLIB_LR2021_CAL_IMG_FREQ_TRIG MHz.
+      Will automatically perform front-end calibration if the frequency lies
+      more than 10 MHz from the frequency the last one was made at (MESHPUNK;
+      upstream: a change of more than RADIOLIB_LR2021_CAL_IMG_FREQ_TRIG MHz
+      from the frequency set last).
       NOTE: When switching between sub-GHz and high-frequency bands, after changing the frequency,
       setOutputPower() must be called in order to set the correct power amplifier!
       \param freq Carrier frequency to be set in MHz.
@@ -440,6 +444,17 @@ class LR2021: public LRxxxx {
       \returns \ref status_codes
     */
     int16_t setFrequency(float freq, bool skipCalibration);
+
+    /*!
+      \brief MESHPUNK: setFrequency() with the number of front-end calibration attempts given.
+      A front-end calibration fails while a strong signal saturates the receiver; the attempts
+      are 100 ms apart. The two-argument form makes up to 10.
+      \param freq Carrier frequency to be set in MHz.
+      \param skipCalibration Skip automated image calibration.
+      \param calAttempts Front-end calibration attempts, 1 or more.
+      \returns \ref status_codes
+    */
+    int16_t setFrequency(float freq, bool skipCalibration, int calAttempts);
 
     /*!
       \brief Sets output power. Allowed values are in range from -9 to 22 dBm (sub-GHz PA) or -19 to 12 dBm (high-frequency PA).
@@ -926,6 +941,11 @@ class LR2021: public LRxxxx {
 #endif
     uint8_t gainModeLf = RADIOLIB_LR2021_RX_BOOST_LF;
     uint8_t gainModeHf = RADIOLIB_LR2021_RX_BOOST_HF;
+
+    // MESHPUNK: the 4 MHz grid frequency the last front-end calibration was
+    // made at; 0 (none) after a reset, a sleep without retention, or a
+    // front-end calibration that did not pass.
+    float calFeMHz = 0;
 
     // cached FLRC parameters
     uint16_t bitRateFlrc = 0;

@@ -1,6 +1,7 @@
 # Build the mtlite LoRa-protocol module: mtlite.cpp + vendor/ (meshtastic-lite)
-# compiled as a .loraproto.elf, loaded at boot by src/radio/proto_loader.cpp
-# into the protocol pool.
+# compiled as a .loraproto.elf, loaded at boot by the slot engine
+# (src/radio/proto_slot.cpp, the LoRa slot of src/radio/lora_slot.cpp) into
+# the protocol pool.
 #
 # SDK template notes (same rules as the usbdrv modules):
 #  - no -Wl,-e,main: protocols have no entry point; the loader elf_lookup()s

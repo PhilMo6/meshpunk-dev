@@ -73,8 +73,10 @@ CONFIG_SPIRAM_PRE_CONFIGURE_MEMORY_PROTECTION=n
 # transport, the default once the controller is disabled, is off. The
 # Arduino BLE library builds on the P4 only with ESP_HOSTED_ENABLE_BT_NIMBLE
 # (libraries/arduino_ble/src/BLEDevice.h); the firmware's class for this
-# backend is src/radio/punk_serial_ble.cpp. Peripheral + broadcaster only (the
-# companion is an advertising GATT server), one connection, bonded
+# backend is src/radio/punk_serial_ble.cpp. Peripheral, broadcaster and
+# observer, no central: the companion is an advertising GATT server, and the
+# BLE slot's scan (src/radio/ble_transport.cpp) runs NimBLE's discovery
+# procedure, which the observer role provides. One connection, bonded
 # secure-connections or legacy pairing with the bonds kept in NVS, host
 # memory in PSRAM.
 CONFIG_BT_ENABLED=y
@@ -84,7 +86,7 @@ CONFIG_BT_NIMBLE_TRANSPORT_UART=n
 CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE=y
 CONFIG_ESP_HOSTED_NIMBLE_HCI_VHCI=y
 CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
-CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=y
 CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
 CONFIG_BT_NIMBLE_SECURITY_ENABLE=y
 CONFIG_BT_NIMBLE_SM_LEGACY=y

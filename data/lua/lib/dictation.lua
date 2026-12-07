@@ -31,11 +31,14 @@
   UI-free: the caller's timer, or a background contract's tick, calls tick.
   The microphone session is open only from a recording's start until the
   engine says the capture ended (plugin result "C"), so sounds play the rest
-  of the time. open turns BLE off first, without writing the setting
-  (_ble_set_enabled(false, false)), and close turns it back on: on the Wio
-  L2 the engine and the microphone do not fit in internal RAM beside BLE and
-  WiFi. A firmware teardown with the engine loaded (a game module launch)
-  leaves BLE off until the next boot, as the Snes launcher's borrow does.
+  of the time. open switches the BLE protocol slot to "none" first, without
+  writing the setting (_proto_set("ble", "none", false)), and close switches
+  it back to the protocol it held, again without writing the setting: on the
+  Wio L2 the engine and the microphone do not fit in internal RAM beside BLE
+  and WiFi. A refusal to switch off ends open with its reason; a refusal to
+  switch back is posted as a notification (_notify_post) with its reason.
+  A firmware teardown with the engine loaded (a game module launch) leaves
+  BLE off until the next boot, as the Snes launcher's borrow does.
   open then arms push-to-talk (_mic_ptt_arm): that makes the capture task
   now and keeps it for every recording, and on keyboards makes the mic key
   push-to-talk; the engine loads last. The engine and push-to-talk stay
@@ -45,7 +48,19 @@
   recording in progress.
 ]]
 
+local protopick = require("lib/protopick")
+
 local M = { active = nil }
+
+-- The BLE slot back on the protocol open took it from (ble_id; nil when it
+-- held none), without writing the setting.
+local function ble_give_back(ble_id)
+    if not ble_id then return end
+    local ok, reason = _proto_set("ble", ble_id, false)
+    if not ok then
+        _notify_post("Bluetooth did not come back on (" .. ble_id .. "): " .. tostring(reason))
+    end
+end
 
 -- The recording in progress ends: its sink gets the text or the reason.
 local function finish(d, text, err)
@@ -107,20 +122,22 @@ function M.open(opts)
     local dev = _device_caps()
     if not dev.mic then return nil, "this device has no microphone" end
     if not _fs_stat(opts.model) then return nil, "no model file at " .. opts.model end
-    local ble_borrowed = _ble_get_enabled()
-    if ble_borrowed then _ble_set_enabled(false, false) end
-    local function give_back()
-        if ble_borrowed then _ble_set_enabled(true, false) end
+    local ble_id = protopick.active("ble")
+    if ble_id == "none" then
+        ble_id = nil
+    else
+        local ok, reason = _proto_set("ble", "none", false)
+        if not ok then return nil, "Bluetooth did not turn off: " .. tostring(reason) end
     end
     local aok, aerr = _mic_ptt_arm(true)
     if not aok then
-        give_back()
+        ble_give_back(ble_id)
         return nil, "push-to-talk: " .. tostring(aerr)
     end
     local plug, err = _plugin_load(opts.plugin)
     if not plug then
         _mic_ptt_arm(false)
-        give_back()
+        ble_give_back(ble_id)
         return nil, tostring(err)
     end
     local ic = _input_caps()
@@ -129,7 +146,7 @@ function M.open(opts)
         plug = plug,                   -- the plugin's name: every _plugin_* call takes it
         owner = opts.owner or "speech to text",
         mic_key = ic.mic_key == true,
-        ble_borrowed = ble_borrowed,   -- BLE was on: close turns it back on
+        ble_id = ble_id,               -- the BLE slot's protocol before open; nil = none
         mic_open = false, key_down = false, key_rec = false,
         rec = nil, mic_sink = nil,
     }
@@ -213,7 +230,7 @@ function M.close(d)
     if d.mic_open then _mic_close(); d.mic_open = false end
     _plugin_unload(d.plug)
     _mic_ptt_arm(false)
-    if d.ble_borrowed then _ble_set_enabled(true, false) end
+    ble_give_back(d.ble_id)
     d.state = "closed"
     if M.active == d then M.active = nil end
     finish(d, nil, "the speech engine was closed")

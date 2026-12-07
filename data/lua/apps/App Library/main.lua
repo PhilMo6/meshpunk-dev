@@ -88,9 +88,9 @@ end
 -- device (alternatives with "|"), and per-target file lists `files_<target>`
 -- ("xtensa" = the ESP32-S3 boards, "rv32" = the T-Display P4). The same
 -- rules as lib/downloader's requires_unmet, self-contained here for the same
--- reason as fw_required. Facts: _device_caps() / _input_caps(); firmware
--- without `arch` is an Xtensa build; any other missing fact is false; an
--- unknown token is not met.
+-- reason as fw_required. Facts: _device_caps() / _input_caps(), and `slots`
+-- (the firmware has the _proto_* bindings); firmware without `arch` is an
+-- Xtensa build; any other missing fact is false; an unknown token is not met.
 
 local function device_target()
     local ok, caps = pcall(_device_caps)
@@ -119,6 +119,7 @@ local function device_facts()
         camera    = caps.camera ~= nil,
         gps       = caps.gps == true,
         usb_host  = caps.usb_host == true,
+        slots     = type(_proto_slots) == "function",
     }
     local chip = caps.chip or ((target == "xtensa") and "esp32s3") or nil
     if chip then f[chip] = true end
@@ -146,7 +147,7 @@ local function token_reason(tok)
         trackball = "needs a trackball", sound = "needs audio out",
         i2s = "needs a speaker", battery = "needs a battery",
         mic = "needs a microphone", gps = "needs GPS", usb_host = "needs USB host",
-        camera = "needs a camera",
+        camera = "needs a camera", slots = "needs newer firmware",
     }
     return R[tok] or "needs a newer App Library"
 end
@@ -179,18 +180,52 @@ local function build_missing(entry, inst)
     return inst ~= nil and inst.target ~= t
 end
 
+-- The files this device downloads for an entry: `files` plus
+-- `files_<target>`, minus the files its target cannot run. The rules of
+-- lib/downloader's runs_on and device_files, self-contained here for the
+-- same reason as fw_required: "*.rv32.elf" is RISC-V; "*.app.elf",
+-- "*proto.elf" (a protocol of any slot) and "*.drv.elf" are Xtensa.
+local XTENSA_SUFFIXES = { ".app.elf", "proto.elf", ".drv.elf" }
+
+local function runs_on(target, fname)
+    local n = fname:lower()
+    if n:sub(-9) == ".rv32.elf" then return target == "rv32" end
+    for _, suf in ipairs(XTENSA_SUFFIXES) do
+        if n:sub(-#suf) == suf then return target == "xtensa" end
+    end
+    return true
+end
+
+local function device_files(entry)
+    local target = device_target()
+    local out, seen = {}, {}
+    local function add(list)
+        for _, f in ipairs(list or {}) do
+            if not seen[f] and runs_on(target, f) then
+                seen[f] = true
+                out[#out + 1] = f
+            end
+        end
+    end
+    add(entry.files)
+    add(entry["files_" .. target])
+    return out
+end
+
 -- ── LoRa protocol packages ───────────────────────────────────────────────────
 -- Protocols install to internal flash (recommended: it loads even without
 -- the SD card) or to the card — the user's choice, like apps. The boot loader
 -- searches internal first, then the mounted card; a card-hosted package with
 -- no card at boot is "not installed" = the radio-off floor with a notice.
 -- Truth for "installed" = the package dir on either drive (what
--- _lora_proto_list enumerates), rechecked per render so an install in the
--- same session updates every row. BLE companions ALWAYS land on internal
--- flash: the BLE loader is SD-independent and they are small.
-local PROTO_BASES   = { internal = "L:/meshpunk/lora_protos", sd = "S:/meshpunk/lora_protos" }
-local BLEPROTO_BASE = "L:/meshpunk/ble_protos"
-local PROTO_CAT     = "LoRa Protocols"   -- the pinned browse category
+-- _proto_list("lora") enumerates), rechecked per render so an install in the
+-- same session updates every row. The protocols a package carries for other
+-- slots (the BLE companion) ALWAYS land on internal flash, in
+-- L:/meshpunk/<slot>_protos/<id>/: those slots load from the internal drive
+-- only.
+local PROTO_BASES    = { internal = "L:/meshpunk/lora_protos", sd = "S:/meshpunk/lora_protos" }
+local SLOT_PROTO_TOP = "L:/meshpunk"
+local PROTO_CAT      = "LoRa Protocols"   -- the pinned browse category
 
 -- ── Themes ───────────────────────────────────────────────────────────────────
 -- Folder themes live under these two bases (lib/theme discovers both on every
@@ -223,10 +258,43 @@ local function proto_required(entry)
     return need
 end
 
--- The protocol running this boot (nil when the binding is missing).
+-- The record of one slot ({ slot, label, saved, active, running, live,
+-- chip }), or nil when the device has no such slot. Firmware with
+-- _proto_slots gives the record. Firmware without it has the LoRa slot when
+-- it has _lora_proto() (-> active, saved) and the BLE slot when it has
+-- _ble_proto_get() (-> saved, active, running).
+local function slot_record(name)
+    if type(_proto_slots) == "function" then
+        for _, r in ipairs(_proto_slots()) do
+            if r.slot == name then return r end
+        end
+        return nil
+    end
+    if name == "lora" and type(_lora_proto) == "function" then
+        local active, saved = _lora_proto()
+        return { slot = "lora", label = "LoRa", saved = saved, active = active,
+                 running = active ~= "none", live = false, chip = true }
+    end
+    if name == "ble" and type(_ble_proto_get) == "function" then
+        local saved, active, running = _ble_proto_get()
+        return { slot = "ble", label = "BLE", saved = saved, active = active,
+                 running = running == true, live = true, chip = true }
+    end
+    return nil
+end
+
+-- The name of a slot's radio in user texts: the firmware's label ("BLE"),
+-- or the slot name in capitals when the firmware reports no such slot.
+local function slot_label(name)
+    local r = slot_record(name)
+    return (r and r.label) or name:upper()
+end
+
+-- The LoRa protocol running this boot (nil when the firmware reports no
+-- LoRa slot).
 local function active_proto()
-    local ok, a = pcall(_lora_proto)
-    return ok and a or nil
+    local r = slot_record("lora")
+    return r and r.active or nil
 end
 
 -- Ordered version compare: true only when the catalog version is strictly
@@ -903,53 +971,84 @@ end
 
 -- ── Protocol package install ─────────────────────────────────────────────────
 
--- A protocol package may ship BLE-protocol elfs alongside its LoRa elf (the
--- meshcore package does — docs/PROTOCOL_ABI.md: both slots, versioned
--- together). The BLE slot loads from its own tree, so after a protocol
--- install/update every *.bleproto.elf moves to
--- L:/meshpunk/ble_protos/<filename minus suffix>/ and gets its own .version
--- marker there, stamped with the PACKAGE version it came from — that marker
--- is what lets the Updates page notice a BLE protocol that is missing or
--- behind its package (see pending_bleproto_issues).
-local function relocate_bleprotos(pe)
-    local dir = proto_where(pe.id)
-    if not dir then return end
-    local entries = fileman.list(dir, { sizes = false }) or {}
-    for _, e in ipairs(entries) do
-        if e.type ~= "dir" and e.name:sub(-13) == ".bleproto.elf" then
-            local pid = e.name:sub(1, -14)
-            local pdir = BLEPROTO_BASE .. "/" .. pid
-            fileman.mkdir(pdir)
-            -- fileman.move: same-drive rename, or copy + delete from a
-            -- card-hosted package (the companion always lives on L:).
-            local ok, err = fileman.move(dir .. "/" .. e.name, pdir .. "/" .. e.name)
-            if not ok then
-                failed("BLE " .. pid, "Move failed: " .. tostring(err))
-            elseif not fileman.write(pdir .. "/.version",
-                    tostring(pe.version or "?") .. "\ninternal\n\nid=" .. pid) then
-                failed("BLE " .. pid, "Marker write failed")
-            end
-        end
-    end
+-- A protocol file is "<id>.<slot>proto.elf" (Xtensa build) or
+-- "<id>.<slot>proto.rv32.elf" (RISC-V build), the id in the firmware's id
+-- characters ([a-z0-9_]). Returns its slot and id, or nil for any other file
+-- name.
+local function proto_file(fname)
+    local id, slot = fname:match("^([a-z0-9_]+)%.([a-z0-9]+)proto%.rv32%.elf$")
+    if id then return slot, id end
+    id, slot = fname:match("^([a-z0-9_]+)%.([a-z0-9]+)proto%.elf$")
+    if id then return slot, id end
+    return nil
 end
 
--- BLE protocols shipped by a protocol package, as {pid, file} pairs (from the
--- catalog entry's file list — the same names relocate_bleprotos moves).
-local function package_bleprotos(pe)
+-- A protocol package may carry protocols for other slots alongside its LoRa
+-- protocol (the meshcore package carries the BLE companion: both versioned
+-- together). Those load from their slot's own folder, so after a package
+-- install or update each one moves to L:/meshpunk/<slot>_protos/<id>/ and
+-- gets a .version marker there, stamped with the PACKAGE version it came
+-- from: that marker is what lets the Updates page notice one that is behind
+-- its package (see pending_slot_proto_issues).
+--
+-- The package's slot protocols for this device's CPU build, as
+-- { slot, id, file } (from the device's file list of the catalog entry):
+-- every protocol file except the package's own LoRa protocol, which stays in
+-- the package folder.
+local function package_slot_protos(pe)
     local out = {}
-    for _, f in ipairs(pe.files or {}) do
-        if f:sub(-13) == ".bleproto.elf" then
-            out[#out + 1] = { pid = f:sub(1, -14), file = f }
+    for _, f in ipairs(device_files(pe)) do
+        local slot, id = proto_file(f)
+        if slot and not (slot == "lora" and id == pe.id) then
+            out[#out + 1] = { slot = slot, id = id, file = f }
         end
     end
     return out
 end
 
--- State of one BLE protocol on the device relative to its package: the
+-- The folder a slot protocol lives in, and the folder that holds it.
+local function slot_proto_base(sp)
+    return SLOT_PROTO_TOP .. "/" .. sp.slot .. "_protos"
+end
+
+local function slot_proto_dir(sp)
+    return slot_proto_base(sp) .. "/" .. sp.id
+end
+
+-- "BLE meshcore_companion": how texts name one slot protocol.
+local function slot_proto_name(sp)
+    return slot_label(sp.slot) .. " " .. sp.id
+end
+
+-- Move the package's slot protocols out of its folder (just installed or
+-- updated there) into their slot folders, each with its marker. A step that
+-- fails is shown with its reason.
+local function place_slot_protos(pe)
+    local dir = proto_where(pe.id)
+    if not dir then return end
+    for _, sp in ipairs(package_slot_protos(pe)) do
+        local pdir = slot_proto_dir(sp)
+        if not fileman.mkdir(pdir) then
+            failed(slot_proto_name(sp), "Cannot create " .. pdir)
+        else
+            -- fileman.move: same-drive rename, or copy + delete from a
+            -- card-hosted package (slot protocols always live on L:).
+            local ok, err = fileman.move(dir .. "/" .. sp.file, pdir .. "/" .. sp.file)
+            if not ok then
+                failed(slot_proto_name(sp), "Move failed: " .. tostring(err))
+            elseif not fileman.write(pdir .. "/.version",
+                    tostring(pe.version or "?") .. "\ninternal\n\nid=" .. sp.id) then
+                failed(slot_proto_name(sp), "Marker write failed")
+            end
+        end
+    end
+end
+
+-- State of one slot protocol on the device relative to its package: the
 -- installed marker version (nil when the elf is missing, "?" when unmarked).
-local function bleproto_state(bp)
-    local pdir = BLEPROTO_BASE .. "/" .. bp.pid
-    if not fileman.exists(pdir .. "/" .. bp.file) then return nil end
+local function slot_proto_state(sp)
+    local pdir = slot_proto_dir(sp)
+    if not fileman.exists(pdir .. "/" .. sp.file) then return nil end
     local v = dl.read_version(pdir)
     return (v and v.version) or "?"
 end
@@ -968,29 +1067,29 @@ local function run_proto_install(pe, loc, done)
         entry = pe, kind = "protocols", loc = loc,
         final_dir = dir, old_dir = (have_loc and dir) or nil,
         on_done = function(err)
-            if not err then relocate_bleprotos(pe) end
+            if not err then place_slot_protos(pe) end
             done(err)
         end,
     })
 end
 
--- BLE protocols that are BEHIND the installed package that ships them
+-- Slot protocols that are BEHIND the installed package that ships them
 -- (present, but marker absent or marker version ~= the package's installed
--- version). An ABSENT companion is not an issue — it is a separate install
--- the user may have removed on purpose (the protocol menu offers the
--- package reinstall that restores it). The fix for "behind" is that same
--- reinstall: it re-relocates the elf and rewrites the marker — so these ride
--- the Updates page as rows that run the package install.
-local function pending_bleproto_issues()
+-- version). An ABSENT one is not an issue — it is a separate install the
+-- user may have removed on purpose (the protocol menu offers the package
+-- reinstall that restores it). The fix for "behind" is that same reinstall:
+-- it places the elf again and rewrites the marker — so these ride the
+-- Updates page as rows that run the package install.
+local function pending_slot_proto_issues()
     local out = {}
     for _, pe in ipairs(catalog_protocols()) do
         local pinst = (not fw_required(pe) and not requires_unmet(pe)) and proto_inst(pe) or nil
         if pinst then
             local want = pinst.version
-            for _, bp in ipairs(package_bleprotos(pe)) do
-                local have = bleproto_state(bp)
+            for _, sp in ipairs(package_slot_protos(pe)) do
+                local have = slot_proto_state(sp)
                 if have and have ~= want then
-                    out[#out + 1] = { entry = pe, pid = bp.pid, have = have, want = want }
+                    out[#out + 1] = { entry = pe, sp = sp, have = have, want = want }
                 end
             end
         end
@@ -1192,7 +1291,7 @@ local function offer_proto_apps(pe)
 end
 
 -- Remove a protocol PACKAGE (its lora_protos/<id>/ dir only). Its apps and
--- the BLE companion it shipped stay installed — they are separate installs,
+-- the slot protocols it placed stay installed — they are separate installs,
 -- gated on the protocol, and the user removes them on their own. The
 -- protocol's data home (settings, peers, messages on the mesh storage) is
 -- untouched, so a reinstall picks up where it left off. Removing the
@@ -1200,17 +1299,29 @@ end
 -- no-radio floor until another protocol is picked — nothing is re-selected
 -- silently.
 local function do_remove_proto(pe)
-    local okp, active, requested = pcall(_lora_proto)
-    if not okp then active, requested = nil, nil end
+    local rec = slot_record("lora")
+    local active, saved = rec and rec.active, rec and rec.saved
     local warn = nil
-    if pe.id == active or pe.id == requested then
+    if pe.id == active or pe.id == saved then
         warn = "This is the " .. ((pe.id == active) and "running" or "selected")
             .. " LoRa protocol: the radio will be OFF after the next reboot "
             .. "until you pick another one in Settings > Lora."
     end
+    -- The slot protocols it carries, by radio: "Its apps and its BLE
+    -- protocol stay installed".
+    local labels, seen = {}, {}
+    for _, sp in ipairs(package_slot_protos(pe)) do
+        local label = slot_label(sp.slot)
+        if not seen[label] then
+            seen[label] = true
+            labels[#labels + 1] = label
+        end
+    end
+    local stays = (#labels == 0) and "Its apps stay installed"
+        or ("Its apps and its " .. table.concat(labels, " and ")
+            .. ((#labels == 1) and " protocol" or " protocols") .. " stay installed")
     confirm('Remove the "' .. pe.name .. '" protocol?\n'
-            .. "Its apps and BLE companion stay installed; its settings and "
-            .. "messages stay on storage.",
+            .. stays .. "; its settings and messages stay on storage.",
         warn,
         function()
             local dir, loc = proto_where(pe.id)
@@ -1225,29 +1336,31 @@ local function do_remove_proto(pe)
         end)
 end
 
--- Remove one BLE companion (its ble_protos/<pid>/ dir only) — the same
+-- Remove one slot protocol (its <slot>_protos/<id>/ dir only) — the same
 -- separate-install rule as apps: the package that shipped it stays, and a
--- package reinstall brings the companion back. Removing the selected BLE
--- protocol is allowed and warned: BLE is off after the next reboot until
--- another is picked in Settings > Ble (the loaded copy keeps running until
+-- package reinstall brings it back. Removing the slot's saved protocol is
+-- allowed and warned: that radio is off after the next reboot until another
+-- protocol is picked for it in Settings (the loaded copy keeps running until
 -- then; nothing is re-selected silently).
-local function do_remove_bleproto(bp)
-    local okb, req = pcall(_ble_proto_get)
-    if not okb then req = nil end
+local function do_remove_slot_proto(sp)
+    local label = slot_label(sp.slot)
+    local rec = slot_record(sp.slot)
     local warn = nil
-    if req == bp.pid then
-        warn = "This is the selected BLE protocol: BLE will be OFF after the "
-            .. "next reboot until you pick another one in Settings > Ble."
+    if rec and rec.saved == sp.id then
+        warn = "This is the selected " .. label .. " protocol: " .. label
+            .. " will be OFF after the next reboot until you pick another "
+            .. label .. " protocol in Settings."
     end
-    confirm('Remove the "' .. bp.pid .. '" BLE protocol?\n'
+    confirm('Remove the "' .. sp.id .. '" ' .. label .. ' protocol?\n'
             .. "Its package stays installed; reinstalling the package brings it back.",
         warn,
         function()
-            dl.run_remove(root, bp.pid, BLEPROTO_BASE .. "/" .. bp.pid, {
-                parent_base = BLEPROTO_BASE,
+            dl.run_remove(root, sp.id, slot_proto_dir(sp), {
+                parent_base = slot_proto_base(sp),
                 on_done = function(err)
                     refresh_view()
-                    if err then failed("BLE " .. bp.pid, err) else toast("Removed BLE " .. bp.pid) end
+                    if err then failed(slot_proto_name(sp), err)
+                    else toast("Removed " .. slot_proto_name(sp)) end
                 end,
             })
         end)
@@ -1257,7 +1370,7 @@ end
 -- action its state allows. Install -> the apps offer; Update -> the reboot
 -- prompt (the running copy is the boot-loaded one). Installed packages also
 -- get Remove (package dir only — see do_remove_proto), and each installed
--- BLE companion its own Remove (see do_remove_bleproto).
+-- slot protocol its own Remove (see do_remove_slot_proto).
 local function proto_menu(pe)
     local inst = proto_inst(pe)
     local active = active_proto()
@@ -1290,25 +1403,26 @@ local function proto_menu(pe)
         end
 
         if inst then
-            -- Its BLE companions: the version each marker carries, and a
-            -- Remove for each one present (a separate install, like apps).
-            for _, bp in ipairs(package_bleprotos(pe)) do
-                local have = bleproto_state(bp)
+            -- Its slot protocols: the version each marker carries (a line
+            -- that wraps), and under it a Remove for one that is present (a
+            -- separate install, like apps).
+            for _, sp in ipairs(package_slot_protos(pe)) do
+                local have = slot_proto_state(sp)
                 box:Label {
-                    text = "BLE " .. bp.pid .. ": "
+                    text = slot_proto_name(sp) .. ": "
                         .. (have and ("v" .. have) or "not installed")
                         .. ((have and have ~= tostring(inst.version)) and "  (behind)" or ""),
-                    w = lvgl.PCT(100), h = 16,
+                    w = lvgl.PCT(100),
                 }
                 if have then
-                    local b = bp
-                    item("Remove BLE " .. bp.pid, function() do_remove_bleproto(b) end)
+                    local s = sp
+                    item("Remove " .. slot_label(sp.slot) .. " protocol", function() do_remove_slot_proto(s) end)
                 end
             end
         end
 
-        -- Update, BLE restore and an older catalog version all reinstall the
-        -- package in place, then the reboot prompt.
+        -- Update, slot protocol restore and an older catalog version all
+        -- reinstall the package in place, then the reboot prompt.
         local function reinstall()
             run_proto_install(pe, nil, function(err)
                 if err then
@@ -1361,17 +1475,23 @@ local function proto_menu(pe)
                         reinstall)
             end)
         else
-            -- Up to date — unless a BLE protocol it ships is absent (removed)
-            -- or behind, in which case a package reinstall restores it (same
-            -- download).
-            local broken = false
-            for _, bp in ipairs(package_bleprotos(pe)) do
-                if bleproto_state(bp) ~= tostring(inst.version) then broken = true end
+            -- Up to date — unless a slot protocol it ships is absent
+            -- (removed) or behind, in which case a package reinstall
+            -- restores it (same download). The button names the first one.
+            local broken = nil
+            for _, sp in ipairs(package_slot_protos(pe)) do
+                if not broken and slot_proto_state(sp) ~= tostring(inst.version) then
+                    broken = sp
+                end
             end
             if broken then
-                item("Reinstall package (restores BLE protocol)", reinstall)
+                item("Reinstall package (restores " .. slot_label(broken.slot) .. " protocol)",
+                     reinstall)
             else
-                box:Label { text = "Up to date. " .. activation_hint(pe), w = lvgl.PCT(100) }
+                box:Label {
+                    text = (active == pe.id) and "Up to date." or ("Up to date. " .. activation_hint(pe)),
+                    w = lvgl.PCT(100),
+                }
             end
         end
         if inst then
@@ -1465,15 +1585,15 @@ local function driver_update_row(content, du)
     end)
 end
 
--- One Updates-page row for a BLE protocol that is behind the package
+-- One Updates-page row for a slot protocol that is behind the package
 -- shipping it; tapping reinstalls that package (the elf and its marker come
 -- back with it).
-local function bleproto_issue_row(content, bi)
+local function slot_proto_issue_row(content, bi)
     local pe = bi.entry
     local row = content:Button { w = lvgl.PCT(100), h = 52 }
     row:Label {
-        text = bi.pid .. "  v" .. tostring(bi.have)
-            .. " > v" .. tostring(bi.want) .. "  [BLE protocol]",
+        text = bi.sp.id .. "  v" .. tostring(bi.have)
+            .. " > v" .. tostring(bi.want) .. "  [" .. slot_label(bi.sp.slot) .. " protocol]",
         align = lvgl.ALIGN.TOP_LEFT,
     }
     row:Label { text = "Reinstalls the " .. pe.name .. " package", align = lvgl.ALIGN.BOTTOM_LEFT }
@@ -2139,7 +2259,7 @@ end
 -- Update all, the Updates page's button under Back: every update the page
 -- lists, run the way its own row runs it, one after another, each with its
 -- own progress modal. Apps go first (the App Library itself last), then LoRa
--- protocol packages (a package that is both an update and a BLE repair runs
+-- protocol packages (a package that is both an update and a slot protocol repair runs
 -- once), USB drivers and themes. An app whose LoRa protocol is not installed
 -- is left out: its menu asks where the protocol goes first. A failure does
 -- not stop the run; a cancel ends it. The launcher registry refreshes once
@@ -2170,7 +2290,7 @@ local function update_all()
         end }
     end
     for _, su in ipairs(pending_proto_updates()) do add_package(su.entry) end
-    for _, bi in ipairs(pending_bleproto_issues()) do add_package(bi.entry) end
+    for _, bi in ipairs(pending_slot_proto_issues()) do add_package(bi.entry) end
     for _, du in ipairs(pending_driver_updates()) do
         local de, inst = du.entry, du.inst
         jobs[#jobs + 1] = { name = de.name or de.id, run = function(done)
@@ -2245,7 +2365,7 @@ show_updates = function()
     cur_cat, cur_updates, cur_others = nil, true, false
     local ups = pending_updates()
     local sups = pending_proto_updates()
-    local bups = pending_bleproto_issues()
+    local bups = pending_slot_proto_issues()
     local dups = pending_driver_updates()
     local tups = pending_theme_updates()
     if #ups == 0 and #sups == 0 and #bups == 0 and #dups == 0 and #tups == 0 then
@@ -2278,7 +2398,7 @@ show_updates = function()
             proto_update_row(content, su)
         end
         for _, bi in ipairs(bups) do
-            bleproto_issue_row(content, bi)
+            slot_proto_issue_row(content, bi)
         end
         for _, du in ipairs(dups) do
             driver_update_row(content, du)
@@ -2296,7 +2416,7 @@ show_browse = function()
     cur_cat, cur_updates, cur_others = nil, false, false
     local _, order = group_catalog()
     local ups = pending_updates()
-    local n_ups = #ups + #pending_proto_updates() + #pending_bleproto_issues()
+    local n_ups = #ups + #pending_proto_updates() + #pending_slot_proto_issues()
                   + #pending_driver_updates() + #pending_theme_updates()
 
     swap_view(function(v)

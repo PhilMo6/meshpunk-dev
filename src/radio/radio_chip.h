@@ -27,6 +27,11 @@ public:
 
   // RF parameters (RadioLib result codes).
   virtual int16_t setFrequency(float mhz) = 0;
+  // The frequency alone, for a retune made at any rate (a sweep). Where
+  // RadioLib repeats the chip's calibration for a new frequency when it
+  // fails (the LR2021's front-end calibration, up to 10 times 100 ms apart
+  // in setFrequency()), a retune tries it once.
+  virtual int16_t retune(float mhz) = 0;
   virtual int16_t setBandwidth(float khz) = 0;
   virtual int16_t setSpreadingFactor(uint8_t sf) = 0;
   virtual int16_t setCodingRate(uint8_t cr) = 0;

@@ -471,6 +471,12 @@ int16_t LR2021::sleep(bool retainConfig, uint32_t sleepTime) {
   // in sleep, the busy line will remain high, so we have to use this method to disable waiting for it to go low
   int16_t state = this->mod->SPIwriteStream(RADIOLIB_LR2021_CMD_SET_SLEEP, buff, sizeof(buff), false, false);
 
+  // MESHPUNK: the wake from a sleep without retention is a cold start, after
+  // which no front-end calibration exists (DS 6.4.2)
+  if(!retainConfig) {
+    this->calFeMHz = 0;
+  }
+
   // wait for the module to safely enter sleep mode
   this->mod->hal->delay(1);
 
@@ -772,6 +778,7 @@ bool LR2021::findChip(void) {
   while((i < 10) && !flagFound) {
     // reset the module
     reset();
+    this->calFeMHz = 0;   // MESHPUNK: no front-end calibration after a reset
 
     // read the version
     int16_t state = getVersion(&fwMajor, &fwMinor);

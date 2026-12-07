@@ -7,22 +7,21 @@
 //
 // Every socket a module opens is tracked here (NET_MAX_SOCKS) so
 // net_bridge_close_all() can reclaim it after the run whatever way the
-// module ended. The first tracked socket switches WiFi modem sleep OFF for
-// the run: the Arduino default (WIFI_PS_MIN_MODEM) lets the radio doze
-// between beacons, which adds up to a beacon interval of receive latency per
-// packet — fine for a download, fatal for a lockstep game. The mode in force
-// before is restored at the last close. Sleep stays on while the Bluetooth
+// module ended. The first tracked socket keeps WiFi modem sleep off for the
+// run (the WiFi seam's keep-awake, radio/wifi_radio.h): the Arduino default
+// (WIFI_PS_MIN_MODEM) lets the radio doze between beacons, which adds up to a
+// beacon interval of receive latency per packet — fine for a download, fatal
+// for a lockstep game. The last close ends the keep-awake, which puts the
+// mode in force before back. The seam leaves sleep on while the Bluetooth
 // stack is up: with Bluetooth enabled, WIFI_PS_NONE makes the WiFi library
 // (libpp's pm_set_sleep_type on the S3 boards) call abort().
 
 #include "net_bridge.h"
 #include "elf_host.h"
 #include "meshpunk_sync.h"   // SLog
-#include "radio/ble_proto.h" // ble_transport_stack_running
 
-#include <WiFi.h>
+#include "radio/wifi_radio.h"   // keep-awake: wifi_radio_awake_begin / _end
 #include "ethernet.h"   // net_is_up / net_local_ip: WiFi or Ethernet
-#include <esp_wifi.h>
 #include <lwip/sockets.h>
 #include <lwip/netdb.h>
 #include <lwip/inet.h>
@@ -33,21 +32,20 @@
 
 static int            s_socks[NET_MAX_SOCKS] = { -1, -1, -1, -1 };
 static int            s_nsocks = 0;
-static wifi_ps_type_t s_ps_saved = WIFI_PS_MIN_MODEM;
-static bool           s_ps_off   = false;   // this bridge switched modem sleep off
+static bool           s_awake  = false;   // this bridge holds one keep-awake begin
 
-// Modem sleep off for the sockets' run, unless the Bluetooth stack is up.
+// Modem sleep off for the sockets' run: one keep-awake begin.
 static void ps_off_begin(void) {
-    if (ble_transport_stack_running()) return;
-    if (esp_wifi_get_ps(&s_ps_saved) != ESP_OK) s_ps_saved = WIFI_PS_MIN_MODEM;
-    s_ps_off = (esp_wifi_set_ps(WIFI_PS_NONE) == ESP_OK);
+    wifi_radio_awake_begin();
+    s_awake = true;
 }
 
-// The mode in force before ps_off_begin, back; nothing when it changed none.
+// The end that matches ps_off_begin's begin; nothing when this bridge holds
+// none.
 static void ps_off_end(void) {
-    if (!s_ps_off) return;
-    esp_wifi_set_ps(s_ps_saved);
-    s_ps_off = false;
+    if (!s_awake) return;
+    wifi_radio_awake_end();
+    s_awake = false;
 }
 
 static bool tracked(int fd) {

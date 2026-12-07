@@ -7,10 +7,11 @@
 // (Mesh RX events queue inside the protocol module; the protocol's lua_tick
 // drains them on Core 0.)
 //
-// The mesh task takes MESH_LOCK around lora_proto_loop() so that Lua
-// bindings on Core 0 (which also take MESH_LOCK) cannot race against
-// dispatcher internals. The bus mutex (SPI_LOCK) is taken inside the
-// RadioLib wrappers at the actual SPI transaction sites.
+// The mesh task takes MESH_LOCK around proto_slot_loop_all() (the loop() of
+// every running protocol, the LoRa slot's first) so that Lua bindings on
+// Core 0 (which also take MESH_LOCK) cannot race against dispatcher
+// internals. The bus mutex (SPI_LOCK) is taken inside the RadioLib wrappers
+// at the actual SPI transaction sites.
 
 #include <Arduino.h>
 #include <freertos/FreeRTOS.h>
@@ -18,8 +19,7 @@
 
 #include "meshpunk_sync.h"
 #include "mesh_store.h"               // mstore::tick
-#include "radio/proto_loader.h"
-#include "radio/ble_proto.h"
+#include "radio/proto_slot.h"
 #include "notify.h"
 #include <helpers/ArduinoHelpers.h>   // VolatileRTCClock
 #include <esp_heap_caps.h>
@@ -61,16 +61,15 @@ static void mesh_task_body(void *param) {
     // section — protocol work is bounded per call (ABI contract; MeshCore's
     // loop() is the dispatcher pass it always was).
     MESH_LOCK();
-    lora_proto_loop();
+    // loop() of every running protocol, in slot registration order (LoRa,
+    // then BLE).
+    proto_slot_loop_all();
     host_rtc->tick();
     // The store's pass: a failed write's bell notice, and (SD card wear
     // protection) at most one queued file written, inside this lock (standby
     // takes MESH_LOCK before each light sleep).
     mstore::tick(millis());
     MESH_UNLOCK();
-
-    // BLE protocol slot: the selected protocol's tick (companion today).
-    ble_proto_loop();
 
     static uint32_t last_heap_log = 0;
     uint32_t now = millis();

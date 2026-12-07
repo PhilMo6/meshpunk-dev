@@ -5,7 +5,7 @@
 // ── Radio HAL ────────────────────────────────────────────────────────────────
 // The ONE access path to the LoRa chip, whichever LoRa protocol is active:
 // bring-up, parameter programming, and the raw polled TX/RX primitives.
-// Protocol modules call these through the MeshHostApi table. Every call
+// Protocol modules call these through the LoraHostApi table. Every call
 // that reaches the chip takes SPI_LOCK (the bus is shared with TFT + SD on
 // the T-Deck). The chip itself sits behind a RadioChip adapter
 // (radio_chip.h): the SX1262 on the S3 boards and the T-Display P4's SX1262
@@ -13,7 +13,7 @@
 // bit positions.
 //
 // This header is MeshCore-free on purpose: protocol modules compile against
-// it (via the MeshHostApi function table), and the record of what the chip
+// it (via the LoraHostApi function table), and the record of what the chip
 // is programmed with must not depend on MeshCore headers.
 
 class SX1262;   // RadioLib; CustomSX1262 derives from it
@@ -83,6 +83,36 @@ bool     radio_hal_set_tx_power(int8_t radiated_dbm);
 // for the operating band + board wiring/rx-boost re-apply. Leaves standby —
 // the caller re-enters RX.
 void     radio_hal_reset_agc();
+// The chip's name in lower case ("sx1262", "lr2021": the adapter's name()),
+// recorded by a successful radio_hal_begin(); "" before it and after a
+// failed one.
+const char* radio_hal_chip_id();
+// Retune: the adapter's retune(mhz) under SPI_LOCK, no log line (a sweep
+// calls it hundreds of times a second). The caller has the chip in
+// standby: outside the range the chip's last calibration covers (SX1262:
+// the band of its last image calibration; LR2021: 10 MHz either side of its
+// last front-end calibration), RadioLib first calibrates for the new
+// frequency (SX1262 image calibration, which ends in standby; LR2021
+// front-end calibration, which the chip refuses while it receives and
+// which fails while a strong signal saturates the receiver: a retune tries
+// it once, radio_hal_config() up to 10 times 100 ms apart). A
+// successful retune becomes the operating frequency
+// that radio_hal_reset_agc() hands to the adapter's recalibrate(). in_recv
+// is false afterwards: radio_hal_start_receive() receives on the new
+// frequency. True on RADIOLIB_ERR_NONE.
+bool     radio_hal_set_frequency(float mhz);
+
+// ── Standby receive ──────────────────────────────────────────────────────────
+// Whether the chip keeps receiving through a standby: true at boot and set
+// true again each time the LoRa slot takes a protocol, before its init()
+// (lora_slot.cpp's selected hook); false when the protocol asked for no
+// receive (lora_proto_abi.h radio_standby_rx). main.cpp's standby_run() reads
+// it once as a standby begins (standby_no_radio()): when it is false then,
+// the standby arms no radio wake, does not wait for receive, and puts the
+// chip in standby and then to sleep after the protocol's prepare_sleep. A
+// change is logged.
+void     radio_hal_set_standby_rx(bool rx);
+bool     radio_hal_standby_rx();
 
 // ── Antenna switch (boards with one) ─────────────────────────────────────────
 // T-Display P4: SKY13453 VCTL on expander IO1, 1 = the internal antenna, 0 =
@@ -98,14 +128,3 @@ void        radio_hal_antenna_select(bool external);
 // was not: no switch on this board, a transmission still on the air after a
 // bounded wait (the PA must not see the switch move), or a failed write.
 const char* radio_hal_set_antenna(bool external);
-
-// ── Boot protocol selector ───────────────────────────────────────────────────
-// `requested` is the persisted user choice (firmware_prefs lora_protocol=...);
-// `active` is what this boot actually runs after the install/load checks
-// (a failed load runs "none" — the radio-off floor, never a substitute).
-// Ids are lowercase [a-z0-9_], max 15 chars; anything else is replaced with
-// "meshcore" at set time.
-void        lora_proto_set_requested(const char* id);
-const char* lora_proto_requested();
-const char* lora_proto_active();
-void        lora_proto_mark_active(const char* id);

@@ -2,7 +2,7 @@
 
 // Minimal Arduino environment for compiling lib/MeshCore inside the meshcore
 // protocol package. Module builds have no Arduino core: everything here is
-// implemented in the package over the MeshHostApi (mcshim.cpp) — the
+// implemented in the package over the LoraHostApi (mcshim.cpp) — the
 // submodule stays pristine and gets the environment it expects instead.
 
 #include <stdint.h>
@@ -14,7 +14,7 @@
 #include "Stream.h"
 #include "WString.h"
 
-// Host uptime (H->millis32). MeshCore's dispatcher paces on its
+// Host uptime (H->host.millis32). MeshCore's dispatcher paces on its
 // MillisecondClock abstraction; the few direct calls route here too.
 unsigned long millis();
 
@@ -40,7 +40,7 @@ template <class T> static inline T max(T a, T b) { return a > b ? a : b; }
 inline void* operator new(size_t, void* p) noexcept { return p; }
 inline void  operator delete(void*, void*) noexcept {}
 
-// Debug/log output: collected line-wise and handed to H->log. MeshCore's
+// Debug/log output: collected line-wise and handed to H->host.log. MeshCore's
 // MESH_DEBUG_PRINTLN and packet-log paths print through this.
 class MpSerialStub : public Stream {
 public:

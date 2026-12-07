@@ -76,6 +76,7 @@ public:
   }
 
   int16_t setFrequency(float mhz) override             { return r->setFrequency(mhz); }
+  int16_t retune(float mhz) override                   { return r->setFrequency(mhz, false, 1); }
   int16_t setBandwidth(float khz) override             { return r->setBandwidth(khz); }
   int16_t setSpreadingFactor(uint8_t sf) override      { return r->setSpreadingFactor(sf); }
   int16_t setCodingRate(uint8_t cr) override           { return r->setCodingRate(cr); }
@@ -124,8 +125,11 @@ public:
   int16_t  sleep() override                            { return r->sleep(); }
 
   // Receiver recovery: Calibrate(ALL) in standby — the command RadioLib's
-  // config() runs at begin() — then setFrequency() redoes the front-end
-  // calibration for the operating frequency and the rx boost comes back.
+  // config() runs at begin() — then setFrequency() retunes to the operating
+  // frequency without a front-end calibration while it lies within 10 MHz of
+  // the last one (Calibrate(ALL) holds no front-end block, so that
+  // calibration and RadioLib's record of it stay), and the rx boost comes
+  // back.
   // Calibrate and getMod() (the BUSY wait) are below RadioLib's public API
   // (RADIOLIB_GODMODE, lib/RadioLib src/BuildOpt.h).
   void recalibrate(float freq_mhz, bool rx_boost) override {

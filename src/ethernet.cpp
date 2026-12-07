@@ -15,7 +15,7 @@
 #include "ethernet.h"
 
 #include <Arduino.h>
-#include <WiFi.h>
+#include "radio/wifi_radio.h"   // the WiFi station's link and address (any task)
 #include "meshpunk_sync.h"   // SLog
 
 #if defined(BOARD_TDISPLAY_P4)
@@ -23,6 +23,7 @@
 #include <ETH.h>
 #include "boards/tdisplay_p4_board.h"   // tdp4_exp_set, TDP4_IO_ETH_RST
 #include "input/input_dev.h"            // input_dev_wake_pin_release/restore
+#include "net_boot.h"                   // net_boot_residents
 
 #define ETH_PHY_ADDRESS   1
 #define ETH_MDC_GPIO      31
@@ -71,6 +72,9 @@ bool ethernet_begin(void) {
   ETH.setRoutePrio(ETH_ROUTE_PRIO);
   s_started = true;
   SLog.println("[ETH] up: IP101 at address 1, reference clock in on GPIO 50; the BOOT button is TXD1 until Ethernet stops");
+  // ETH.begin() brought the IP stack up (esp_netif_init); the first call
+  // that finds it up makes the loop task's lwIP semaphore (net_boot.h).
+  net_boot_residents();
   return true;
 }
 
@@ -101,11 +105,11 @@ IPAddress ethernet_ip(void)        { return IPAddress(); }
 #endif
 
 bool net_is_up(void) {
-  return ethernet_connected() || WiFi.status() == WL_CONNECTED;
+  return ethernet_connected() || wifi_radio_connected();
 }
 
 IPAddress net_local_ip(void) {
   if (ethernet_connected()) return ethernet_ip();
-  if (WiFi.status() == WL_CONNECTED) return WiFi.localIP();
+  if (wifi_radio_connected()) return wifi_radio_ip();
   return IPAddress();
 }

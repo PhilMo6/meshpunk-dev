@@ -14,10 +14,10 @@
   _elf_launch_fits(...) tries the internal RAM the launch takes and returns
   fits, need_kb, largest_kb, ble_running. When it fits, the game launches at
   once. When it does not and Bluetooth is running, a prompt offers to turn
-  Bluetooth off until the game exits (_ble_launch_pause: the saved setting
-  does not change, and the firmware turns Bluetooth back on when the game is
-  over), checks again and launches. Otherwise the prompt gives the numbers.
-  When no launch happens, a touch layout the launcher staged
+  Bluetooth off until the game exits (_proto_launch_pause("ble", true): the
+  saved setting does not change, and the firmware turns Bluetooth back on
+  when the game is over), checks again and launches. Otherwise the prompt
+  gives the numbers. When no launch happens, a touch layout the launcher staged
   (_elf_touch_layout) is cleared and on_cancel (optional) runs, so the
   launcher can restore its status text.
 
@@ -93,7 +93,7 @@ function M.launch(name, args, stack_kb, on_cancel)
     set_stack(args, stack_kb)
     local paused = false
     local function cancel()
-        if paused then _ble_launch_pause(false) end
+        if paused then _proto_launch_pause("ble", false) end
         if _elf_touch_layout then _elf_touch_layout({}) end
         if on_cancel then on_cancel() end
     end
@@ -113,7 +113,7 @@ function M.launch(name, args, stack_kb, on_cancel)
                 name, need, largest),
             "Turn off, play",
             function()
-                paused = _ble_launch_pause(true)
+                paused = _proto_launch_pause("ble", true)
                 local fits2, need2, largest2 = _elf_launch_fits(table.unpack(args))
                 if fits2 then return go() end
                 prompt(title,

@@ -340,6 +340,7 @@ end
 --   battery | gps | usb_host                             _device_caps() booleans
 --   mic | camera             the chip is there           _device_caps().mic / .camera (a name)
 --   psram>=N                 at least N MB PSRAM         _device_caps().psram_mb
+--   slots                    the protocol-slot bindings  _proto_slots is a function
 
 -- The build target of this device's ELF modules.
 function M.target()
@@ -369,6 +370,7 @@ local function device_facts()
         camera    = caps.camera ~= nil,
         gps       = caps.gps == true,
         usb_host  = caps.usb_host == true,
+        slots     = type(_proto_slots) == "function",
     }
     local chip = caps.chip or ((target == "xtensa") and "esp32s3") or nil
     if chip then f[chip] = true end
@@ -397,7 +399,7 @@ local function token_reason(tok)
         trackball = "needs a trackball", sound = "needs audio out",
         i2s = "needs a speaker", battery = "needs a battery",
         mic = "needs a microphone", gps = "needs GPS", usb_host = "needs USB host",
-        camera = "needs a camera",
+        camera = "needs a camera", slots = "needs newer firmware",
     }
     return R[tok] or "needs a newer App Library"
 end
@@ -421,8 +423,10 @@ end
 
 -- Whether a file runs on a build target: ELF modules exist per architecture
 -- (the data_filter.py rules — "*.rv32.elf" is RISC-V; "*.app.elf",
--- "*.loraproto.elf", "*.bleproto.elf" and "*.drv.elf" are Xtensa).
-local XTENSA_SUFFIXES = { ".app.elf", ".loraproto.elf", ".bleproto.elf", ".drv.elf" }
+-- "*proto.elf" (a protocol of any slot, "<id>.<slot>proto.elf") and
+-- "*.drv.elf" are Xtensa). The App Library carries its own copy of runs_on
+-- and device_files (same reason as fw_required above).
+local XTENSA_SUFFIXES = { ".app.elf", "proto.elf", ".drv.elf" }
 
 local function runs_on(target, fname)
     local n = fname:lower()

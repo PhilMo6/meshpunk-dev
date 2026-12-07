@@ -107,6 +107,17 @@ void input_dev_kbd_autoswitch_close(void); // manual legacy-OFF blocks detection
 void input_dev_kbd_backlight(uint8_t value);
 void input_dev_kbd_backlight_default(uint8_t value);
 
+#if defined(BOARD_TDISPLAY_P4)
+// ── T-Display P4 keyboard: the T-MixRF CC1101's filter switch ──────────────
+// Expander IO1 and IO2 (port 0 bits 1 and 2). drive true: both become
+// outputs at the levels io1 / io2; false: both are inputs again (the levels
+// are not used), the state the keyboard probe leaves them in. Port 0's
+// shadow and the I2C device handle are the ones the keyboard LEDs use, under
+// one lock. false: no keyboard, or an expander write failed. For the
+// keyboard radios' seam (radio/kbd_chips_tdisplay_p4.h kbd_cc1101_band).
+bool input_dev_kbd_rf_switch(bool drive, bool io1, bool io2);
+#endif
+
 // ── Nav pulse counters (device-NEUTRAL, defined in input_ui.cpp) ───────────
 // Shared accumulator channel for discrete nav events. Producers: the T-Deck
 // trackball ISRs (this backend) and the USB HID driver's arrow/mouse

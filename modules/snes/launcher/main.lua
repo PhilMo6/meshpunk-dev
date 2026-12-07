@@ -291,6 +291,23 @@ end
 -- ============================================================
 local FONT = lvgl.BUILTIN_FONT.MONTSERRAT_12
 
+-- The module task's stack in KB on each CPU (_device_caps().arch): the most
+-- the module used in hands-free runs, plus 2 KB. lib/elflaunch makes it the
+-- launch's -stackkb.
+local STACK_KB = { xtensa = 17, rv32 = 16 }
+
+-- With lib/elflaunch (firmware with _elf_launch_fits) the launch first checks
+-- the internal RAM it takes and can offer to turn Bluetooth off for the game;
+-- older firmware launches at once with the arguments as given.
+local function launch_module(args, on_cancel)
+    local ok, elflaunch = pcall(require, "lib/elflaunch")
+    if ok and _elf_launch_fits then
+        elflaunch.launch("SNES", args, STACK_KB, on_cancel)
+    else
+        _launch_elf(table.unpack(args))
+    end
+end
+
 local function show_screen(builder)
     local old = scr
     scr = root:Object({
@@ -322,22 +339,57 @@ local create_settings_screen
 -- internal SRAM. BLE and WiFi hold enough of that pool that the worker cannot
 -- spawn; the module then renders on Core 0, which runs but is what Accuracy
 -- already does. This prompt exists so that picking Speed actually gets it.
--- The second argument to the _*_set_enabled bindings applies the change
--- without writing prefs, so the next boot restores whatever the user had set;
--- they are NOT switched back on when the module exits.
-local function radios_on()
-    return _ble_get_enabled(), _wifi_get_enabled()
+-- Both radios are switched off without writing prefs (persist false), so the
+-- next boot restores whatever the user had set; they are NOT switched back on
+-- when the module exits. Firmware with _proto_slots switches each radio by
+-- putting its protocol slot on "none" (_proto_set); older firmware has
+-- _ble_get_enabled / _ble_set_enabled and _wifi_get_enabled /
+-- _wifi_set_enabled.
+local function ble_on()
+    if type(_proto_slots) == "function" then
+        return require("lib/protopick").active("ble") ~= "none"
+    end
+    return _ble_get_enabled()
 end
 
+local function wifi_on()
+    if type(_proto_slots) == "function" then
+        return require("lib/protopick").active("wifi") ~= "none"
+    end
+    return _wifi_get_enabled()
+end
+
+local function radios_on()
+    return ble_on(), wifi_on()
+end
+
+-- true, or false and the reason a radio stayed on (when Bluetooth stays on,
+-- WiFi is left as it is).
 local function radios_off()
-    if _ble_get_enabled() then _ble_set_enabled(false, false) end
-    if _wifi_get_enabled() then _wifi_set_enabled(false, false) end
+    if ble_on() then
+        if type(_proto_slots) == "function" then
+            local ok, reason = _proto_set("ble", "none", false)
+            if not ok then return false, "Bluetooth did not turn off: " .. tostring(reason) end
+        else
+            _ble_set_enabled(false, false)
+        end
+    end
+    if wifi_on() then
+        if type(_proto_slots) == "function" then
+            local ok, reason = _proto_set("wifi", "none", false)
+            if not ok then return false, "WiFi did not turn off: " .. tostring(reason) end
+        else
+            _wifi_set_enabled(false, false)
+        end
+    end
+    return true
 end
 
 -- Deferred launch: the firmware tears Lua down, runs the module, then
 -- recreates Lua and returns to the launcher. The 50ms timer lets the caller's
--- status text paint before Lua goes away.
-local function launch_now()
+-- status text paint before Lua goes away. on_cancel runs when no launch
+-- happens (lib/elflaunch).
+local function launch_now(on_cancel)
     local km = kb:keymap_string()
     local ts = kb:trkball_string()
     local rom = found_roms[selected_rom]
@@ -345,9 +397,10 @@ local function launch_now()
         period = 50,
         cb = function(t)
             t:delete()
-            -- -stackkb 24 is a ceiling: the firmware caps the module task
-            -- there instead of taking a 32KB rung, which leaves internal
-            -- SRAM for the render worker.
+            -- -stackkb 24 is for firmware without lib/elflaunch, which takes
+            -- it as a ceiling: the module task stops there instead of taking
+            -- a 32KB rung, which leaves internal SRAM for the render worker.
+            -- launch_module sets the exact stack (STACK_KB).
             local args = { ELF_PATH, to_vfs_path(rom.path),
                 "-stackkb", "24",
                 "-render", tostring(renderer),
@@ -362,7 +415,7 @@ local function launch_now()
                 local tl = pad:zones()
                 if tl then _elf_touch_layout(tl) end
             end
-            _launch_elf(table.unpack(args))
+            launch_module(args, on_cancel)
         end
     }
 end
@@ -449,7 +502,7 @@ create_main_screen = function()
                 return
             end
             status:set{ text = "Loading..." }
-            launch_now()
+            launch_now(function() status:set{ text = "Ready to play" } end)
         end)
 
         local ctrlBtn = c:Button{ w = lvgl.PCT(48), h = 34 }
@@ -655,7 +708,7 @@ create_radio_screen = function()
                  .. "Continue turns BOTH of them off\n"
                  .. "before the game starts. They stay\n"
                  .. "off after you quit - turn them\n"
-                 .. "back on in Settings > Wireless,\n"
+                 .. "back on in Settings (Ble, Wifi),\n"
                  .. "or restart the device.\n\n"
                  .. "The Accuracy renderer runs\n"
                  .. "without shutting anything down.",
@@ -674,8 +727,12 @@ create_radio_screen = function()
                 period = 50,
                 cb = function(t)
                     t:delete()
-                    radios_off()
-                    launch_now()
+                    local ok, err = radios_off()
+                    if not ok then
+                        msg:set{ text = err }
+                        return
+                    end
+                    launch_now(function() create_main_screen() end)
                 end
             }
         end)

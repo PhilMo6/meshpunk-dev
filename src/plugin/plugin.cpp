@@ -415,7 +415,8 @@ static bool plugin_load(const char* path, char* err, size_t errcap) {
     if (!s) { heap_caps_free(buf); snprintf(err, errcap, "no PSRAM for the session"); return false; }
     for (int i = 0; i < PLUGIN_MAX_FILES; i++) s->files[i].fd = -1;
 
-    s->mod = elf_load_ex(buf, size, plugin_exports, seg_alloc, seg_free, nullptr);
+    s->mod = elf_load_ex(buf, size, plugin_exports, seg_alloc, seg_free, nullptr,
+                         nullptr, nullptr);
     heap_caps_free(buf);
     if (!s->mod) {
         session_free(s);

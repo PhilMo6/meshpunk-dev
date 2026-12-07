@@ -3,8 +3,6 @@
 
 #include <Arduino.h>
 #include <RadioLib.h>
-#include <ctype.h>
-#include <string.h>
 
 #include "../meshpunk_sync.h"   // SPI_LOCK/UNLOCK, SLog
 
@@ -27,6 +25,9 @@ static SX1262*    s_sx1262 = nullptr;
 // The chip's IRQ GPIO (radio_chip.h irqGpio()), -1 where there is none; set
 // by a successful radio_hal_begin().
 static int        s_irq_gpio = -1;
+// The chip's name in lower case (radio_hal_chip_id()); written by
+// radio_hal_begin().
+static char       s_chip_id[16] = "";
 
 // Last-programmed state the recovery/score paths need back: operating
 // frequency (image recalibration after an AGC reset), spreading factor
@@ -109,7 +110,15 @@ bool radio_hal_begin() {
     // the board every boot.
     SLog.println("[RADIO] chip not driven after the failed begin(): radio off");
     s_chip = nullptr;
+    s_chip_id[0] = '\0';
   } else {
+    // radio_hal_chip_id(): the adapter's name, in lower case.
+    const char* n = s_chip->name();
+    size_t i = 0;
+    for (; n[i] && i < sizeof(s_chip_id) - 1; i++) {
+      s_chip_id[i] = (n[i] >= 'A' && n[i] <= 'Z') ? (char)(n[i] - 'A' + 'a') : n[i];
+    }
+    s_chip_id[i] = '\0';
     s_irq_gpio = s_chip->irqGpio();
     if (s_irq_gpio >= 0) {
       SLog.printf("[RADIO] IRQ register read only while its line (GPIO%d) is high\n",
@@ -185,7 +194,7 @@ uint8_t radio_hal_last_sf() { return s_last_sf; }
 // ── Raw ops (protocol modules) ───────────────────────────────────────────────
 
 // Armed-in-RX tracking (every transition below updates it; every protocol
-// module drives the chip through these raw ops via the MeshHostApi table).
+// module drives the chip through these raw ops via the LoraHostApi table).
 static volatile bool s_in_recv = false;
 
 bool radio_hal_start_receive() {
@@ -353,6 +362,39 @@ void radio_hal_reset_agc() {
   s_in_recv = false;
 }
 
+const char* radio_hal_chip_id() { return s_chip_id; }
+
+// Retune (radio_hal.h). The frequency the chip took is recorded under the
+// SPI lock, where radio_hal_reset_agc() reads it. The receiver counts as
+// stopped afterwards, whatever state the chip was in (an SX1262 image
+// calibration ends in standby): radio_hal_start_receive() starts it on the
+// new frequency.
+bool radio_hal_set_frequency(float mhz) {
+  if (!s_chip) return false;
+  SPI_LOCK();
+  int16_t s = s_chip->retune(mhz);
+  if (s == RADIOLIB_ERR_NONE) s_last_freq_mhz = mhz;
+  SPI_UNLOCK();
+  s_in_recv = false;
+  return s == RADIOLIB_ERR_NONE;
+}
+
+// ── Standby receive ──────────────────────────────────────────────────────────
+
+// radio_hal_standby_rx(): written by the protocol (mesh task or Lua task),
+// read by the standby loop on the Lua task.
+static volatile bool s_standby_rx = true;
+
+void radio_hal_set_standby_rx(bool rx) {
+  if (rx != s_standby_rx) {
+    SLog.printf("[RADIO] standby: radio wake %s\n",
+                rx ? "on" : "off (the protocol asked for no receive)");
+  }
+  s_standby_rx = rx;
+}
+
+bool radio_hal_standby_rx() { return s_standby_rx; }
+
 // ── Antenna switch ───────────────────────────────────────────────────────────
 
 bool radio_hal_antenna_switch() {
@@ -391,38 +433,4 @@ const char* radio_hal_set_antenna(bool external) {
   (void)external;
   return "no antenna switch on this board";
 #endif
-}
-
-// ── Boot protocol selector ───────────────────────────────────────────────────
-
-static char s_proto_requested[16] = "meshcore";
-static char s_proto_active[16]    = "meshcore";
-
-// Lowercase [a-z0-9_], 1..15 chars; anything else -> "meshcore".
-static void sanitize_proto_id(char* out, size_t out_sz, const char* id) {
-  size_t n = 0;
-  if (id) {
-    for (const char* c = id; *c && n < out_sz - 1; c++) {
-      char ch = (char)tolower((unsigned char)*c);
-      if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_') {
-        out[n++] = ch;
-      } else {
-        n = 0;
-        break;
-      }
-    }
-  }
-  out[n] = '\0';
-  if (n == 0) strncpy(out, "meshcore", out_sz - 1);
-}
-
-void lora_proto_set_requested(const char* id) {
-  sanitize_proto_id(s_proto_requested, sizeof(s_proto_requested), id);
-}
-
-const char* lora_proto_requested() { return s_proto_requested; }
-const char* lora_proto_active()    { return s_proto_active; }
-
-void lora_proto_mark_active(const char* id) {
-  sanitize_proto_id(s_proto_active, sizeof(s_proto_active), id);
 }

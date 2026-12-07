@@ -10,6 +10,7 @@ local lvgl  = require("lvgl")
 local apps  = require("lib/apps")
 local nav   = require("lib/nav")
 local theme = require("lib/theme")
+local protopick = require("lib/protopick")
 
 local root = apps.new_root()
 root:set { w = lvgl.HOR_RES(), h = lvgl.VER_RES(), pad_all = 0, border_width = 0, bg_opa = 0 }
@@ -31,41 +32,10 @@ back_btn:Label { text = "Home", align = lvgl.ALIGN.CENTER }
 local status = content:Label { text = "", w = lvgl.PCT(100), h = 16 }
 
 -- ── Protocol slot ───────────────────────────────────────────────────────────
-content:Label { text = "-- BLE protocol --", w = lvgl.PCT(100), h = 16 }
-
-local rows = {}   -- id -> { lbl = <label>, disp = <display text> }
-
-local function refresh_rows()
-    local req, active, running = _ble_proto_get()
-    for id, row in pairs(rows) do
-        local tag = ""
-        if id == req then
-            tag = (id == active and running) and "  [running]" or "  [selected]"
-        end
-        row.lbl.text = row.disp .. tag
-    end
-end
-
-local function add_row(id, disp)
-    local btn = content:Button { w = lvgl.PCT(100), h = 30 }
-    local lbl = btn:Label { align = lvgl.ALIGN.LEFT_MID }
-    rows[id] = { lbl = lbl, disp = disp }
-    btn:onClicked(function()
-        local ok, reason = _ble_proto_set(id)
-        if ok then
-            status.text = (id == "none") and "BLE off" or ("BLE: " .. id)
-        else
-            status.text = id .. " refused: " .. (reason or "?")
-        end
-        refresh_rows()
-    end)
-end
-
-for _, p in ipairs(_ble_proto_list() or {}) do
-    add_row(p.id, p.name .. (p.requires and ("  (needs " .. p.requires .. ")") or ""))
-end
-add_row("none", "none (BLE off)")
-refresh_rows()
+-- Heading "-- BLE protocol --", one row per installed protocol and the
+-- "none (BLE off)" row; a tap reports "BLE: <id>", "BLE off" or the refusal.
+local picker = protopick.section(content, "ble", { status = status })
+local refresh_rows = picker.refresh
 
 -- ── MeshCore app link (companion) ───────────────────────────────────────────
 -- The companion bindings are compiled out on builds without it; the protocol
@@ -79,17 +49,21 @@ content:Label { text = "-- MeshCore app link --", w = lvgl.PCT(100), h = 16 }
 local lbl_conn = content:Label { text = "", w = lvgl.PCT(100), h = 16 }
 
 local function refresh_conn()
-    local req, active, running = _ble_proto_get()
-    if req == "none" then
+    local rec = protopick.slot("ble")
+    if rec.running and rec.active == "meshcore_companion" then
+        lbl_conn.text = _ble_is_connected() and "Connected" or "Waiting for app..."
+    elseif rec.saved == "none" then
         lbl_conn.text = "BLE off"
-    elseif req ~= "meshcore_companion" then
+    elseif rec.saved ~= "meshcore_companion" then
         lbl_conn.text = "Another BLE protocol is selected"
-    elseif not running then
+    elseif protopick.active("lora") ~= "meshcore" then
         lbl_conn.text = "Not running (needs the MeshCore protocol)"
-    elseif _ble_is_connected() then
-        lbl_conn.text = "Connected"
     else
-        lbl_conn.text = "Waiting for app..."
+        -- The app link is the saved choice and the MeshCore LoRa protocol
+        -- runs: the slot was switched to "none" without saving
+        -- (lib/dictation, the Snes launcher), or the firmware refused the app
+        -- link at boot and a notice names the reason.
+        lbl_conn.text = "BLE off"
     end
 end
 refresh_conn()
@@ -100,8 +74,8 @@ local bc_on = _ble_get_bond_clear()
 local function bc_text()
     return (bc_on and "[x]" or "[ ]") .. " Ask for PIN on every reconnect"
 end
-local btn_bc = content:Button { w = lvgl.PCT(100), h = 30 }
-local lbl_bc = btn_bc:Label { text = bc_text(), align = lvgl.ALIGN.LEFT_MID }
+local btn_bc = content:Button { w = lvgl.PCT(100), h = lvgl.SIZE_CONTENT }
+local lbl_bc = btn_bc:Label { text = bc_text(), w = lvgl.PCT(100) }
 
 btn_bc:onClicked(function()
     bc_on = not bc_on

@@ -902,6 +902,13 @@ class SX126x: public PhysicalLayer {
     const char* chipType = NULL;
     uint8_t bandwidth = 0;
     float freqMHz = 0;
+    // MESHPUNK: the band the last image calibration covered, CalibrateImage's
+    // freq1 and freq2 in MHz; 0 / 0 (none) after a reset, a cold sleep, a
+    // failed CalibrateImage, or a Calibrate with the image block (which
+    // calibrates 902-928 MHz, DS 9.2.1), so that setFrequency calibrates for
+    // its own frequency next.
+    float calImgMinMHz = 0;
+    float calImgMaxMHz = 0;
     
     // Allow subclasses to define different TX modes
     uint8_t txMode = Module::MODE_TX;

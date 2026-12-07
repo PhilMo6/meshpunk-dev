@@ -1,9 +1,10 @@
-// The MeshCore phone companion as the package's BLE-slot component
-// (bleproto_ops — its own elf beside the package's loraproto_ops elf).
-// Replaces the firmware lifecycle trio (ble_companion_init_early/start/stop):
-// the NimBLE stack stays firmware, driven through the BleHostApi serial
-// transport; McBleSerial adapts it back to the BaseSerialInterface the
-// companion handler consumes.
+// The MeshCore phone companion as the package's BLE-slot protocol
+// (bleproto_ops, its own elf beside the package's loraproto_ops elf). It
+// needs "lora:meshcore" (proto_needs below): its imports of the package's
+// mesh code (PunkMesh, the shim, the_mesh) are linked against the loaded
+// MeshCore module. The NimBLE stack is firmware, driven through the
+// BleHostApi serial transport; McBleSerial adapts it to the
+// BaseSerialInterface the companion handler consumes.
 
 #include "punkmesh.h"
 
@@ -56,17 +57,23 @@ public:
 static McBleSerial s_serial;
 
 // ── BleProtoOps ─────────────────────────────────────────────────────────────
-static bool bp_init(const BleHostApi* host) {
-    if (!host || host->abi < 1) return false;
-    MCB = host;
+// host: the firmware's const BleHostApi*; dir: this module's install folder
+// (unused).
+static bool bp_init(const void* host, const char* dir) {
+    (void)dir;
+    const BleHostApi* api = (const BleHostApi*)host;
+    if (!api || api->host.abi < 2) return false;
+    MCB = api;
     return true;
 }
 
 static bool bp_start(void) {
-    if (!the_mesh) return false;   // requires_lora belt — selector enforces
+    // the_mesh is the LoRa module's; the engine selects this protocol only
+    // while "lora:meshcore" is active (needs below).
+    if (!the_mesh) return false;
     s_serial.enable();
     ble_companion_attach(*the_mesh, s_serial);
-    MCB->log("companion up (package)");
+    MCB->host.log("companion up (package)");
     return true;
 }
 
@@ -79,16 +86,26 @@ static void bp_stop(void) {
     if (MCB) MCB->transport_close();
 }
 
+// The protocol and the build of it this one is linked against (proto_abi.h):
+// the firmware reads this string before it links the module. MC_PAIR_ID is
+// the id build.ps1 gives both elfs of one build (mcmain.cpp proto_pair).
+#define MC_STR2(x) #x
+#define MC_STR(x)  MC_STR2(x)
+extern "C" const char proto_needs[] = "lora:meshcore@" MC_STR(MC_PAIR_ID);
+
 extern "C" const BleProtoOps bleproto_ops = {
     BLE_PROTO_ABI_VERSION,
     "meshcore_companion",
     "MeshCore app link",
-    "meshcore",     // proxies this package's mesh
+    proto_needs,        // proxies this package's mesh
     bp_init,
     bp_start,
     bp_loop,
     bp_stop,
     nullptr,        // flush: the companion holds no unpersisted state
+    nullptr,        // lua_open
+    nullptr,        // lua_close
+    nullptr,        // lua_tick
 };
 
 #endif  // BLE_COMPANION_ENABLED

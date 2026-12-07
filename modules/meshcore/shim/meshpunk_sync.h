@@ -13,7 +13,7 @@
 //    locks likewise.
 //  - UsbFlashGuard: no-op at this layer (tracked as a host-side stdio
 //    concern — see the campaign ledger).
-//  - SLog: the shim Serial (line-buffered onto H->log).
+//  - SLog: the shim Serial (line-buffered onto H->host.log).
 //  - FreeRTOS queue surface: real kernel objects via host exports; the
 //    RxEvent queue is module-owned (created in the package init).
 
@@ -101,5 +101,5 @@ struct RxEvent {
   int32_t  rtt;           // ACK: round-trip ms (>=0 delivered, <0 failed/timeout)
 };
 
-// ── Log (shim Serial: line-buffered onto H->log) ────────────────────────────
+// ── Log (shim Serial: line-buffered onto H->host.log) ───────────────────────
 #define SLog Serial

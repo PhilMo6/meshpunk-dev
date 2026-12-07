@@ -47,6 +47,7 @@ local nav   = require("lib/nav")
 local theme = require("lib/theme")
 local sound = require("lib/sound")
 local utils = require("lib/utils")
+local protopick = require("lib/protopick")
 
 local W, H      = lvgl.HOR_RES(), lvgl.VER_RES()
 local NAME      = "Sentry"                -- title, mic session owner
@@ -957,7 +958,7 @@ end
 -- MeshCore sends to the first contact (list order) whose name starts with
 -- the given name; that contact, when it is not `p`.
 local function prefix_catch(p, peers)
-    local proto = _lora_proto()
+    local proto = protopick.active("lora")
     if proto ~= "meshcore" then return nil end
     for _, q in ipairs(peers) do
         if q.name:sub(1, #p.name) == p.name then
@@ -981,7 +982,7 @@ show_picker = function(filter)
         local c = content_of(v)
         c:Label { text = "Send to", w = lvgl.PCT(70), h = 22 }
         local back = button(c, "Back", lvgl.PCT(28), 22, function() show_main() end)
-        local proto = _lora_proto()
+        local proto = protopick.active("lora")
         local head = #rows .. " of " .. #peers .. " contacts (" .. tostring(proto) .. ")"
         if #peers >= MAX_PEERS then head = head .. "; the list holds " .. MAX_PEERS .. " at most" end
         c:Label { text = head, w = lvgl.PCT(100) }

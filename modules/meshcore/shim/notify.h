@@ -14,7 +14,7 @@ enum NotifyChannelMode : uint8_t {
 };
 
 static inline void notify_post(const char* text) {
-    if (MCH) MCH->notify_post(text);
+    if (MCH) MCH->host.notify_post(text);
 }
 static inline void notify_message_alert(void) {
     if (MCH) MCH->notify_message_alert();

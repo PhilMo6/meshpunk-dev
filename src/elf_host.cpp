@@ -13,7 +13,8 @@
 #include "tdeck_link.h"    // peer link: gblink + dgram veneers, module-exit detach
 #include "net_bridge.h"    // module sockets: close-all after every run
 #include "screenshot.h"    // screen capture staging + PNG writer
-#include "radio/ble_proto.h"    // ble_proto_stop/resume: _ble_launch_pause
+#include "radio/proto_slot.h"   // proto_slot_find, proto_slot_launch_pause/_resume_all, proto_slot_running
+#include "radio/ble_slot.h"     // ble_slot(): _elf_launch_fits
 
 #include <Arduino.h>
 #include <Ticker.h>
@@ -1060,7 +1061,8 @@ void* elf_usb_driver_load(const char* path, const void** out_ops) {
     if (!buf) { usb_ulog("drv: read failed: %s", path); return NULL; }
 
     elf_module_t* mod = elf_load_ex(buf, size, driver_exports,
-                                    drv_seg_alloc, drv_seg_free, NULL);
+                                    drv_seg_alloc, drv_seg_free, NULL,
+                                    NULL, NULL);
     heap_caps_free(buf);
     if (!mod) {
         usb_ulog("drv: load failed (%s) — pool free %uB",
@@ -1089,13 +1091,13 @@ void elf_usb_driver_unload(void* mod) {
     usb_ulog("drv: unloaded (pool %uB free)", (unsigned)usb_pool_free_bytes());
 }
 
-// ── LoRa-protocol modules (.loraproto.elf) ──────────────────────────────────
-// Symbols a protocol module may import. Richer than driver_exports
-// (protocols persist NodeDB/config via stdio-over-VFS and format text), but
-// still no malloc — module memory comes from MeshHostApi mem_alloc (the
-// protocol pool). APPEND-ONLY: fielded protocol elfs resolve against this
-// table; the module build.ps1 UND audit is what grows it (e.g. mbedtls
-// entry points for the vendor crypto).
+// ── Protocol modules (.loraproto.elf, .bleproto.elf, ...) ───────────────────
+// Symbols a protocol module of any slot may import. Richer than
+// driver_exports (protocols persist NodeDB/config via stdio-over-VFS and
+// format text), but still no malloc — module memory comes from the host
+// API's mem_alloc (the protocol pool). APPEND-ONLY: fielded protocol elfs
+// resolve against this table; the module build.ps1 UND audit is what grows
+// it (e.g. mbedtls entry points for the vendor crypto).
 
 // src/radio/proto_crypto.cpp — the meshtastic-lite crypto seam.
 extern "C" {
@@ -1187,7 +1189,7 @@ static const elf_symbol_t proto_exports[] = {
     { "rename",    (void*)proto_rename },
     // newlib errno accessor (libm error paths reference it).
     { "__errno",   (void*)__errno },
-    // Lua C API (ABI v2 lua_open surface): the protocol registers its own
+    // Lua C API (the lua_open surface, proto_abi.h): the protocol registers its own
     // bindings into the firmware's lua_State. The common macro forms resolve
     // to these (lua_pushcfunction→pushcclosure, lua_pcall→pcallk,
     // lua_tostring→tolstring, luaL_checkstring→checklstring,
@@ -1336,108 +1338,88 @@ static const elf_symbol_t proto_exports[] = {
 static void* proto_seg_alloc(size_t size, void*) { return proto_pool_alloc(size); }
 static void  proto_seg_free(void* p, void*)      { proto_pool_free(p); }
 
-// Load one LoRa-protocol module from a drive-prefixed path
-// ("L:/meshpunk/lora_protos/mtlite/mtlite.loraproto.elf"). Returns the
-// module handle (NULL on any failure, reason logged) and the exported ops
-// struct via out_ops. Boot context (setup(), before the mesh task exists).
-// The loaded LoRa-protocol module (dependent BLE-protocol elfs resolve their
-// leftover imports against its exports — see ble_import_fallback below).
-static void* s_lora_proto_mod = nullptr;
+// ── Loading a protocol module of any slot ───────────────────────────────────
+// Segments in the protocol pool, imports from proto_exports[]. A protocol
+// that depends on another protocol's module (the meshcore companion imports
+// PunkMesh from the MeshCore module) exports the dependency as the string
+// `proto_needs` ("<slot>:<id>", proto_abi.h). At the module's first import
+// that proto_exports[] lacks, the load reads that string and the abi word of
+// the module's table from the module being loaded and hands both to the
+// caller's `resolve`; every such import is then looked up in the exports
+// (instruction-side) of the module `resolve` returned. An import that is
+// found nowhere fails the load.
 
-void* elf_loraproto_load(const char* path, const void** out_ops) {
+struct ProtoLoad {
+    const char*          export_sym;
+    elf_proto_resolve_fn resolve;
+    void*                ctx;
+    elf_module_t*        dep;     // the module `resolve` returned
+    bool                 asked;   // `resolve` was consulted for this load
+};
+
+// elf_load_ex's import resolver for a protocol module load.
+static void* proto_load_import(const char* name, elf_module_t* loading, void* ctx) {
+    ProtoLoad* pl = (ProtoLoad*)ctx;
+    if (!pl->asked) {
+        pl->asked = true;
+        if (pl->resolve) {
+            // The table's first word and a char array: neither holds a
+            // pointer, so both read right before the module is relocated.
+            const uint32_t* table = (const uint32_t*)elf_lookup(loading, pl->export_sym);
+            const char* needs = (const char*)elf_lookup(loading, "proto_needs");
+            pl->dep = (elf_module_t*)pl->resolve(needs, table ? *table : 0, pl->ctx);
+        }
+    }
+    return pl->dep ? elf_lookup_remapped(pl->dep, name) : nullptr;
+}
+
+void* elf_proto_load(const char* path, const char* export_sym,
+                     elf_proto_resolve_fn resolve, void* ctx,
+                     const char* tag, const void** out_ops) {
     *out_ops = NULL;
     uint32_t size = 0;
     void* buf = meshpunk_read_all(path, &size);
-    if (!buf) { SLog.printf("[PROTO] read failed: %s\n", path); return NULL; }
+    if (!buf) { SLog.printf("[%s] read failed: %s\n", tag, path); return NULL; }
 
+    ProtoLoad pl = { export_sym, resolve, ctx, nullptr, false };
     elf_module_t* mod = elf_load_ex(buf, size, proto_exports,
-                                    proto_seg_alloc, proto_seg_free, NULL);
+                                    proto_seg_alloc, proto_seg_free, NULL,
+                                    proto_load_import, &pl);
     heap_caps_free(buf);
     if (!mod) {
-        SLog.printf("[PROTO] elf load failed (%s) — pool free %uB\n",
-                    path, (unsigned)proto_pool_free_bytes());
+        SLog.printf("[%s] elf load failed (%s) — pool free %uB\n",
+                    tag, path, (unsigned)proto_pool_free_bytes());
         return NULL;
     }
 
-    const void* ops = elf_lookup(mod, "loraproto_ops");
+    const void* ops = elf_lookup(mod, export_sym);
     if (!ops) {
-        SLog.printf("[PROTO] no loraproto_ops export: %s\n", path);
+        SLog.printf("[%s] no %s export: %s\n", tag, export_sym, path);
         elf_unload(mod);
         return NULL;
     }
-    s_lora_proto_mod = mod;
 
     // C++ statics with vtables need their constructors run (no crt in
-    // module land); host-independent by contract — MeshHostApi arrives
+    // module land); host-independent by contract — the host API arrives
     // later, at init().
     elf_run_ctors(mod);
 
     uint32_t ts = 0, te = 0;
     elf_text_range(mod, &ts, &te);
-    SLog.printf("[PROTO] loaded %s text %08X-%08X pool %uB free\n",
-                path, (unsigned)ts, (unsigned)te, (unsigned)proto_pool_free_bytes());
+    SLog.printf("[%s] loaded %s text %08X-%08X pool %uB free\n",
+                tag, path, (unsigned)ts, (unsigned)te, (unsigned)proto_pool_free_bytes());
     *out_ops = ops;
     return mod;
 }
 
-void elf_loraproto_unload(void* mod) {
-    if (!mod) return;
-    if (mod == s_lora_proto_mod) s_lora_proto_mod = nullptr;
-    elf_unload((elf_module_t*)mod);
-    SLog.printf("[PROTO] unloaded (pool %uB free)\n", (unsigned)proto_pool_free_bytes());
-}
-
-// ── BLE-slot protocol modules (.bleproto.elf) ───────────────────────────────
-// Same pool, same export table, plus ONE addition: unresolved imports fall
-// back to the LOADED LoRa-protocol elf's own exports (instruction-side).
-// That is how a coupled protocol (the meshcore companion importing PunkMesh)
-// links against its LoRa protocol at load time — and how the dependency
-// enforces itself: under any other LoRa protocol those imports miss and the
-// load is refused, loudly. Standalone BLE protocols import nothing extra.
-
-static void* ble_import_fallback(const char* name) {
-    return s_lora_proto_mod
-               ? elf_lookup_remapped((elf_module_t*)s_lora_proto_mod, name)
-               : nullptr;
-}
-
-void* elf_bleproto_load(const char* path, const void** out_ops) {
-    *out_ops = NULL;
-    uint32_t size = 0;
-    void* buf = meshpunk_read_all(path, &size);
-    if (!buf) { SLog.printf("[BLEPROTO] read failed: %s\n", path); return NULL; }
-
-    elf_set_symbol_fallback(ble_import_fallback);
-    elf_module_t* mod = elf_load_ex(buf, size, proto_exports,
-                                    proto_seg_alloc, proto_seg_free, NULL);
-    elf_set_symbol_fallback(NULL);
-    heap_caps_free(buf);
-    if (!mod) {
-        SLog.printf("[BLEPROTO] elf load failed (%s) — pool free %uB\n",
-                    path, (unsigned)proto_pool_free_bytes());
-        return NULL;
-    }
-
-    const void* ops = elf_lookup(mod, "bleproto_ops");
-    if (!ops) {
-        SLog.printf("[BLEPROTO] no bleproto_ops export: %s\n", path);
-        elf_unload(mod);
-        return NULL;
-    }
-
-    elf_run_ctors((elf_module_t*)mod);   // static vptrs (the 5f boot loop)
-
-    SLog.printf("[BLEPROTO] loaded %s, pool %uB free\n",
-                path, (unsigned)proto_pool_free_bytes());
-    *out_ops = ops;
-    return mod;
-}
-
-void elf_bleproto_unload(void* mod) {
+void elf_proto_unload(void* mod, const char* tag) {
     if (!mod) return;
     elf_unload((elf_module_t*)mod);
-    SLog.printf("[BLEPROTO] unloaded (pool %uB free)\n",
-                (unsigned)proto_pool_free_bytes());
+    SLog.printf("[%s] unloaded (pool %uB free)\n", tag, (unsigned)proto_pool_free_bytes());
+}
+
+const void* elf_proto_lookup(void* mod, const char* name) {
+    return mod ? elf_lookup((elf_module_t*)mod, name) : nullptr;
 }
 
 // ── Screenshot capture ──────────────────────────────────────────────────────
@@ -3101,17 +3083,6 @@ static void* launch_image_take(size_t size, void* ctx) {
     return im->mem;
 }
 
-// Bluetooth that _ble_launch_pause stopped for a launch comes back when the
-// module run is over, before Lua is rebuilt; a failure is posted to the bell.
-static bool s_ble_resume_after_module = false;
-
-static void ble_launch_resume(void) {
-    if (!s_ble_resume_after_module) return;
-    s_ble_resume_after_module = false;
-    if (!ble_proto_resume())
-        notify_post("Bluetooth did not come back after the game: select it again in Settings > Ble.");
-}
-
 // elf_image_size() of a module file, from the file's first bytes. 0 when
 // they cannot be read or do not hold the file's program header table.
 static uint32_t launch_image_size(const char* path) {
@@ -3174,7 +3145,7 @@ int elf_host_run_pending(void) {
             snprintf(msg, sizeof(msg), "App launch failed: can't read %s", base);
             notify_post(msg);
         }
-        ble_launch_resume();
+        proto_slot_launch_resume_all();
         s_elf_running = false;
         return -3;
     }
@@ -3224,7 +3195,7 @@ int elf_host_run_pending(void) {
         char msg[192];   // == NOTIFY_LOG_TEXT_MAX (notify.cpp truncates above it)
         launch_ram_msg(msg, sizeof(msg), base);
         notify_post(msg);
-        ble_launch_resume();
+        proto_slot_launch_resume_all();
         s_elf_running = false;
         return -2;
     }
@@ -3332,7 +3303,8 @@ int elf_host_run_pending(void) {
 
     // Load and relocate. The loader's segment block is s_launch_img.
     elf_module_t* mod = elf_load_ex(elf_data, elf_size, host_exports,
-                                    launch_image_take, NULL, &s_launch_img);
+                                    launch_image_take, NULL, &s_launch_img,
+                                    NULL, NULL);
     heap_caps_free(elf_data); // raw ELF data no longer needed
     elf_data = NULL;
     // A load that stopped before its segment allocation did not take the block.
@@ -3497,7 +3469,10 @@ int elf_host_run_pending(void) {
         }
         notify_post(msg);
     }
-    ble_launch_resume();
+    // A protocol slot that _proto_launch_pause stopped for this run comes back
+    // here, before Lua is rebuilt (also on the early returns above); one that
+    // does not posts its slot's resume_fail_text to the bell.
+    proto_slot_launch_resume_all();
     s_elf_running = false;
     return result;
 }
@@ -3549,7 +3524,7 @@ static int lua_elf_touch_layout(lua_State* L) {
 // again: the module task's stack ("-stackkb N", else the ladder's last
 // rung), its control block and the I/O bounce buffer. need_kb = their sum,
 // largest_kb = the largest free internal block before the test, ble_running
-// = the Bluetooth companion runs (_ble_launch_pause stops it for a launch).
+// = the BLE slot's protocol runs (_proto_launch_pause stops it for a launch).
 static int lua_elf_launch_fits(lua_State* L) {
     const int n = lua_gettop(L) < ELF_MAX_ARGS ? lua_gettop(L) : ELF_MAX_ARGS;
     const char* args[ELF_MAX_ARGS];
@@ -3571,7 +3546,7 @@ static int lua_elf_launch_fits(lua_State* L) {
     lua_pushboolean(L, fits);
     lua_pushinteger(L, (lua_Integer)((need + 1023) / 1024));
     lua_pushinteger(L, (lua_Integer)(largest / 1024));
-    lua_pushboolean(L, ble_proto_running());
+    lua_pushboolean(L, proto_slot_running(ble_slot()));
     return 4;
 }
 
@@ -3579,26 +3554,14 @@ void elf_host_register_lua(lua_State* L) {
     lua_register(L, "_launch_elf", lua_launch_elf);
     lua_register(L, "_elf_touch_layout", lua_elf_touch_layout);
     lua_register(L, "_elf_launch_fits", lua_elf_launch_fits);
-    // _ble_launch_pause(on): on = Bluetooth stops now, the saved setting
-    // unchanged, and comes back when the next module run is over; returns
-    // whether it was running. off = it comes back now (a launch that did not
-    // happen); returns whether it runs.
-    lua_register(L, "_ble_launch_pause", [](lua_State* L) -> int {
-        if (lua_toboolean(L, 1)) {
-            const bool was = ble_proto_running();
-            if (was) {
-                ble_proto_stop();
-                s_ble_resume_after_module = true;
-            }
-            lua_pushboolean(L, was);
-        } else {
-            bool runs = ble_proto_running();
-            if (s_ble_resume_after_module) {
-                s_ble_resume_after_module = false;
-                runs = ble_proto_resume();
-            }
-            lua_pushboolean(L, runs);
-        }
+    // _proto_launch_pause(slot, on): on = the slot's protocol stops now, the
+    // saved choice unchanged, and comes back when the next module run is
+    // over; returns whether it was running. off = it comes back now (a launch
+    // that did not happen); returns whether it runs. proto_slot_launch_pause
+    // does both and holds the come-back mark. An unknown slot name: false.
+    lua_register(L, "_proto_launch_pause", [](lua_State* L) -> int {
+        ProtoSlot* ps = proto_slot_find(luaL_checkstring(L, 1));
+        lua_pushboolean(L, ps ? proto_slot_launch_pause(ps, lua_toboolean(L, 2) != 0) : false);
         return 1;
     });
 }

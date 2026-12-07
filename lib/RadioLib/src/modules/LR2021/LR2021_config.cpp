@@ -20,6 +20,10 @@
 // apart they span about 1 s.
 #define RADIOLIB_LR2021_CAL_RETRY_DELAY_MS  (100)
 
+// MESHPUNK: a front-end calibration holds within 10 MHz of the frequency it
+// was made at (DS 6.4: recalibrate after a change of more than 10 MHz).
+#define RADIOLIB_LR2021_CAL_FE_SPAN_MHZ     (10.0f)
+
 static const LR2021PaTableEntry_t paOptTableLf[RADIOLIB_LR2021_PA_TABLE_LEN] = {
   { .paDutyCycle = 1, .paSlices = 1, .paVal = 8 },
   { .paDutyCycle = 2, .paSlices = 2, .paVal = 1 },
@@ -95,6 +99,12 @@ int16_t LR2021::setFrequency(float freq) {
 }
 
 int16_t LR2021::setFrequency(float freq, bool skipCalibration) {
+  return(this->setFrequency(freq, skipCalibration, RADIOLIB_LR2021_MAX_CAL_ATTEMPTS));
+}
+
+// MESHPUNK: the number of front-end calibration attempts is an argument
+// (upstream: always RADIOLIB_LR2021_MAX_CAL_ATTEMPTS).
+int16_t LR2021::setFrequency(float freq, bool skipCalibration, int calAttempts) {
   #if RADIOLIB_CHECK_PARAMS
   if(!(((freq >= 150.0f) && (freq <= 1090.0f)) ||
     ((freq >= 1900.0f) && (freq <= 2200.0f)) ||
@@ -104,12 +114,18 @@ int16_t LR2021::setFrequency(float freq, bool skipCalibration) {
   #endif
 
   // check if we need to recalibrate image
+  // MESHPUNK: measured from the frequency of the last front-end calibration
+  // (calFeMHz). Upstream measures 20 MHz from the frequency requested last,
+  // so a run of smaller steps never recalibrates.
   int16_t state;
-  if(!skipCalibration && (fabsf(freq - this->freqMHz) >= RADIOLIB_LR2021_CAL_IMG_FREQ_TRIG_MHZ)) {
+  if(!skipCalibration && (fabsf(freq - this->calFeMHz) > RADIOLIB_LR2021_CAL_FE_SPAN_MHZ)) {
+    // MESHPUNK: no record until an attempt passes: DS 6.4.2 does not say
+    // what a calibration that failed leaves on the chip
+    this->calFeMHz = 0;
     // calibration can fail if there is a strong interfering source
     // run it several times until it passes
     int i = 0;
-    for(; i < RADIOLIB_LR2021_MAX_CAL_ATTEMPTS; i++) {
+    for(; i < calAttempts; i++) {
       // get the nearest multiple of 4 MHz
       uint16_t frequencies[3] = { (uint16_t)((freq / 4.0f) + 0.5f), 0, 0 };
       frequencies[0] |= (freq > RADIOLIB_LR2021_LF_CUTOFF_FREQ) ? RADIOLIB_LR2021_CALIBRATE_FE_HF_PATH : RADIOLIB_LR2021_CALIBRATE_FE_LF_PATH;
@@ -127,16 +143,20 @@ int16_t LR2021::setFrequency(float freq, bool skipCalibration) {
         }
 
         // wait a little while before the next attempt
-        this->mod->hal->delay(RADIOLIB_LR2021_CAL_RETRY_DELAY_MS);   // MESHPUNK: see the define
+        // MESHPUNK: the delay: see the define; no wait after the last attempt
+        if(i + 1 < calAttempts) {
+          this->mod->hal->delay(RADIOLIB_LR2021_CAL_RETRY_DELAY_MS);
+        }
       
       } else {
         // calibration passed
+        this->calFeMHz = 4.0f * (float)(frequencies[0] & 0x7FFF);   // MESHPUNK: the grid point calibrated
         break;
       }
 
     }
 
-    if(i == RADIOLIB_LR2021_MAX_CAL_ATTEMPTS) {
+    if(i >= calAttempts) {
       return(RADIOLIB_ERR_FRONTEND_CALIBRATION_FAILED);
     }
 
@@ -452,6 +472,7 @@ int16_t LR2021::setTCXO(float voltage, uint32_t delay) {
   // check 0 V disable
   if(fabsf(voltage - 0.0f) <= 0.001f) {
     setTcxoMode(0, 0);
+    this->calFeMHz = 0;   // MESHPUNK: no front-end calibration after a reset
     return(reset());
   }
 

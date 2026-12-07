@@ -1,54 +1,41 @@
 #pragma once
 
-// ── Meshpunk LoRa-protocol ABI ───────────────────────────────────────────────
-// The contract between the firmware host and a LoRa protocol package, loaded
-// at boot as a .loraproto.elf module from L:/meshpunk/lora_protos/<id>/.
-// Plain C: this header is included verbatim by protocol-module builds, which
-// have no Arduino headers.
+// ── Meshpunk LoRa protocol-slot ABI ──────────────────────────────────────────
+// The LoRa radio's protocol slot (docs/PROTOCOL_ABI.md). `lora_protocol=` in
+// the settings file picks its protocol; a module is a .loraproto.elf in
+// <drive>:/meshpunk/lora_protos/<id>/ (internal drive first, then the card).
+// The slot's protocol changes at a restart.
 //
-// VERSIONING: both structs are APPEND-ONLY. The loader accepts any module
-// with abi <= LORA_PROTO_ABI_VERSION and gates every access to an appended
-// field on the module's DECLARED abi (an older struct physically ends before
-// the appended fields). The MeshHostApi handed to an older module is the
-// current struct — safe, it reads only its known prefix. A module built
-// against a NEWER abi than the firmware is refused at load, loudly.
-// History: v1 = the original surface; v2 appends lua_open/lua_close/lua_tick
-// (protocol-registered Lua bindings) and clock_suggest; v3 appends the radio
-// airtime/CSMA/recovery ops + batt_mv the MeshCore package's dispatcher
-// needs (radio_time_on_air_ms, radio_current_rssi, radio_reset_agc,
-// radio_set_rx_boost, batt_mv). Pre-v0.4.0 (nothing fielded) the vocabulary
-// was renamed stack→protocol: the export symbol is loraproto_ops (was
-// meshstack_ops) — a same-layout, new-name contract.
+// Plain C. The function table starts with proto_abi.h's ProtoOps and the
+// host API with its ProtoHost; this header adds what the LoRa slot carries
+// after them. The versioning rule is proto_abi.h's.
 //
-// RULES:
-//  - Exactly ONE LoRa protocol is active per boot, chosen by the
-//    firmware_prefs lora_protocol= key. Switching protocols is a reboot.
-//  - loop() runs on mesh_task (Core 1) ONLY, under MESH_LOCK, with bounded
-//    work per call (the task ticks every 2ms). Protocols create no tasks and
-//    install no ISRs in v1 — RX is polled via host->radio_poll_irq().
-//  - send_* / get_peers / get_config / set_config are called from the Lua
-//    core (Core 0) under MESH_LOCK.
-//  - prepare_sleep/note_wake/flush integrate with the power system. NULL
-//    means the protocol needs no sleep-specific work there — correct for
-//    polled protocols (light-sleep standby works: the chip stays armed in
-//    RX, DIO1 level-wakes the host, and the poll loop reads the IRQ register).
-//  - Memory: mem_alloc/mem_free draw from the boot-reserved protocol pool
-//    (PSRAM, frag-safe). Files: modules use the exported fopen family with
-//    VFS paths; init() receives the protocol's own install dir.
+// RULES in addition to proto_abi.h's:
+//  - loop() polls the radio through radio_poll_irq(): the firmware installs
+//    no radio interrupt handler for a protocol.
+//  - send_channel_text, send_text, get_peers, get_config and set_config are
+//    called from the Lua task (Core 0) with the mesh lock held.
+//  - prepare_sleep runs once as a light-sleep standby begins, before its
+//    first sleep, and note_wake once as it ends, after its last; both on
+//    the Lua task with the mesh lock held. NULL = nothing to do. A protocol
+//    that asked for no receive (radio_standby_rx(false)) has its chip put
+//    to sleep between them and does not use the radio there (its loop()
+//    still runs in the standby's awake windows).
+//  - Files: a module uses the exported fopen family with VFS paths.
+//    init()'s dir is the module's install folder; host.data_dir() is the
+//    protocol's data folder on the chosen mesh storage.
 
-#include <stdint.h>
-#include <stdbool.h>
-#include <stddef.h>
+#include "proto_abi.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define LORA_PROTO_ABI_VERSION 3
+// Version 4: the first version with the proto_abi.h layout. The firmware
+// loads version 4 and refuses modules of versions 1 to 3.
+#define LORA_PROTO_ABI_VERSION 4
 
-// One row of get_peers() output — the generic peer surface the launcher/apps
-// can show for any protocol (a protocol's own apps may know richer data via
-// get_config blobs).
+// One row of get_peers() output: the peer surface every protocol offers.
 typedef struct {
     char     id[24];       // protocol-native node id (hex/short form)
     char     name[32];     // display name
@@ -57,33 +44,40 @@ typedef struct {
     float    rssi;
 } LoraProtoPeer;
 
-// Host services passed to init(). All function pointers valid for the
-// lifetime of the boot.
-typedef struct MeshHostApi {
-    uint32_t abi;                    // == LORA_PROTO_ABI_VERSION
+// The LoRa slot's host API.
+typedef struct LoraHostApi {
+    ProtoHost host;                  // shared services (proto_abi.h)
 
-    // ── Radio HAL (exclusive chip ownership while a protocol is active) ──
+    // ── Radio (the protocol owns the chip while it runs) ──
     bool     (*radio_config)(float freq_mhz, float bw_khz, uint8_t sf, uint8_t cr,
                              int8_t tx_dbm_radiated, bool crc,
                              uint8_t sync_word, uint16_t preamble_len);
     bool     (*radio_start_receive)(void);
-    // SX126x IRQ flag snapshot. Where the radio IRQ line is a GPIO the host
-    // reads the register only while that line is high and returns 0
-    // otherwise; the line carries TX_DONE, RX_DONE and HEADER_VALID, so
-    // CRC_ERR, HEADER_ERR and TIMEOUT show only beside one of those.
+    // IRQ flag snapshot. Where the radio IRQ line is a GPIO the host reads
+    // the register only while that line is high and returns 0 otherwise; the
+    // line carries TX_DONE, RX_DONE and HEADER_VALID, so CRC_ERR, HEADER_ERR
+    // and TIMEOUT show only beside one of those.
     uint32_t (*radio_poll_irq)(void);
     int      (*radio_read_packet)(uint8_t* buf, int max_len); // after RX_DONE; re-arms RX
     bool     (*radio_start_send)(const uint8_t* buf, int len);
     void     (*radio_send_finished)(void);                  // after TX_DONE; re-enters RX
-    float    (*radio_last_rssi)(void);
+    float    (*radio_last_rssi)(void);                      // the last packet's
     float    (*radio_last_snr)(void);
     bool     (*radio_standby)(void);
     bool     (*radio_sleep)(void);
+    // Air time of a packet of len_bytes at the current radio parameters, ms.
+    uint32_t (*radio_time_on_air_ms)(int len_bytes);
+    // Instantaneous channel RSSI.
+    float    (*radio_current_rssi)(void);
+    // Full receiver recovery (warm sleep + recalibration). Leaves standby:
+    // the protocol re-enters RX afterwards.
+    void     (*radio_reset_agc)(void);
+    void     (*radio_set_rx_boost)(bool en);
 
     // ── Shared message store (mstore) ──
-    // Callers get paged chat, unread badges, notifications and retention for
-    // free by landing messages here. channel_idx is a record field only
-    // (paths are name-keyed); pass the protocol's own channel ordinal.
+    // A message stored here gets paged chat, unread badges, notifications
+    // and retention. channel_idx is a record field only (paths are keyed by
+    // name); pass the protocol's own channel ordinal.
     void (*store_channel_msg)(const char* ch_name, int channel_idx,
                               const char* from, const char* text,
                               uint32_t timestamp, float snr, float rssi,
@@ -91,123 +85,103 @@ typedef struct MeshHostApi {
     void (*store_dm_msg)(const char* peer, const char* from, const char* text,
                          uint32_t timestamp, float snr, float rssi,
                          uint8_t hops, bool direct);
-    // Unread counters (call from loop() — MESH_LOCK is already held there).
+    // Unread counters (call from loop(): the mesh lock is held there).
     void (*unread_bump_channel)(const char* ch_name);
     void (*unread_bump_dm)(const char* name);
 
-    // ── Notifications (safe from the mesh task; C-side, work during ELF runs) ──
+    // A message arrived: sound and keyboard blink (safe from the mesh task).
     void (*notify_message_alert)(void);
-    void (*notify_post)(const char* text);
 
-    // ── Clock / misc ──
-    uint32_t (*clock_now)(void);         // device epoch seconds (host clock authority)
-    uint32_t (*millis32)(void);
-    void     (*random_bytes)(uint8_t* out, int len);   // hardware TRNG
-    void     (*log)(const char* fmt, ...);             // serial log (line-atomic)
+    void (*random_bytes)(uint8_t* out, int len);   // hardware TRNG
 
-    // ── Memory (boot-reserved PSRAM protocol pool; frag-safe load/unload) ──
-    void* (*mem_alloc)(size_t size);
-    void  (*mem_free)(void* p);
-
-    // ── Packet capture (Tools/Packets monitor) ──
-    // Push one complete wire frame into the capture ring (no-op unless the
-    // user armed capture). Call from loop() — MESH_LOCK is already held
-    // there, which is the ring's contract. dir: 0=rx 1=tx 2=tx_fail.
+    // Push one complete wire frame into the capture ring of Tools/Packets
+    // (nothing happens unless the user armed capture). Call from loop().
+    // dir: 0 = rx, 1 = tx, 2 = tx failed.
     void (*capture_frame)(uint8_t dir, const uint8_t* raw, int len,
                           float snr, float rssi);
 
-    // ── Protocol data home ──
-    // VFS path of this protocol's DATA directory on the CHOSEN mesh storage
-    // (SD when the user selected it, else internal) — created by the host
-    // before init(). Reflash-surviving state (peers, config, the identity
-    // copy) belongs here, the way MeshCore keeps contacts on the user's
-    // storage. init()'s proto_dir stays the internal-always install dir:
-    // keep the identity keypair in BOTH and heal whichever copy is missing
-    // at boot (the MeshCore identity rule — fixes new-identity-per-reflash).
-    const char* (*data_dir)(void);
-
-    // ── Device GPS ──
-    // Last-known fix (most recent real fix or the boot seed); false = none
-    // yet, lat/lon untouched. For position broadcasts — the protocol never
-    // drives the GPS hardware, it reads the host's fix.
+    // Last-known GPS fix (the most recent real fix or the boot seed); false
+    // = none yet, lat/lon untouched.
     bool (*gps_fix)(double* lat, double* lon);
 
-    // ── v2 appends below (read only when host/module abi >= 2) ──
-
     // Mesh-derived time offered to the host's clock authority. quality 0-4
-    // maps onto the host tier table (0 seed .. 3 GPS-fix-grade .. 4 user-
-    // typed); higher existing authority wins and the host decides — the
-    // protocol NEVER sets the clock directly. Returns true if accepted.
+    // maps onto the host's tier table (0 seed .. 3 GPS-fix grade .. 4 typed
+    // by the user); a higher existing authority wins. True = accepted.
     bool (*clock_suggest)(uint32_t epoch, uint8_t quality);
 
-    // ── v3 appends below (read only when host/module abi >= 3) ──
-
-    // Estimated air time for a packet of len_bytes at the CURRENT radio
-    // params, in milliseconds (dispatcher airtime budgets).
-    uint32_t (*radio_time_on_air_ms)(int len_bytes);
-    // Instantaneous channel RSSI — CSMA checks and noise-floor sampling
-    // (radio_last_rssi is the LAST PACKET's).
-    float    (*radio_current_rssi)(void);
-    // Full receiver recovery (warm sleep + recalibration). Leaves standby —
-    // the protocol re-enters RX afterwards.
-    void     (*radio_reset_agc)(void);
-    void     (*radio_set_rx_boost)(bool en);
     // Battery in millivolts; 0 = unknown on this board.
     uint16_t (*batt_mv)(void);
-} MeshHostApi;
 
-// The protocol's vtable. A module exports this as `loraproto_ops`.
+    // ── Radio: the chip, a retune, receive through a standby ──
+    // The LoRa chip the firmware drives: "sx1262" or "lr2021"; "" when no
+    // chip came up. At boot the chip comes up after the protocol's init()
+    // and before its start().
+    const char* (*radio_chip)(void);
+    // Retune to mhz with no console line (a sweep calls it at any rate).
+    // Call it with the chip in standby (radio_standby());
+    // radio_start_receive() then receives on the new frequency. When mhz
+    // lies outside what the chip's last calibration covers, RadioLib first
+    // calibrates the chip for it. The SX1262's image calibration is picked
+    // by the whole-MHz part of mhz: 430-440, 470-510, 779-787, 863-870 or
+    // 902-928 calibrate 428-444, 468-516, 772-788, 860-876 or 900-932 MHz
+    // (Semtech's table, DS 9.2.1), any other value a range reaching at
+    // least 5 MHz either side of mhz; it ends in standby. The LR2021's
+    // front-end calibration covers 10 MHz
+    // either side of the 4 MHz grid point nearest mhz; the chip refuses it
+    // while it receives, and it fails while a strong signal saturates the
+    // receiver. A retune tries it once and returns false at once when it
+    // fails (radio_config() repeats it up to 10 times, 100 ms apart); the
+    // next retune tries again. RadioLib takes
+    // SX1262 150-960 MHz and LR2021 150-1090, 1900-2200 and 2400-2500 MHz.
+    // Every other parameter is kept. On the LR2021 three of them depend on
+    // the band (below or above 1500 MHz): a receive uses the receive path
+    // and the receive boost of its own band
+    // (radio_set_rx_boost() sets the boost of the band the chip is tuned
+    // to; RadioLib's default where none was set), and radio_config()
+    // selects the power amplifier of its frequency's band, so a
+    // transmission after a retune across 1500 MHz needs radio_config()
+    // first. radio_reset_agc() recovers the receiver for the frequency set
+    // last. True = the chip took the frequency.
+    bool (*radio_set_frequency)(float mhz);
+    // Whether the chip keeps receiving through a standby. The slot sets it
+    // true each time it takes a protocol, before that protocol's init(). A
+    // standby reads it once as it begins, before prepare_sleep; a change
+    // made during a standby counts from the next one. true: a light sleep
+    // starts only while the chip is armed in receive, and the chip's IRQ
+    // line wakes the device. false: after prepare_sleep the chip is put in
+    // standby (a transmission still on the air ends there) and then to
+    // sleep, and the button and the timer wake the device. The chip stays
+    // asleep after the standby until the protocol wakes it with
+    // radio_standby() or radio_start_receive(). A sleeping chip holds its
+    // busy line high: a call that sends the chip a command before waking it
+    // (radio_config(), radio_set_frequency()) has RadioLib wait 1 s for
+    // that line before each command, and returns false. loop() runs between
+    // the sleeps either way.
+    void (*radio_standby_rx)(bool rx);
+} LoraHostApi;
+
+// A LoRa protocol's function table, exported from the module elf as
+// `loraproto_ops`. init(host, dir): host is a const LoraHostApi*.
 typedef struct LoraProtoOps {
-    uint32_t    abi;                 // == LORA_PROTO_ABI_VERSION
-    const char* id;                  // lowercase [a-z0-9_], must match the install dir
-    const char* name;                // display name
+    ProtoOps ops;                    // the common part (proto_abi.h)
 
-    // Boot: init (host services + the protocol's install dir, VFS path form,
-    // e.g. "/littlefs/meshpunk/lora_protos/mtlite") then start (radio is
-    // begun; program params and enter RX). false from either = loud notice
-    // and the radio stays off for the boot (nothing is substituted).
-    bool (*init)(const MeshHostApi* host, const char* proto_dir);
-    bool (*start)(void);
-    // One bounded slice of protocol work (mesh_task, Core 1, MESH_LOCK held).
-    void (*loop)(void);
-    void (*stop)(void);
-
-    // TX surface (Core 0, MESH_LOCK held). Return false = not sent.
+    // Send (Lua task, mesh lock held). false = not sent.
     bool (*send_channel_text)(const char* channel, const char* text);
     bool (*send_text)(const char* peer, const char* text);
 
-    // Peer table snapshot; returns rows filled.
+    // Peer table snapshot; returns the rows filled.
     int  (*get_peers)(LoraProtoPeer* out, int max);
 
-    // Opaque per-protocol config (the protocol's own settings app owns the
-    // schema). get returns bytes written (0 = unknown key), set returns
-    // accepted.
+    // Per-protocol settings (the protocol's own settings app owns the keys).
+    // get returns the bytes written (0 = unknown key), set whether the value
+    // was accepted.
     int  (*get_config)(const char* key, char* out, int out_sz);
     bool (*set_config)(const char* key, const char* val);
 
-    // Power integration. NULL = no protocol-specific sleep work needed
-    // (polled protocols: standby just works — see the RULES note above).
+    // Around a light-sleep standby: prepare_sleep as it begins, note_wake
+    // as it ends (RULES above). NULL = nothing to do.
     void (*prepare_sleep)(void);
     void (*note_wake)(void);
-    void (*flush)(void);             // persist state before power-off/restart
-
-    // ── v2 appends below (host reads them only when abi >= 2) ──
-
-    // Protocol-registered Lua bindings: the package ships its Lua surface
-    // the same way it ships its apps. `L` is a lua_State* (void* keeps this
-    // header Lua-free); the lua_* C API resolves via proto_exports[].
-    //  - lua_open: a fresh Lua state is up — register this protocol's
-    //    bindings. Called at every Lua bring-up (Lua is torn down for ELF
-    //    game runs and rebuilt after).
-    //  - lua_close: the state is about to die — drop every lua_State
-    //    reference. Registered C functions need no cleanup (they die with
-    //    the state); queues feeding lua_tick must simply stop being drained.
-    //  - lua_tick: Core-0 pump, called continuously while Lua is up. Drain
-    //    protocol->UI events here (push received messages into open views).
-    // All three NULL = no Lua surface (config keys only), the v1 behavior.
-    void (*lua_open)(void* L);
-    void (*lua_close)(void);
-    void (*lua_tick)(void* L);
 } LoraProtoOps;
 
 #ifdef __cplusplus

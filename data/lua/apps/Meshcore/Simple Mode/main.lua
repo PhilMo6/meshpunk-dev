@@ -32,6 +32,7 @@ local nav     = require("lib/nav")
 local theme   = require("lib/theme")
 local utils   = require("lib/utils")
 local fileman = require("lib/fileman")
+local protopick = require("lib/protopick")
 
 if apps.proto_gate("meshcore") then return end
 
@@ -511,8 +512,9 @@ build = function(view, query)
         -- change made in Settings > Lora applies at the next restart. Starting
         -- with another protocol requested would leave simple mode without
         -- MeshCore after that restart.
-        local okp, _, requested = pcall(_lora_proto)
-        if okp and requested and requested ~= "meshcore" then
+        local lora = protopick.slot("lora")
+        local requested = lora and lora.saved
+        if requested and requested ~= "meshcore" then
             notice("The LoRa protocol is set to change to '" .. tostring(requested)
                 .. "' at the next restart. Simple Mode needs MeshCore. Set it back in Settings > Lora, then start Simple Mode.")
             return

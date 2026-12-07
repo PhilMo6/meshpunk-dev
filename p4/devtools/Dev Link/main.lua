@@ -245,8 +245,7 @@ local function send_hello()
     pcall(function() info = _mesh_get_node_info() or {} end)
     local wstate, ssid, ip = "", "", ""
     pcall(function() wstate, ssid, ip = _wifi_status() end)
-    local active = ""
-    pcall(function() active = (_lora_proto()) end)
+    local active = require("lib/protopick").active("lora")
     queue_line({ ev = "hello", node = info.name, pubkey = info.pubkey, proto = active,
                  wifi = wstate, ssid = ssid, ip = ip, board = (_device_caps and _device_caps().name) })
     st.stats.connects = st.stats.connects + 1

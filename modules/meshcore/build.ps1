@@ -114,10 +114,33 @@ $SRC = @(
     "$CRYPTO\BigNumberUtil.cpp"
 )
 
+# One id for the two elfs of a build: "b" + the first 12 hex digits of the
+# SHA-256 over the contents of every source the package compiles (its own
+# files, the shim, the MeshCore, crypto and base64 library sources, the
+# protocol ABI headers). The LoRa elf exports it as proto_pair and the
+# companion names it in proto_needs; the firmware links the companion against
+# the LoRa elf only when the two match (src/radio/proto_abi.h).
+$pairFiles = @()
+$pairFiles += Get-ChildItem -File -Path . -Include *.cpp, *.h, *.inc, *.ld -Recurse -Depth 0
+$pairFiles += Get-ChildItem -File -Path shim -Recurse
+$pairFiles += Get-ChildItem -File -Path $MC -Recurse -Include *.cpp, *.h
+$pairFiles += Get-ChildItem -File -Path $CRYPTO -Recurse -Include *.cpp, *.h
+$pairFiles += Get-ChildItem -File -Path $BASE64 -Recurse -Include *.cpp, *.h, *.hpp
+$pairFiles += Get-Item "..\..\src\radio\proto_abi.h", "..\..\src\radio\lora_proto_abi.h", "..\..\src\radio\ble_proto_abi.h"
+$pairStream = New-Object System.IO.MemoryStream
+foreach ($pf in ($pairFiles | Sort-Object FullName -Unique)) {
+    $pb = [System.IO.File]::ReadAllBytes($pf.FullName)
+    $pairStream.Write($pb, 0, $pb.Length)
+}
+$pairSha = [System.Security.Cryptography.SHA256]::Create()
+$PAIR_ID = "b" + ((($pairSha.ComputeHash($pairStream.ToArray()) | ForEach-Object { $_.ToString("x2") }) -join "").Substring(0, 12))
+Write-Host "pair id: $PAIR_ID ($($pairFiles.Count) source files)"
+
 $FLAGS = $ARCH_CFLAGS + @(
     "-shared", "-fPIC", "-fno-common", "-Os",
     "-ffunction-sections", "-fdata-sections",
     "-fno-rtti", "-fno-exceptions", "-std=gnu++17",
+    "-DMC_PAIR_ID=$PAIR_ID",
     # The companion is part of the package, over the BLE-slot transport.
     "-DBLE_COMPANION_ENABLED=1",
     # Firmware build flags mirrored (platformio.ini). MAX_CONTACTS MUST
@@ -204,6 +227,14 @@ if ($ops) {
     Write-Host "loraproto_ops export: OK"
 } else {
     Write-Host "ERROR: loraproto_ops is NOT exported!"
+    exit 1
+}
+# The companion's proto_needs names this elf's proto_pair (the pair id above).
+$pair1 = & $READELF -W --dyn-syms $OUT | Select-String " proto_pair$"
+if ($pair1) {
+    Write-Host "proto_pair export: OK"
+} else {
+    Write-Host "ERROR: proto_pair is NOT exported!"
     exit 1
 }
 
@@ -354,6 +385,15 @@ if ($ops2) {
     Write-Host "bleproto_ops export: OK"
 } else {
     Write-Host "ERROR: bleproto_ops is NOT exported!"
+    exit 1
+}
+# The firmware links the companion against the protocol named by its
+# exported proto_needs string (src/radio/proto_abi.h).
+$needs2 = & $READELF -W --dyn-syms $OUT2 | Select-String " proto_needs$"
+if ($needs2) {
+    Write-Host "proto_needs export: OK"
+} else {
+    Write-Host "ERROR: proto_needs is NOT exported!"
     exit 1
 }
 

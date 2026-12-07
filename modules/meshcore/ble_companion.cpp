@@ -665,7 +665,7 @@ void BleCompanionHandler::handleCmdFrame(size_t len) {
     // MC-PKG divergence: REFUSED for now — formatting internal flash from a
     // protocol package awaits an explicit host-side decision (campaign
     // ledger). The firmware build performed it here.
-    MCH->log("factory reset via BLE refused (package) - pending host support");
+    MCH->host.log("factory reset via BLE refused (package) - pending host support");
     writeErrFrame(ERR_CODE_ILLEGAL_ARG);
 
   } else if (cmd_frame[0] == CMD_SEND_TRACE_PATH && len > 10) {

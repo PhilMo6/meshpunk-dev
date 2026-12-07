@@ -177,6 +177,10 @@ int16_t SX126x::setLrFhssConfig(uint8_t bw, uint8_t cr, uint8_t hdrCount, uint16
 }
 
 int16_t SX126x::reset(bool verify) {
+  // MESHPUNK: no image calibration band is known after a reset
+  this->calImgMinMHz = 0;
+  this->calImgMaxMHz = 0;
+
   // run the reset sequence
   this->mod->hal->pinMode(this->mod->getRst(), this->mod->hal->GpioModeOutput);
   this->mod->hal->digitalWrite(this->mod->getRst(), this->mod->hal->GpioLevelLow);

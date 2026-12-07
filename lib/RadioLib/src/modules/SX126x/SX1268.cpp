@@ -180,7 +180,12 @@ int16_t SX1268::setFrequency(float freq, bool skipCalibration) {
   RADIOLIB_CHECK_RANGE(freq, 410.0f, 810.0f, RADIOLIB_ERR_INVALID_FREQUENCY);
 
   // check if we need to recalibrate image
-  if(!skipCalibration && (fabsf(freq - this->freqMHz) >= RADIOLIB_SX126X_CAL_IMG_FREQ_TRIG_MHZ)) {
+  // MESHPUNK: when freq lies outside the band the last image calibration
+  // covered (calImgMinMHz to calImgMaxMHz; DS 9.2.1: a calibration holds
+  // between its freq1 and freq2). Upstream compares with the frequency
+  // requested last, 20 MHz apart, so a run of smaller steps never
+  // recalibrates.
+  if(!skipCalibration && ((freq < this->calImgMinMHz) || (freq > this->calImgMaxMHz))) {
     int16_t state = this->calibrateImage(freq);
     RADIOLIB_ASSERT(state);
   }

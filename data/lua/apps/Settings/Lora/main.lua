@@ -10,6 +10,7 @@ local lvgl  = require("lvgl")
 local apps  = require("lib/apps")
 local nav   = require("lib/nav")
 local theme = require("lib/theme")
+local protopick = require("lib/protopick")
 
 local root = apps.new_root()
 root:set { w = lvgl.HOR_RES(), h = lvgl.VER_RES(), pad_all = 0, border_width = 0, bg_opa = 0 }
@@ -28,7 +29,8 @@ content:Label { text = "LoRa Protocol", w = lvgl.PCT(70), h = 26 }
 local back_btn = content:Button { w = 50, h = 22 }
 back_btn:Label { text = "Home", align = lvgl.ALIGN.CENTER }
 
-local active, requested = _lora_proto()
+local lora_rec = protopick.slot("lora")
+local active, requested = lora_rec.active, lora_rec.saved
 local status = content:Label { text = "", w = lvgl.PCT(100), h = 16 }
 
 content:Label { text = "Running now: " .. active, w = lvgl.PCT(100), h = 16 }
@@ -48,49 +50,23 @@ local function refresh_reboot()
 end
 refresh_reboot()
 
-content:Label { text = "-- Boot protocol --", w = lvgl.PCT(100), h = 16 }
-
--- One row per installed protocol package. Selecting persists the choice; the
--- radio switches on the next boot.
-local rows = {}
-local function refresh_rows()
-    for id, lbl in pairs(rows) do
-        local tag = ""
-        if id == requested then tag = "  [next boot]" end
-        if id == active then tag = "  [running]" end
-        if id == active and id == requested then tag = "  [running]" end
-        local suffix = ""
-        if id == "none" then suffix = " (no radio)" end
-        lbl.text = id .. suffix .. tag
-    end
-end
-
-local function add_row(id)
-    local btn = content:Button { w = lvgl.PCT(100), h = 30 }
-    local lbl = btn:Label { align = lvgl.ALIGN.LEFT_MID }
-    rows[id] = lbl
-    btn:onClicked(function()
-        local stored = _lora_proto_set(id)
-        requested = stored
-        if stored ~= id then
-            status.text = "Invalid id - kept " .. stored
-        elseif stored == active then
-            status.text = "Already running " .. stored
-        else
-            status.text = stored .. " will run after reboot"
-        end
-        refresh_rows()
+-- One row per installed protocol package, then the off row: boot with the
+-- LoRa chip parked (everything except radio traffic works; protocol apps
+-- show their protocol notice). Selecting persists the choice; the radio
+-- switches on the next boot.
+protopick.section(content, "lora", {
+    title = "-- Boot protocol --",
+    off_label = "none (no radio)",
+    status = status,
+    on_changed = function()
+        requested = protopick.slot("lora").saved
         refresh_reboot()
-    end)
-end
-
-for _, id in ipairs(_lora_proto_list() or {}) do
-    if id ~= "none" then add_row(id) end
-end
--- Always available: boot with the LoRa chip parked. Everything except radio
--- traffic works; protocol apps show their protocol notice.
-add_row("none")
-refresh_rows()
+        if requested == active then
+            return "Already running " .. requested
+        end
+        return requested .. " will run after reboot"
+    end,
+})
 
 -- ── Antenna (boards with a switch: _device_caps().antenna_switch) ───────────
 -- T-Display P4: the internal antenna or the MMCX connector. Switching to the
