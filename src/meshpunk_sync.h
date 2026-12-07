@@ -156,10 +156,13 @@ bool meshpunk_gps_last_fix(double* lat, double* lon);
 // ── Clock authority tiers ────────────────────────────────────────
 // The T-Deck has no battery-backed RTC; the mesh needs time ASAP, but no
 // source may stomp a better one. Every clock write routes through
-// meshpunk_set_clock() (defined in main.cpp): higher tier wins, equal tier
-// is forward-only (GPS-fix and manual always re-apply), lower is rejected.
-// A stale tier decays one step per 12h so old authority can't block fresh
-// truth forever. See the [CLOCK] log lines.
+// meshpunk_set_clock() (defined in main.cpp): higher tier wins, lower is
+// rejected; at an equal tier GPS time (V-time, fix) and a manual set
+// re-apply in either direction, phone time and seeds only move the clock
+// forward. A stale tier decays one step per 12h so old authority can't block
+// fresh truth forever; a manual time does not decay (it holds until "Use
+// GPS" in Settings or a restart). A seed (the saved last_gps time, the P4's
+// clock chip) never keeps GPS time out. See the [CLOCK] log lines.
 #define CLOCK_TIER_SEED    0   // boot seeds: last_gps file, contacts bootstrap
 #define CLOCK_TIER_VTIME   1   // GPS status-V time (module clock, no fix)
 #define CLOCK_TIER_PHONE   2   // companion app via BLE

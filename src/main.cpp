@@ -218,12 +218,15 @@ static uint8_t  gps_fail_streak = 0;               // consecutive cycles without
 // only reads it for logging.
 static int8_t   clock_cur_tier    = -1;    // -1 = clock never tier-set this boot
 static uint32_t clock_tier_set_ms = 0;
-static uint32_t gps_last_saved_epoch = 0;  // time persisted in last_gps = lower bound on reality
 static const uint32_t CLOCK_TIER_DECAY_MS = 12UL * 3600UL * 1000UL;
 static const uint32_t CLOCK_EPOCH_FLOOR   = 1704067200UL;  // 2024-01-01: anything earlier is garbage
 
+// The tier in force: the tier that set the clock, one step lower for every
+// 12 h since. A manual time does not decay: it holds until
+// _rtc_manual_override_clear (Settings > Meshpunk, "Use GPS") or a restart.
 static int8_t clock_effective_tier() {
   if (clock_cur_tier < 0) return -1;
+  if (clock_cur_tier >= CLOCK_TIER_MANUAL) return clock_cur_tier;
   uint32_t steps = (millis() - clock_tier_set_ms) / CLOCK_TIER_DECAY_MS;
   if (steps > 4) steps = 4;
   int8_t eff = clock_cur_tier - (int8_t)steps;
@@ -248,21 +251,12 @@ bool meshpunk_set_clock(uint8_t tier, uint32_t epoch, const char* src) {
     // backwards (covers the contacts-bootstrap value that lands pre-tier).
     if (tier == CLOCK_TIER_SEED && cur >= CLOCK_EPOCH_FLOOR && epoch <= cur) accept = false;
   } else if ((int8_t)tier == eff) {
-    // GPS-fix and manual re-apply freely (continuous refinement / user says
-    // so); phone, V-time and seeds are forward-only with a small slack.
-    accept = (tier >= CLOCK_TIER_GPSFIX) || (epoch + 5 >= cur);
+    // GPS time (V-time and fix) and a manual set re-apply freely, in either
+    // direction: the clock follows them, whatever time it holds. Phone time
+    // and seeds only move it forward, with a small slack.
+    accept = (tier == CLOCK_TIER_VTIME) || (tier >= CLOCK_TIER_GPSFIX) || (epoch + 5 >= cur);
   } else {
     accept = false;
-  }
-
-  // V-time garbage gates: the module's free-running clock must not sit below
-  // persisted reality, nor step a running V-time/better clock backwards.
-  if (accept && tier == CLOCK_TIER_VTIME) {
-    if (gps_last_saved_epoch >= CLOCK_EPOCH_FLOOR && epoch + 60 < gps_last_saved_epoch) {
-      accept = false;
-    } else if (eff >= CLOCK_TIER_VTIME && epoch + 5 < cur) {
-      accept = false;
-    }
   }
 
   if (accept) {
@@ -1212,7 +1206,6 @@ static String gps_last_path() {
 #define GPS_LAST_FILE_BYTES 96
 
 static void gps_last_save(double lat, double lon, bool has_loc, uint32_t t) {
-  if (t >= CLOCK_EPOCH_FLOOR) gps_last_saved_epoch = t;   // fresh reality lower bound
   if (!mstore::storage()) return;
   char rec[GPS_LAST_FILE_BYTES];
   int n = snprintf(rec, sizeof(rec), "time=%u\nhasloc=%d\n", (unsigned)t, has_loc ? 1 : 0);
@@ -1282,7 +1275,6 @@ static void gps_last_load() {
   if (is_sd) sd_spi_release();
 
   if (t > 86400) {  // >1 day past epoch = a real saved time
-    gps_last_saved_epoch = t;
     meshpunk_set_clock(CLOCK_TIER_SEED, t, "last_gps-seed");
   }
   // Only coordinates a GPS can report: the next save writes this location
@@ -1409,8 +1401,9 @@ void gps_sync_poll() {
                  gps_tinygps.time.hour(), gps_tinygps.time.minute(), gps_tinygps.time.second());
     // This time may be the module's free-running clock (RMC status V), not a
     // satellite fix — mesh needs time ASAP, so take it, but only at V-time
-    // authority: the tier engine keeps it from stomping phone/fix/manual time
-    // and from stepping the clock backwards. A real fix upgrades it below.
+    // authority: the tier engine keeps it from stomping phone, fix or manual
+    // time; it replaces a seed whether the seed is ahead of it or behind. A
+    // real fix upgrades it below.
     meshpunk_set_clock(CLOCK_TIER_VTIME, utc.unixtime(), "gps-vtime");
 
     gps_fix_acquired_ms = now;
