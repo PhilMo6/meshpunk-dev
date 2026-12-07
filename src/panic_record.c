@@ -3,7 +3,7 @@
 
 #include <sdkconfig.h>
 
-#if CONFIG_IDF_TARGET_ESP32S3
+#if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4
 
 #include <inttypes.h>
 #include <stdint.h>
@@ -12,7 +12,11 @@
 #include "esp_attr.h"
 #include "esp32-hal.h"                    // set_arduino_panic_handler, arduino_panic_info_t
 #include "esp_private/panic_internal.h"   // g_exc_frames, g_panic_abort, g_panic_abort_details
+#if CONFIG_IDF_TARGET_ARCH_XTENSA
 #include "xtensa_context.h"               // XtExcFrame
+#else
+#include "riscv/rvruntime-frames.h"       // RvExcFrame
+#endif
 
 #define PANIC_RECORD_MAGIC  0x434E4150u   // "PANC"
 #define PANIC_RECORD_DEPTH  24            // backtrace entries kept
@@ -24,13 +28,18 @@ typedef struct {
     uint32_t aborted;                    // 1: esp_system_abort() (abort(), a failed assert)
     uint32_t core;
     uint32_t pc;                         // the instruction that raised the panic
-    uint32_t have_frame;                 // 1: cause and vaddr are the exception frame's
-    uint32_t cause;                      // EXCCAUSE (IDF's PANIC_RSN_* for its pseudo causes)
-    uint32_t vaddr;                      // EXCVADDR
+    uint32_t have_frame;                 // 1: cause, vaddr and ra are the exception frame's
+    uint32_t cause;                      // Xtensa EXCCAUSE (IDF's PANIC_RSN_* for its pseudo causes); RISC-V mcause
+    uint32_t vaddr;                      // Xtensa EXCVADDR; RISC-V mtval
+    uint32_t ra;                         // RISC-V: the frame's return address register; Xtensa: 0
     uint32_t depth;                      // entries in bt
     uint32_t bt_corrupt;                 // the walk met an insane frame
     uint32_t bt_more;                    // the walk went on past bt
-    uint32_t bt[PANIC_RECORD_DEPTH];     // the backtrace's PCs, oldest last
+    // Xtensa: the backtrace's PCs, oldest last. RISC-V (no frame pointers to
+    // walk): the stack pointer, then those of the 256 stack words above it
+    // that point into code (code_word), in stack order: the return
+    // addresses are among them.
+    uint32_t bt[PANIC_RECORD_DEPTH];
     char     reason[PANIC_RECORD_REASON];// IDF's exception name for the port's panic
     char     text[PANIC_RECORD_TEXT];    // the abort's message (g_panic_abort_details)
     uint32_t check;
@@ -60,13 +69,36 @@ static void copy_str(char* dst, size_t len, const char* src) {
     dst[i] = 0;
 }
 
+#if !CONFIG_IDF_TARGET_ARCH_XTENSA
+// Arduino's hook takes a stack word for code when esp_ptr_executable() says
+// so, and on the P4 that holds for every PSRAM address (the firmware's code
+// runs from PSRAM), heap pointers included. Kept here: a word inside the
+// firmware's code (the linker's _text_start.._text_end and
+// _iram_text_start.._iram_text_end), and, when the panic's pc lies outside
+// both (a loaded module's code), a word within PANIC_RECORD_NEAR of that pc:
+// the same module.
+extern char _text_start[], _text_end[], _iram_text_start[], _iram_text_end[];
+#define PANIC_RECORD_NEAR 0x40000u
+
+static bool fw_code(uint32_t a) {
+    return (a >= (uint32_t)_text_start && a < (uint32_t)_text_end) ||
+           (a >= (uint32_t)_iram_text_start && a < (uint32_t)_iram_text_end);
+}
+
+static bool code_word(uint32_t a, uint32_t pc) {
+    if (fw_code(a)) return true;
+    if (fw_code(pc)) return false;
+    return (a > pc ? a - pc : pc - a) < PANIC_RECORD_NEAR;
+}
+#endif
+
 // Arduino's __wrap_esp_panic_handler (cores/esp32/esp32-hal-misc.c) calls
 // this with the backtrace it walked, before IDF's own handler prints and
 // restarts. IDF's port handler has re-enabled the flash cache by then
 // (port/panic_handler.c panic_enable_cache) and set g_exc_frames[core]
-// (panic_handler). An abort reaches it as the IllegalInstruction of
-// panic_abort()'s "ill"; g_panic_abort tells it apart, as
-// esp_panic_handler does.
+// (panic_handler). An abort reaches it as the exception panic_abort()
+// raises on purpose (Xtensa: the IllegalInstruction of its "ill");
+// g_panic_abort tells it apart, as esp_panic_handler does.
 static void record_store(arduino_panic_info_t* info, void* arg) {
     (void)arg;
     if (s_recorded) return;
@@ -78,17 +110,44 @@ static void record_store(arduino_panic_info_t* info, void* arg) {
     s_rec.have_frame = 0;
     s_rec.cause      = 0;
     s_rec.vaddr      = 0;
+    s_rec.ra         = 0;
     if (info->core >= 0 && info->core < SOC_CPU_CORES_NUM && g_exc_frames[info->core]) {
+#if CONFIG_IDF_TARGET_ARCH_XTENSA
         const XtExcFrame* xf = (const XtExcFrame*)g_exc_frames[info->core];
         s_rec.have_frame = 1;
         s_rec.cause      = (uint32_t)xf->exccause;
         s_rec.vaddr      = (uint32_t)xf->excvaddr;
+#else
+        const RvExcFrame* rf = (const RvExcFrame*)g_exc_frames[info->core];
+        s_rec.have_frame = 1;
+        s_rec.cause      = (uint32_t)rf->mcause;
+        s_rec.vaddr      = (uint32_t)rf->mtval;
+        s_rec.ra         = (uint32_t)rf->ra;
+#endif
     }
+#if CONFIG_IDF_TARGET_ARCH_XTENSA
     const unsigned n = info->backtrace_len < PANIC_RECORD_DEPTH ? info->backtrace_len : PANIC_RECORD_DEPTH;
     for (unsigned i = 0; i < n; i++) s_rec.bt[i] = info->backtrace[i];
     s_rec.depth      = n;
     s_rec.bt_corrupt = info->backtrace_corrupt ? 1u : 0u;
     s_rec.bt_more    = (info->backtrace_continues || info->backtrace_len > PANIC_RECORD_DEPTH) ? 1u : 0u;
+#else
+    // backtrace[0] is the stack pointer; the rest are the hook's stack words.
+    unsigned n = 0;
+    bool more = info->backtrace_continues;
+    if (info->backtrace_len > 0) s_rec.bt[n++] = info->backtrace[0];
+    for (unsigned i = 1; i < info->backtrace_len; i++) {
+        if (!code_word(info->backtrace[i], s_rec.pc)) continue;
+        if (n == PANIC_RECORD_DEPTH) {
+            more = true;
+            break;
+        }
+        s_rec.bt[n++] = info->backtrace[i];
+    }
+    s_rec.depth      = n;
+    s_rec.bt_corrupt = 0;
+    s_rec.bt_more    = more ? 1u : 0u;
+#endif
     copy_str(s_rec.reason, sizeof(s_rec.reason), info->reason);
     copy_str(s_rec.text, sizeof(s_rec.text), g_panic_abort ? g_panic_abort_details : NULL);
     s_rec.check = record_check(&s_rec);
@@ -110,9 +169,18 @@ bool panic_record_take(char* line, size_t line_len, char* brief, size_t brief_le
     int n = snprintf(line, line_len, "pc=0x%08" PRIx32 " %s core=%" PRIu32, s_rec.pc, what, s_rec.core);
     if (s_rec.have_frame && n > 0 && (size_t)n < line_len)
         n += snprintf(line + n, line_len - n, " cause=%" PRIu32 " vaddr=0x%08" PRIx32, s_rec.cause, s_rec.vaddr);
+#if CONFIG_IDF_TARGET_ARCH_XTENSA
     if (n > 0 && (size_t)n < line_len) n += snprintf(line + n, line_len - n, " bt=");
     for (uint32_t i = 0; i < s_rec.depth && n > 0 && (size_t)n < line_len; i++)
         n += snprintf(line + n, line_len - n, " 0x%08" PRIx32, s_rec.bt[i]);
+#else
+    if (s_rec.have_frame && n > 0 && (size_t)n < line_len)
+        n += snprintf(line + n, line_len - n, " ra=0x%08" PRIx32, s_rec.ra);
+    if (s_rec.depth > 0 && n > 0 && (size_t)n < line_len)
+        n += snprintf(line + n, line_len - n, " sp=0x%08" PRIx32 " stack=", s_rec.bt[0]);
+    for (uint32_t i = 1; i < s_rec.depth && n > 0 && (size_t)n < line_len; i++)
+        n += snprintf(line + n, line_len - n, " 0x%08" PRIx32, s_rec.bt[i]);
+#endif
     if (n > 0 && (size_t)n < line_len)
         n += snprintf(line + n, line_len - n, "%s%s", s_rec.bt_corrupt ? " |<-CORRUPTED" : "",
                       s_rec.bt_more ? " |<-CONTINUES" : "");

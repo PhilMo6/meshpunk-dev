@@ -112,12 +112,13 @@ endif()
 # (cores/esp32/esp32-hal-misc.c), which hands the panic to the handler set
 # with set_arduino_panic_handler(); the record keeps the panic's place in RTC
 # memory for the next boot. On the S3 boards the one USB port carries the
-# serial console, and in USB host mode nothing receives IDF's panic print.
+# serial console, and in USB host mode nothing receives IDF's panic print;
+# on the P4 a crash with nothing attached to its console leaves no trace.
 # The Arduino component defines the wrapper but passes no --wrap option.
 # IDF passes one itself only under
 # CONFIG_BT_LE_CONTROLLER_LOG_WRAP_PANIC_HANDLER_ENABLE (bt/controller/
 # CMakeLists.txt), an option of the C2, C5, C6 and H2 BLE controllers.
-if(IDF_TARGET STREQUAL "esp32s3")
+if(IDF_TARGET STREQUAL "esp32s3" OR IDF_TARGET STREQUAL "esp32p4")
     target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler")
 endif()
 

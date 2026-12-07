@@ -215,6 +215,10 @@ ends the field detection `"field"` turned on).
   pin; `phase`: angle = 17 + (1 - phase / 255) x 146 degrees. An object on
   the antenna's coil changes both; with no coil on the module's antenna
   connector they do not move.
+- `"crash"`: does not return. A store to address 0 in the module's code: the
+  device panics and restarts. It exists to test the firmware's panic record
+  (`src/panic_record.h`): the next boot logs `[BOOT] panic record: ...`,
+  posts "Crash last boot" and appends the line to `L:/crash_log`.
 
 ## A 2.4 GHz check on the T-Display P4
 

@@ -7078,7 +7078,7 @@ void setup() {
       SLog.printf("[BOOT] reset reason: %d (%s)%s\n", (int)rr, rn,
                   in_standby ? " — previous boot ended DURING STANDBY" : "");
       if (in_standby) LittleFS.remove("/standby_bc");
-      // Where the panic happened (panic_record.h; ESP-IDF 5 S3 builds).
+      // Where the panic happened (panic_record.h; the S3 and P4 builds).
       // Taken (and cleared) at every boot that mounts L:, this block.
       char prec[480];
       char pbrief[48];
