@@ -87,12 +87,15 @@ static inline int st_fail(lua_State* L, const char* reason) {
     return 2;
 }
 
-// The two commands every slottest protocol has.
+// The three commands every slottest protocol has.
 //  "info":  a table { id = "slottest", slot = <slot>, abi = the slot ABI
 //           version the protocol was built for, started = its start()
 //           returned true, loops = loop() calls since its init() }.
 //  "error": raises the Lua error "slottest <slot>: the error command".
-// Returns the number of results, or -1 when cmd is neither.
+//  "crash": does not return: a store to address 0 in the module's code, so
+//           the device panics and restarts. For the firmware's panic record
+//           (src/panic_record.h).
+// Returns the number of results, or -1 when cmd is none of them.
 static inline int st_common_cmd(lua_State* L, const char* cmd, const char* slot,
                                 uint32_t abi, bool started, uint32_t loops) {
     if (strcmp(cmd, "info") == 0) {
@@ -105,6 +108,11 @@ static inline int st_common_cmd(lua_State* L, const char* cmd, const char* slot,
         return 1;
     }
     if (strcmp(cmd, "error") == 0) return luaL_error(L, "slottest %s: the error command", slot);
+    if (strcmp(cmd, "crash") == 0) {
+        volatile uint32_t* const nowhere = (volatile uint32_t*)0;
+        *nowhere = 0x51077E57u;
+        return 0;
+    }
     return -1;
 }
 

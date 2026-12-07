@@ -15,8 +15,8 @@ here goes into the firmware's `data/` tree or into the App Library catalog.
 | `slottest_nrf24.cpp` | `slottest.nrf24proto.rv32.elf` | `nrf24proto_ops` (ABI 1) | T-Display P4 + keyboard |
 | `slottest_nfc.cpp` | `slottest.nfcproto.rv32.elf` | `nfcproto_ops` (ABI 1) | T-Display P4 + keyboard |
 
-`slottest.h` holds what the six share: the `"info"` and `"error"` commands
-and the argument checks.
+`slottest.h` holds what the six share: the `"info"`, `"error"` and `"crash"`
+commands and the argument checks.
 
 ## Firmware
 
@@ -85,6 +85,12 @@ Every module:
 - `"error"` -> raises the Lua error `"slottest <slot>: the error command"`
   through the engine's protected call: `pcall(_slottest_lora, "error")`
   gives `false, "slottest lora: the error command"`.
+- `"crash"`: does not return. A store to address 0 in the module's code: the
+  device panics and restarts. It exists to test the firmware's panic record
+  (`src/panic_record.h`): the next boot logs `[BOOT] panic record: ...`,
+  posts "Crash last boot" and appends the line to `L:/crash_log`. On the
+  ESP32-S3 boards the BLE slot is the one to use (it switches at once and
+  the rig's WiFi link stays up).
 - Any other unknown command, or a bad argument, raises a Lua error.
 
 A command that could not do its job returns `nil` and the reason.
@@ -215,10 +221,6 @@ ends the field detection `"field"` turned on).
   pin; `phase`: angle = 17 + (1 - phase / 255) x 146 degrees. An object on
   the antenna's coil changes both; with no coil on the module's antenna
   connector they do not move.
-- `"crash"`: does not return. A store to address 0 in the module's code: the
-  device panics and restarts. It exists to test the firmware's panic record
-  (`src/panic_record.h`): the next boot logs `[BOOT] panic record: ...`,
-  posts "Crash last boot" and appends the line to `L:/crash_log`.
 
 ## A 2.4 GHz check on the T-Display P4
 

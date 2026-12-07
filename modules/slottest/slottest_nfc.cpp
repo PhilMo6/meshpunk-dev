@@ -130,9 +130,6 @@ static bool nfc_command(uint8_t cmd) {
 //                    = 13.02 mVpp on an RFI pin (DS 4.4.8); phase: angle =
 //                    17 + (1 - phase / 255) x 146 degrees (DS 4.4.11). The
 //                    chip's own field is on during the three commands
-//  "crash"        -> does not return: a store to address 0 in this module's
-//                    code, so the device panics and restarts. For the
-//                    firmware's panic record (src/panic_record.h)
 static int st_lua(void* Lv) {
     lua_State* L = (lua_State*)Lv;
     const char* cmd = luaL_checklstring(L, 1, nullptr);
@@ -212,12 +209,6 @@ static int st_lua(void* Lv) {
         st_set_int(L, "amp", (lua_Integer)amp);
         st_set_int(L, "phase", (lua_Integer)phase);
         return 1;
-    }
-    if (strcmp(cmd, "crash") == 0) {
-        H->host.log("slottest: the crash command: a store to address 0");
-        volatile uint32_t* const nowhere = (volatile uint32_t*)0;
-        *nowhere = 0x51077E57u;
-        return 0;
     }
     if (strcmp(cmd, "reg") == 0) {
         const int addr = (int)st_int_arg(L, 2, true, 0, 0, 0x3F, "addr");
