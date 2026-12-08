@@ -64,13 +64,17 @@ struct MeshNodeKeyStore {
     }
 
     /**
-     * Store or update a node's public key.
-     * Called when we receive a NODEINFO_APP packet containing a public key.
+     * Store a node's public key.
+     * MESHPUNK: trust on first use. A node's stored key is never replaced:
+     * the same key returns true, a different one returns false and changes
+     * nothing (official firmware NodeDB::updateUser keeps the first key too).
      */
     bool setKey(uint32_t node_num, const uint8_t pubkey[32]) {
-        // Update existing
+        // Existing entry
         for (size_t i = 0; i < count; i++) {
             if (entries[i].node_num == node_num) {
+                if (entries[i].has_key)   // MESHPUNK
+                    return memcmp(entries[i].public_key, pubkey, 32) == 0;
                 memcpy(entries[i].public_key, pubkey, 32);
                 entries[i].has_key = true;
                 return true;
@@ -562,16 +566,29 @@ static inline size_t meshTryPkiDecrypt(const MeshRxPacket *pkt,
  * decryption of broadcast packets.
  *
  * Returns true if a key was learned.
+ *
+ * MESHPUNK: when the sender already has a stored key and the NODEINFO
+ * carries a different key or none, the stored key is kept, *key_mismatch is
+ * set and false is returned (official firmware NodeDB::updateUser drops such
+ * a NODEINFO).
  */
 static inline bool meshLearnNodeKey(const MeshRxPacket *pkt,
                                      const MeshData *data,
-                                     MeshNodeKeyStore *key_store)
+                                     MeshNodeKeyStore *key_store,
+                                     bool *key_mismatch = nullptr)   // MESHPUNK
 {
     if (data->portnum != PORT_NODEINFO) return false;
 
     MeshUser user;
     if (!meshDecodeUser(data->payload, data->payload_len, &user))
         return false;
+
+    const uint8_t *stored = key_store->getKey(pkt->from);   // MESHPUNK
+    if (stored && (user.public_key_len != 32 ||
+                   memcmp(stored, user.public_key, 32) != 0)) {
+        if (key_mismatch) *key_mismatch = true;
+        return false;
+    }
 
     if (user.public_key_len == 32) {
         key_store->setKey(pkt->from, user.public_key);

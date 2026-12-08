@@ -113,10 +113,15 @@ static inline bool meshParsePacket(const uint8_t *raw, size_t len, MeshRxPacket 
     return true;
 }
 
+// MESHPUNK: the largest payload one LoRa frame carries (255 - 16).
+#define MESH_MAX_FRAME_PAYLOAD (255 - sizeof(MeshPacketHeader))
+
 /**
  * Build a raw LoRa frame from components.
  * Returns total frame size (header + payload_len).
  * `out` must be at least 16 + payload_len bytes.
+ * MESHPUNK: returns 0 and writes nothing when payload_len is above
+ * MESH_MAX_FRAME_PAYLOAD, so a frame is never longer than 255 bytes.
  */
 static inline size_t meshBuildPacket(uint8_t *out,
                                       uint32_t to, uint32_t from, uint32_t id,
@@ -126,6 +131,7 @@ static inline size_t meshBuildPacket(uint8_t *out,
                                       uint8_t next_hop, uint8_t relay_node,
                                       const uint8_t *payload, size_t payload_len)
 {
+    if (payload_len > MESH_MAX_FRAME_PAYLOAD) return 0;   // MESHPUNK
     MeshPacketHeader *hdr = (MeshPacketHeader *)out;
     hdr->to         = to;
     hdr->from       = from;

@@ -262,7 +262,7 @@ struct MeshPosition {
     int32_t  altitude;        // meters          (int32, field 3)
     uint32_t time;            // Unix epoch      (fixed32, field 4)
     uint32_t altitude_hae;    // field 13 in some versions
-    uint32_t precision_bits;  // field 12
+    uint32_t precision_bits;  // field 23 (MESHPUNK: field 12 is HDOP)
 
     double latitude()  const { return latitude_i / 1e7; }
     double longitude() const { return longitude_i / 1e7; }
@@ -300,7 +300,7 @@ static inline bool meshDecodePosition(const uint8_t *buf, size_t len, MeshPositi
                 if (!c.readFixed32(&out->time)) return false;
                 break;
             }
-            case 12: { // precision_bits (uint32 varint)
+            case 23: { // precision_bits (uint32 varint) — MESHPUNK: was 12 (HDOP)
                 uint64_t v;
                 if (!c.readVarint(&v)) return false;
                 out->precision_bits = (uint32_t)v;
@@ -351,9 +351,14 @@ static inline bool meshDecodeUser(const uint8_t *buf, size_t len, MeshUser *out)
                 break;
             }
             case 8: { // public_key
-                if (!c.readBytes(out->public_key, sizeof(out->public_key),
-                                  &slen)) return false;
-                out->public_key_len = (uint8_t)slen;
+                // MESHPUNK: a key longer than 32 bytes fails the decode, as
+                // the official User.public_key (nanopb max_size 32) does;
+                // readBytes would cut it to 32 bytes.
+                PbCursor key;
+                if (!c.readLengthDelimited(&key) ||
+                    key.len > sizeof(out->public_key)) return false;
+                memcpy(out->public_key, key.buf, key.len);
+                out->public_key_len = (uint8_t)key.len;
                 break;
             }
             default:
@@ -526,7 +531,7 @@ static inline size_t meshEncodeData(uint8_t *buf, size_t capacity,
 
 // MESHPUNK: position encoder, mirroring meshDecodePosition's field map
 // (1 latitude_i sfixed32, 2 longitude_i sfixed32, 4 time fixed32,
-// 12 precision_bits varint). precision_bits 1..31 declares a reduced-
+// 23 precision_bits varint). precision_bits 1..31 declares a reduced-
 // precision position (the coordinates should already be masked+centered by
 // the caller); 0/32 = full precision, field omitted.
 static inline size_t meshEncodePosition(uint8_t *buf, size_t capacity,
@@ -539,7 +544,7 @@ static inline size_t meshEncodePosition(uint8_t *buf, size_t capacity,
     if (time)
         if (!w.writeFixed32Field(4, time)) return 0;
     if (precision_bits >= 1 && precision_bits <= 31)
-        if (!w.writeVarintField(12, precision_bits)) return 0;
+        if (!w.writeVarintField(23, precision_bits)) return 0;
     return w.written();
 }
 

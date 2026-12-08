@@ -62,8 +62,12 @@ static inline MeshFreqConfig meshCalcFrequency(const RegionDef *region,
     ModemParams mp = meshPresetParams(preset);
     float bw = mp.bw_khz;
 
-    uint32_t numChannels = (uint32_t)floor(
-        (region->freq_end - region->freq_start) / (bw / 1000.0f));
+    // MESHPUNK: the slot count rounds to nearest (half away from zero), as
+    // meshtastic/firmware RadioInterface.cpp does from v2.8.0. Float-only:
+    // proto_exports[] (src/elf_host.cpp) has floorf but not floor or round.
+    float slots = (region->freq_end - region->freq_start) / (bw / 1000.0f);
+    uint32_t numChannels = (uint32_t)floorf(slots);
+    if (slots - (float)numChannels >= 0.5f) numChannels++;
     if (numChannels == 0) numChannels = 1;
 
     uint32_t channel_num;
@@ -262,6 +266,9 @@ struct MeshRxResult {
     int8_t       channel_idx; // which channel matched (-1 if none / PKI)
     bool         decrypted;   // true if decryption succeeded
     bool         is_pki;      // true if decrypted via PKI (not channel)
+    bool         key_mismatch; // MESHPUNK: a NODEINFO for a node whose stored
+                               // key differs (or that carries none); the
+                               // stored key was kept
 };
 
 struct MeshSession {
@@ -367,7 +374,8 @@ struct MeshSession {
         result->decrypted = true;
 
         // ── Auto-learn public keys from NODEINFO broadcasts ──
-        meshLearnNodeKey(&result->packet, &result->data, &node_keys);
+        meshLearnNodeKey(&result->packet, &result->data, &node_keys,
+                         &result->key_mismatch);   // MESHPUNK
 
         return true;
     }

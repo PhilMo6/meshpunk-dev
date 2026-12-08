@@ -426,11 +426,16 @@ static const uint8_t kPresetToWire[MODEM_PRESET_COUNT] = {
     //               SHORT_TURBO
     0, 1, 7, 9, 4, 3, 6, 5, 8
 };
-static const uint8_t kRegionToWire[REGION_COUNT] = {
+static const uint8_t kRegionToWire[] = {
     // vendor order: US, EU_433, EU_868, CN, JP, ANZ, ANZ_433, KR, TW, IN,
-    //               NZ_865, TH, RU, UNSET
-    1, 2, 3, 4, 5, 6, 22, 7, 8, 10, 11, 12, 9, 0
+    //               NZ_865, TH, RU, UNSET,
+    //               UA_433, MY_433, MY_919, SG_923, PH_433, PH_868, PH_915,
+    //               KZ_433, KZ_863, NP_865, BR_902
+    1, 2, 3, 4, 5, 6, 22, 7, 8, 10, 11, 12, 9, 0,
+    14, 16, 17, 18, 19, 20, 21, 23, 24, 25, 26
 };
+static_assert(sizeof(kRegionToWire) == REGION_COUNT,
+              "kRegionToWire needs one wire code per MeshRegion");
 static int wire_to_preset(uint32_t w) {
     for (int i = 0; i < MODEM_PRESET_COUNT; i++)
         if (kPresetToWire[i] == w) return i;
@@ -1145,6 +1150,14 @@ static void on_rx(const uint8_t* raw, int len, float rssi, float snr) {
         break;
     }
     case PORT_NODEINFO: {
+        // A NODEINFO whose key differs from the node's stored key, or that
+        // carries none, is dropped whole: names, key and want_response (as
+        // official NodeDB::updateUser drops it). The stored key stays.
+        if (r.key_mismatch) {
+            H->host.log("nodeinfo !%08x DROPPED: key differs from the stored key",
+                   (unsigned)r.packet.from);
+            break;
+        }
         MeshUser u;
         if (meshDecodeUser(r.data.payload, r.data.payload_len, &u)) {
             strncpy(n->long_name, u.long_name, sizeof(n->long_name) - 1);

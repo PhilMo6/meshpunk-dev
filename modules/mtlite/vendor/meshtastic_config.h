@@ -88,6 +88,19 @@ enum MeshRegion : uint8_t {
     REGION_TH,
     REGION_RU,
     REGION_UNSET,   // Falls back to US band plan
+    // MESHPUNK: regions appended after UNSET. These numbers are persisted
+    // (mtlite cfg "region="), so new regions are only ever added at the end.
+    REGION_UA_433,
+    REGION_MY_433,
+    REGION_MY_919,
+    REGION_SG_923,
+    REGION_PH_433,
+    REGION_PH_868,
+    REGION_PH_915,
+    REGION_KZ_433,
+    REGION_KZ_863,
+    REGION_NP_865,
+    REGION_BR_902,
     REGION_COUNT
 };
 
@@ -102,7 +115,10 @@ struct RegionDef {
 
 // Subset of commonly-used regions. From RadioInterface.cpp:41-215.
 // Extend as needed; these are the ones you'll encounter in practice.
-static const RegionDef MESH_REGIONS[] = {
+// MESHPUNK: one row per MeshRegion, at its enum index (checked below). TH and
+// the rows after UNSET match meshtastic/firmware v2.8.3 RadioInterface.cpp
+// regions[] (all PROFILE_STD: no slot spacing or padding).
+static constexpr RegionDef MESH_REGIONS[] = {
     { REGION_US,      902.0f,  928.0f,  100, 30, "US"     },
     { REGION_EU_433,  433.0f,  434.0f,  10,  10, "EU_433" },
     { REGION_EU_868,  869.4f,  869.65f, 10,  27, "EU_868" },
@@ -114,16 +130,34 @@ static const RegionDef MESH_REGIONS[] = {
     { REGION_TW,      920.0f,  925.0f,  100, 27, "TW"     },
     { REGION_IN,      865.0f,  867.0f,  100, 30, "IN"     },
     { REGION_NZ_865,  864.0f,  868.0f,  100, 36, "NZ_865" },
-    { REGION_TH,      920.0f,  925.0f,  100, 16, "TH"     },
+    { REGION_TH,      920.0f,  925.0f,  10,  27, "TH"     },
     { REGION_RU,      868.7f,  869.2f,  100, 20, "RU"     },
     { REGION_UNSET,   902.0f,  928.0f,  100, 30, "UNSET"  },
+    { REGION_UA_433,  433.0f,  434.7f,  10,  10, "UA_433" },
+    { REGION_MY_433,  433.0f,  435.0f,  100, 20, "MY_433" },
+    { REGION_MY_919,  919.0f,  924.0f,  100, 27, "MY_919" },
+    { REGION_SG_923,  917.0f,  925.0f,  100, 20, "SG_923" },
+    { REGION_PH_433,  433.0f,  434.7f,  100, 10, "PH_433" },
+    { REGION_PH_868,  868.0f,  869.4f,  100, 14, "PH_868" },
+    { REGION_PH_915,  915.0f,  918.0f,  100, 24, "PH_915" },
+    { REGION_KZ_433,  433.075f, 434.775f, 100, 10, "KZ_433" },
+    { REGION_KZ_863,  863.0f,  868.0f,  100, 30, "KZ_863" },
+    { REGION_NP_865,  865.0f,  868.0f,  100, 30, "NP_865" },
+    { REGION_BR_902,  902.0f,  907.5f,  100, 30, "BR_902" },
 };
 
+// MESHPUNK: the table is indexed by MeshRegion.
+static constexpr bool meshRegionTableOrdered() {
+    for (size_t i = 0; i < sizeof(MESH_REGIONS) / sizeof(MESH_REGIONS[0]); i++)
+        if (MESH_REGIONS[i].region != (MeshRegion)i) return false;
+    return true;
+}
+static_assert(sizeof(MESH_REGIONS) / sizeof(MESH_REGIONS[0]) == REGION_COUNT,
+              "MESH_REGIONS needs exactly one row per MeshRegion");
+static_assert(meshRegionTableOrdered(), "MESH_REGIONS rows must sit at their enum index");
+
 static inline const RegionDef* meshGetRegion(MeshRegion r) {
-    for (size_t i = 0; i < sizeof(MESH_REGIONS) / sizeof(MESH_REGIONS[0]); i++) {
-        if (MESH_REGIONS[i].region == r) return &MESH_REGIONS[i];
-    }
-    return &MESH_REGIONS[sizeof(MESH_REGIONS) / sizeof(MESH_REGIONS[0]) - 1]; // UNSET
+    return &MESH_REGIONS[r < REGION_COUNT ? r : REGION_UNSET];   // MESHPUNK
 }
 
 // ─── Device Roles (subset we support) ──────────────────────────────────────────
