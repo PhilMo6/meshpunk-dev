@@ -1800,10 +1800,13 @@ local function build_chat(target)
         max_len = MAX_TEXT_LEN - #me - 2
         if max_len < 1 then max_len = 1 end
     end
+    -- The width here is a placeholder narrow enough for the Send button to
+    -- share the row on any screen; the field gets its real width below, once
+    -- the button exists and can be measured.
     textArea = body:Textarea {
         password_mode = false, one_line = true,
         max_length = max_len,
-        w = lvgl.PCT(75), h = 34,
+        w = 40, h = 34,
     }
     if okf and text_font then
         textArea:set { text_font = text_font }
@@ -1910,6 +1913,16 @@ local function build_chat(target)
     local send_btn = body:Button { w = lvgl.SIZE_CONTENT, h = 34 }
     send_btn:Label { text = "Send", align = lvgl.ALIGN.CENTER }
     send_btn:onevent(lvgl.EVENT.RELEASED, do_send)
+
+    -- The text field takes the width the Send button leaves on the row,
+    -- measured after a layout pass (the button's width follows the theme
+    -- font, the gap the theme): the message list spans the row's full width.
+    -- A fixed 75 % field wrapped the button off a 240 px wide screen.
+    body:update_layout()
+    local lc, tc, sc = msg_list:get_coords(), textArea:get_coords(), send_btn:get_coords()
+    local gap = sc.x1 - tc.x2 - 1
+    local field_w = (lc.x2 - lc.x1 + 1) - (sc.x2 - sc.x1 + 1) - gap
+    textArea:set { w = field_w }
 end
 
 -- Entry point for opening any chat (channel, DM, room, repeater). Shows the
