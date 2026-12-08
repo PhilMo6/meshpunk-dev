@@ -9,10 +9,8 @@
 #include "../lib/lvgl/src/others/imgfont/lv_imgfont.h"
 #include "../lib/lvgl/src/misc/lv_fs.h"
 #include "../lib/lvgl/lvgl.h"   // lv_timer / lv_image_cache_drop / lv_obj_invalidate
-#include "meshpunk_sync.h"      // sd_spi_take() (inline SPI_LOCK) for SD-resident blobs
-
-extern void sd_spi_release();   // defined in main.cpp (legacy TFT-recovery wrapper)
-extern bool sd_mounted;         // main.cpp
+#include "meshpunk_sync.h"      // sd_spi_take / sd_spi_release for SD-resident blobs
+#include "meshpunk_main.h"      // sd_mounted
 
 namespace {
 

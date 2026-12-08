@@ -24,13 +24,6 @@ extern SemaphoreHandle_t the_mesh_mutex;
 // log line can be bracketed with SLOG_LOCK()/SLOG_UNLOCK().
 extern SemaphoreHandle_t serial_mutex;
 
-// Cross-core event plumbing. (The mesh RX event queue lives inside the
-// protocol module; its Lua drain is the protocol's lua_tick.)
-// tx_cmd_queue   : Core 0 (UI/Lua)    -> Core 1 (mesh_task)  [reserved for step 7]
-// gps_event_queue: Core 1 (gps_task)  -> Core 0 (UI loop)
-extern QueueHandle_t tx_cmd_queue;
-extern QueueHandle_t gps_event_queue;
-
 #define SPI_LOCK()    do { if (spi_bus_mutex)  xSemaphoreTakeRecursive(spi_bus_mutex,  portMAX_DELAY); } while (0)
 #define SPI_UNLOCK()  do { if (spi_bus_mutex)  xSemaphoreGiveRecursive(spi_bus_mutex);                 } while (0)
 #define MESH_LOCK()   do { if (the_mesh_mutex) xSemaphoreTakeRecursive(the_mesh_mutex, portMAX_DELAY); } while (0)
@@ -103,31 +96,12 @@ public:
 };
 extern SerialMux SLog;
 
-// SD-op convenience wrappers. Today they are just SPI_LOCK/UNLOCK — the
-// historical TFT-reinit poke in sd_spi_release() is now redundant because
-// the mutex serializes TFT access against SD. Step 8 removes the poke for
-// real; for now sd_spi_release() is the mutex-release path (see main.cpp).
+// SD-op wrappers: the SPI bus lock, under the names the SD call sites use.
 inline void sd_spi_take()    { SPI_LOCK();   }
-// sd_spi_release() is still declared in main.cpp for legacy callers —
-// its body becomes SPI_UNLOCK() + the old TFT recovery (harmless).
-
-// Event structs shuttled across the cores.
-struct TxCommand {
-  enum Kind : uint8_t { SEND_PUBLIC, SEND_DIRECT, SEND_CHANNEL, UPDATE_PREFS } kind;
-  uint8_t  channel_idx;
-  char     dest[32];
-  char     text[160];
-};
-
-struct GpsEvent {
-  enum Kind : uint8_t { TIME_LOCK, STATS } kind;
-  uint32_t epoch;
-  int      sats;
-  float    hdop;
-};
+inline void sd_spi_release() { SPI_UNLOCK(); }
 
 // Must be called once early in setup() before any other subsystem touches
-// the mutexes/queues. Safe to call under normal Arduino init order.
+// the mutexes. Safe to call under normal Arduino init order.
 void meshpunk_sync_init();
 
 // Allocate the stacks (internal RAM) and TCBs of the two Core 1 tasks. Call

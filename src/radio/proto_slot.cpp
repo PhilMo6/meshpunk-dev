@@ -15,16 +15,13 @@
 #include "../mesh_store.h"      // mstore::storage, mstore::prefix
 #include "../storage/sd_dev.h"  // sd_dev_fs
 #include "../usb_manager.h"     // UsbFlashGuardIf
+#include "../meshpunk_main.h"   // host_rtc, sd_mounted
 #include <helpers/ArduinoHelpers.h>   // VolatileRTCClock
 
 extern "C" {
 #include <lua.h>
 #include <lauxlib.h>
 }
-
-extern VolatileRTCClock* host_rtc;
-extern void sd_spi_release();     // main.cpp
-extern bool sd_mounted;           // main.cpp: the card mounted at boot
 
 // ── The slot engine ─────────────────────────────────────────────────────────
 // A table of at most PROTO_SLOT_MAX slots, filled by proto_slot_register()

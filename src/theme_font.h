@@ -33,6 +33,12 @@ typedef enum {
     THEME_FONT_TEXT = 1,
 } theme_font_role_t;
 
+/** The ui-role chain head: the emoji imgfont setupLvgl() creates (main.cpp),
+ *  which every style in the system points at. NULL, or the built-in
+ *  Montserrat when the emoji font could not be created (const: never written
+ *  to), disables ui-role swapping. */
+extern lv_font_t *g_ui_font;
+
 /** Load the bundled default + the user-default prefs (idempotent), create the
  *  text-role chain head, and apply both chains. Called from setupLuaVGL() so
  *  the post-ELF Lua rebuild restores everything after release_all().

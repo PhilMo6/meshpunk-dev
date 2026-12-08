@@ -55,9 +55,7 @@ extern "C" {
 #include <lauxlib.h>
 }
 
-// From main.cpp
-extern Ticker lvgl_ticker;
-extern void wake_activity();  // reset inactivity timer + restore backlights
+#include "meshpunk_main.h"   // lvgl_ticker, wake_activity
 
 // Panel access goes through the display backend (module video contract:
 // 320x240 RGB565 — see display_dev.h).

@@ -11,13 +11,11 @@
 #include "radio_capture.h"
 #include "proto_pool.h"
 #include "../mesh_store.h"
-#include "../meshpunk_sync.h"   // SLog, sd_spi_take, meshpunk_set_clock, meshpunk_gps_last_fix
+#include "../meshpunk_sync.h"   // SLog, sd_spi_take / sd_spi_release, meshpunk_set_clock, meshpunk_gps_last_fix
+#include "../meshpunk_main.h"   // firmware_batt_mv
 #include "../notify.h"
 #include "../usb_manager.h"     // UsbFlashGuardIf
 #include "../storage/sd_dev.h"  // sd_dev_fs
-
-extern void sd_spi_release();         // main.cpp
-extern uint16_t firmware_batt_mv();   // main.cpp: the board's battery reading
 
 // ── The LoRa protocol slot ──────────────────────────────────────────────────
 // The slot's description, the host API its protocols are handed and its

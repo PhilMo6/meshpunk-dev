@@ -45,11 +45,10 @@
 #include "meshpunk_sync.h"          // sd_spi_take — SD-base driver-dir scans
 #include "tdeck_link.h"             // peer-link bridge (link socket backend)
 #include "power/power_dev.h"        // USB host port power (board)
+#include "input/input_dev.h"        // the trackball counters (HID nav keys)
 #include <dirent.h>                 // POSIX dir walk over the driver bases
 #include <sys/stat.h>               // .disabled marker probe
 #include <errno.h>                  // driver file errors → the USB log
-
-extern void sd_spi_release();       // main.cpp (take is inline in meshpunk_sync.h)
 
 // The host library's port switch-off, declared in its private header
 // (private_include/hub.h), not in usb_host.h. It is to be called from the task
@@ -1239,9 +1238,6 @@ static void core_pipe_reset(UsbPipe* p) {
 // The held image is each driver's own (DrvSlot.held), so a keyboard and a
 // gamepad behind a hub do not clear each other's keys; the snapshot merges
 // them. Both sides take s_reg_mux: slot compaction moves the images.
-
-extern volatile int trackball_up, trackball_down, trackball_left,
-                    trackball_right, trackball_click;
 
 // usb_task: the calling driver's image.
 static void sock_input_set_held(const bool held[128], int n) {

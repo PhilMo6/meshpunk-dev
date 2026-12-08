@@ -137,20 +137,25 @@ public:
   // goes through SX126x::calibrate(), which also empties RadioLib's image
   // calibration record; the BUSY wait reads the Module (RADIOLIB_GODMODE,
   // lib/RadioLib src/BuildOpt.h).
-  void recalibrate(float freq_mhz, bool rx_boost) override {
-    r->standby();
-    r->sleep(true);
-    r->standby(RADIOLIB_SX126X_STANDBY_RC, true);
-    r->calibrate(RADIOLIB_SX126X_CALIBRATE_ALL);
+  int16_t recalibrate(float freq_mhz, bool rx_boost) override {
+    int16_t first = RADIOLIB_ERR_NONE;
+    radio_chip_recovery_step(first, "standby", r->standby());
+    radio_chip_recovery_step(first, "warm sleep", r->sleep(true));
+    radio_chip_recovery_step(first, "wake to standby", r->standby(RADIOLIB_SX126X_STANDBY_RC, true));
+    radio_chip_recovery_step(first, "calibrate", r->calibrate(RADIOLIB_SX126X_CALIBRATE_ALL));
     r->mod->hal->delay(5);
     uint32_t start = millis();
     while (r->mod->hal->digitalRead(r->mod->getGpio())) {
-      if (millis() - start > 50) break;
+      if (millis() - start > 50) {
+        radio_chip_recovery_step(first, "BUSY low after calibrate", RADIOLIB_ERR_SPI_CMD_TIMEOUT);
+        break;
+      }
       r->mod->hal->yield();
     }
-    if (freq_mhz > 0.0f) r->calibrateImage(freq_mhz);
-    applyBoardWiring();
-    if (rx_boost) r->setRxBoostedGainMode(true, true);
+    if (freq_mhz > 0.0f) radio_chip_recovery_step(first, "image calibration", r->calibrateImage(freq_mhz));
+    radio_chip_recovery_step(first, "board wiring", applyBoardWiring());
+    if (rx_boost) radio_chip_recovery_step(first, "rx boost", r->setRxBoostedGainMode(true, true));
+    return first;
   }
 };
 

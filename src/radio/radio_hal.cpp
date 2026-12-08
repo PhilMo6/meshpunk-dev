@@ -182,7 +182,11 @@ bool radio_hal_config(const RadioParams& p) {
   SLog.printf("[RADIO] setSyncWord(0x%02X) = %d, setPreambleLength(%u) = %d\n",
               p.sync_word, state, (unsigned)p.preamble_len, state2);
 
-  s_chip->setCRC(p.crc);
+  state = s_chip->setCRC(p.crc);
+  if (state != RADIOLIB_ERR_NONE) {
+    SLog.printf("[RADIO] setCRC(%d) = %d FAILED\n", p.crc ? 1 : 0, state);
+  }
+  ok &= (state == RADIOLIB_ERR_NONE);
 
   int8_t chip = hal_tx_dbm_to_chip(p.tx_dbm_radiated);
   state = s_chip->setOutputPower(chip);
@@ -349,9 +353,12 @@ bool radio_hal_sleep() {
 void radio_hal_set_rx_boost(bool en) {
   if (!s_chip) return;
   SPI_LOCK();
-  s_chip->setRxBoost(en);
+  int16_t s = s_chip->setRxBoost(en);
   SPI_UNLOCK();
   s_rx_boost = en;
+  if (s != RADIOLIB_ERR_NONE) {
+    SLog.printf("[RADIO] setRxBoost(%d) = %d FAILED\n", en ? 1 : 0, (int)s);
+  }
 }
 
 bool radio_hal_rx_boost() { return s_rx_boost; }
@@ -379,10 +386,19 @@ uint32_t radio_hal_time_on_air_ms(int len_bytes) {
 void radio_hal_reset_agc() {
   if (!s_chip) return;
   SPI_LOCK();
-  s_chip->recalibrate(s_last_freq_mhz, s_rx_boost);
+  int16_t s = s_chip->recalibrate(s_last_freq_mhz, s_rx_boost);
   hal_tx_ended();
   SPI_UNLOCK();
   s_in_recv = false;
+  if (s != RADIOLIB_ERR_NONE) {
+    SLog.printf("[RADIO] receiver recovery FAILED (%d)\n", (int)s);
+  }
+}
+
+void radio_chip_recovery_step(int16_t& first, const char* step, int16_t code) {
+  if (code == RADIOLIB_ERR_NONE) return;
+  SLog.printf("[RADIO] recovery: %s = %d FAILED\n", step, (int)code);
+  if (first == RADIOLIB_ERR_NONE) first = code;
 }
 
 const char* radio_hal_chip_id() { return s_chip_id; }

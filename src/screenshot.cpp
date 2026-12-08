@@ -33,11 +33,8 @@
 #include "screenshot.h"
 #include "display/display_dev.h"
 #include "meshpunk_sync.h"   // SLog
+#include "meshpunk_main.h"   // sd_mounted, firmware_rtc_epoch, firmware_tz_offset_minutes
 #include "usb_manager.h"     // usbdrive_active
-
-extern bool sd_mounted;
-extern uint32_t firmware_rtc_epoch();          // main.cpp: our clock authority
-extern int32_t  firmware_tz_offset_minutes();   // main.cpp: effective tz offset
 
 #define SS_MALLOC(n) heap_caps_malloc((n), MALLOC_CAP_SPIRAM)
 #define SS_FREE(p)   heap_caps_free(p)

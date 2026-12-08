@@ -59,14 +59,11 @@ typedef esp_partition_mmap_handle_t ota_mmap_handle_t;
 
 #include "ota_update.h"
 #include "meshpunk_fs.h"
-#include "meshpunk_sync.h"       // SLog, sd_spi_take, MESH_LOCK, mesh_task_paused
+#include "meshpunk_sync.h"       // SLog, sd_spi_take / sd_spi_release, MESH_LOCK, mesh_task_paused
+#include "meshpunk_main.h"       // sd_mounted, meshpunk_persist_and_quiesce
 #include "usb_manager.h"         // UsbFlashGuard(If), usbdrive_active
 #include "boards/board_pins.h"   // MESHPUNK_BOARD_NAME
 #include "ota_tag.h"
-
-extern bool sd_mounted;        // main.cpp
-extern void sd_spi_release();  // main.cpp
-extern void meshpunk_persist_and_quiesce(const char* why);   // main.cpp
 
 // This image's board tag (ota_tag.h); both verifiers look for it in a
 // candidate image, and _ota_info reports it.

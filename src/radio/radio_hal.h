@@ -88,12 +88,13 @@ uint32_t radio_hal_time_on_air_ms(int len_bytes);
 uint8_t  radio_hal_last_sf();            // as programmed by the last config
 bool     radio_hal_standby();
 bool     radio_hal_sleep();
-void     radio_hal_set_rx_boost(bool en);
+void     radio_hal_set_rx_boost(bool en);   // a refusal by the chip is logged
 bool     radio_hal_rx_boost();           // last state given to set_rx_boost
 bool     radio_hal_set_tx_power(int8_t radiated_dbm);
 // Full receiver recovery: warm sleep + Calibrate(ALL) + image recalibration
 // for the operating band + board wiring/rx-boost re-apply. Leaves standby —
-// the caller re-enters RX.
+// the caller re-enters RX. A step that fails is logged ("[RADIO] recovery:
+// ... FAILED", then "[RADIO] receiver recovery FAILED (<first code>)").
 void     radio_hal_reset_agc();
 // The chip's name in lower case ("sx1262", "lr2021": the adapter's name()),
 // recorded by a successful radio_hal_begin(); "" before it and after a

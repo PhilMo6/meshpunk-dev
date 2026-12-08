@@ -36,9 +36,7 @@ extern "C" {
 #include "elf_loader.h"
 #include "../elf_host.h"        // elf_arch_path
 #include "../meshpunk_fs.h"     // meshpunk_read_all
-#include "../meshpunk_sync.h"   // SLog, sd_spi_take
-
-extern void sd_spi_release();   // main.cpp
+#include "../meshpunk_sync.h"   // SLog, sd_spi_take / sd_spi_release
 
 // Symbols a plugin may import. Everything else reaches the firmware through
 // the PluginHostApi vtable. APPEND-ONLY once plugins ship: a fielded plugin

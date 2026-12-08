@@ -28,13 +28,8 @@
 // Keyboard backlight commands live in the board input backend.
 #include "input/input_dev.h"
 
-// Host accessors implemented in main.cpp (the pref globals are file-static
-// there).
-extern bool    firmware_notify_kbd_enabled();
-extern bool    firmware_notify_sound_enabled();
-extern uint8_t firmware_kbd_brightness();
-extern bool    firmware_kbd_timed_out();
-extern uint32_t firmware_rtc_epoch();
+// The settings and the clock this file reads live (main.cpp's accessors).
+#include "meshpunk_main.h"
 
 // C-owned notification melody (the same C-major arpeggio topbar.lua used to
 // build). Pre-rendered once at boot so the ~148KB PCM buffer lands low in the

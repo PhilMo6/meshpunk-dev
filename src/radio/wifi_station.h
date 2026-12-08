@@ -44,12 +44,8 @@ void wifi_station_lua_register(struct lua_State* L);
 #define WIFI_CREDS_FILE    "/wifi_creds"
 #define WIFI_CREDS_SD_FILE "/meshpunk/wifi_creds"
 
-// ── What the station uses from main.cpp (defined there) ─────────────────────
-
-// The settings file's use_sd: the card copy of the saved networks is written
-// and removed only while it is true.
-extern bool use_sd_pref;
-// The SD card mounted at boot.
-extern bool sd_mounted;
-// Releases the SPI lock sd_spi_take() (meshpunk_sync.h) took.
-void sd_spi_release();
+// ── What the station uses from main.cpp ─────────────────────────────────────
+// use_sd_pref (the card copy of the saved networks is written and removed
+// only while it is true) and sd_mounted; the SD lock pair is in
+// meshpunk_sync.h.
+#include "../meshpunk_main.h"

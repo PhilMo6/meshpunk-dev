@@ -38,6 +38,7 @@
 #include "radio/radio_capture.h"  // rcap:: + PktCapture (Packets monitor)
 #include "elf_host.h"
 #include "meshpunk_fs.h"
+#include "meshpunk_main.h"        // what this file provides to the others
 #include "fs_bridge.h"
 #include "img_bridge.h"
 #include "usb_manager.h"
@@ -81,14 +82,10 @@
 #include <TinyGPSPlus.h>
 #include <new>
 
-// GPS time sync (defined below).
+// GPS time sync (defined below). gps_sync_poll(), gps_sync_is_done() and
+// gps_sync_restart() are declared in meshpunk_main.h: meshpunk_tasks.cpp's
+// gps_task drives them from Core 1.
 static void gps_sync_begin();
-// Exposed so meshpunk_tasks.cpp's gps_task can drive it from Core 1.
-void gps_sync_poll();
-bool gps_sync_is_done();
-// Resets GPS state and re-opens serial for a fresh sync cycle. `manual` picks
-// the longer location-hunt budget (boot / user-triggered syncs).
-void gps_sync_restart(bool manual);
 
 
 #include <esp_random.h>
@@ -289,7 +286,7 @@ static String  tz_setting_str = "auto";
 static bool    dst_enabled = false;
 
 // Firmware-level preferences (unified in /firmware_prefs)
-bool   use_sd_pref = true;   // also read by the WiFi station (radio/wifi_station.h)
+bool   use_sd_pref = true;   // also read by the WiFi station (meshpunk_main.h)
 static String clock_fmt_str = "12";
 bool   ble_bond_clear_pref = false;
 // Newest messages the companion sync serves per conversation file (0 = all).
@@ -329,8 +326,6 @@ static bool     kbd_timed_out        = false;
 // standby_run(), defined above loop().
 static volatile bool s_poweroff_request = false;
 static volatile bool s_standby_request  = false;
-extern volatile bool mesh_task_paused;   // meshpunk_tasks.cpp (link/USB sessions)
-extern void gps_notify_wake();           // meshpunk_tasks.cpp
 
 // ── Notification Preferences ─────────────────────────────────────────────
 static bool     standby_heartbeat    = true;   // periodic kbd glow in standby
@@ -385,9 +380,6 @@ static int32_t tz_effective_offset_minutes() {
 // local time, so a shot taken at 3pm does not read as 22:00).
 int32_t firmware_tz_offset_minutes() { return tz_effective_offset_minutes(); }
 
-extern bool sd_mounted;
-void sd_spi_release();
-
 // Selected UI theme id (a folder name under /lua/themes; see lib/theme). Empty
 // means "use the default theme". The palette + background it maps to live in
 // Lua; only this id is persisted here.
@@ -398,9 +390,15 @@ static String theme_pref_str = "";
 static String font_ui_pref = "";
 static String font_text_pref = "";
 
-static void write_firmware_prefs(fs::FS& fs, const char* path) {
-  File f = fs.open(path, "w", true);
-  if (!f) { SLog.printf("[FW_PREFS] cannot write %s\n", path); return; }
+// A Print that only counts: the length a text has.
+struct CountingPrint : public Print {
+  size_t n = 0;
+  size_t write(uint8_t) override { n++; return 1; }
+  size_t write(const uint8_t*, size_t len) override { n += len; return len; }
+};
+
+// The settings file's text: one key=value line per setting.
+static void print_firmware_prefs(Print& f) {
   f.printf("use_sd=%d\n", use_sd_pref ? 1 : 0);
   f.printf("tz=%s\n", tz_setting_str.c_str());
   f.printf("clock_fmt=%s\n", clock_fmt_str.c_str());
@@ -446,9 +444,28 @@ static void write_firmware_prefs(fs::FS& fs, const char* path) {
   f.printf("topbar_transparant=%d\n", topbar_transparant ? 1 : 0);
   f.printf("sel_solid=%d\n", theme_focus_solid ? 1 : 0);
   f.printf("sel_darken=%d\n", theme_focus_darken ? 1 : 0);
+}
 
+// Writes the settings file at path and checks it: the file's size must be
+// the length of the text (counted first); a full or failing drive leaves it
+// shorter. False = no complete file at path (logged).
+static bool write_firmware_prefs(fs::FS& fs, const char* path) {
+  CountingPrint want;
+  print_firmware_prefs(want);
+  File f = fs.open(path, "w", true);
+  if (!f) { SLog.printf("[FW_PREFS] cannot write %s\n", path); return false; }
+  print_firmware_prefs(f);
   f.close();
-  SLog.printf("[FW_PREFS] saved to %s\n", path);
+  File chk = fs.open(path, "r");
+  size_t got = chk ? chk.size() : 0;
+  if (chk) chk.close();
+  if (got != want.n) {
+    SLog.printf("[FW_PREFS] %s is incomplete: %u of %u bytes\n", path,
+                (unsigned)got, (unsigned)want.n);
+    return false;
+  }
+  SLog.printf("[FW_PREFS] saved to %s (%u bytes)\n", path, (unsigned)got);
+  return true;
 }
 
 static void firmware_prefs_save() {
@@ -458,16 +475,22 @@ static void firmware_prefs_save() {
   // ISO stream around it (no-op when USB isn't streaming). The SD copy is SPI
   // (no cache stall), so it keeps streaming normally.
   //
-  // Written ATOMICALLY (tmp + rename; littlefs rename replaces the target in
-  // one commit): a crash/reset mid-write must never leave a truncated
-  // /firmware_prefs — that reset every setting to defaults once (2026-07-07,
-  // device crashed during a volume save while USB audio was wedged).
+  // Written atomically (tmp + rename; littlefs rename replaces the target in
+  // one commit), and only a complete temp file is renamed: neither a crash
+  // or reset mid-write nor a write a full drive cut short leaves a truncated
+  // /firmware_prefs (a truncated file reads as defaults for every setting it
+  // lost).
   {
     UsbFlashGuard _g;
-    write_firmware_prefs(LittleFS, "/firmware_prefs.tmp");
-    if (!LittleFS.rename("/firmware_prefs.tmp", "/firmware_prefs"))
+    if (!write_firmware_prefs(LittleFS, "/firmware_prefs.tmp")) {
+      LittleFS.remove("/firmware_prefs.tmp");
+      SLog.println("[FW_PREFS] settings NOT saved: /firmware_prefs kept as it was");
+    } else if (!LittleFS.rename("/firmware_prefs.tmp", "/firmware_prefs")) {
       SLog.println("[FW_PREFS] rename failed — prefs NOT updated");
+    }
   }
+  // The card's copy is written in place; write_firmware_prefs() logs an
+  // incomplete one.
   if (sd_mounted && use_sd_pref) {
     sd_spi_take();
     write_firmware_prefs(sd_dev_fs(), "/meshpunk/firmware_prefs");
@@ -1103,16 +1126,6 @@ bool sd_mounted = false;
 // driver clobbers to "spiffs"). See mp_littlefs_df.
 const char* g_lfs_mount_label = "assets";
 
-
-// sd_spi_take() / sd_spi_release() — mutex-based.
-// TAKE (inline in meshpunk_sync.h) acquires SPI_LOCK.
-// RELEASE releases SPI_LOCK. The historical TFT-reinit poke (SLPOUT/DISPON)
-// that used to live here is gone: the bus mutex now serializes TFT access
-// against SD and radio, so the display never observes a mid-transaction bus.
-void sd_spi_release() {
-  SPI_UNLOCK();
-}
-
 // Mount (or remount) the SD card and set sd_mounted. Called at boot and by
 // USB drive mode's stop path (usb_msc_dev.cpp) after the PC releases the
 // card. The bus, its clock probe and the /sd mountpoint are the board's
@@ -1187,53 +1200,7 @@ String readFile(const char *filename) {
 // (LuaFileChunkReader + lua_file_chunk_reader moved up near luaL_loadfilex so
 // both the loadfile override and the require() searcher share the streaming path.)
 
-// -- Replaced by safe_open version that parses L:/S: prefix
-// static int lua_io_open(lua_State *L) {
-//   const char *filename = luaL_checkstring(L, 1);
-//   const char *mode = luaL_optstring(L, 2, "r");
-//
-//   SLog.print("io.open: ");
-//   SLog.print(filename);
-//   SLog.print(" mode: ");
-//   SLog.println(mode);
-//
-//   const char *fs_mode;
-//   if (strcmp(mode, "r") == 0) {
-//     fs_mode = "r";
-//   } else if (strcmp(mode, "w") == 0) {
-//     fs_mode = "w";
-//   } else {
-//     lua_pushnil(L);
-//     lua_pushstring(L, "Only 'r' and 'w' modes supported");
-//     return 2;
-//   }
-//
-//   fs::File f = LittleFS.open(filename, fs_mode);
-//   if (!f) {
-//     lua_pushnil(L);
-//     lua_pushstring(L, "Failed to open file");
-//     return 2;
-//   }
-//
-//   fs::File *file = new fs::File(f);
-//   fs::File **ud = (fs::File **)lua_newuserdata(L, sizeof(fs::File *));
-//   *ud = file;
-//
-//   luaL_getmetatable(L, "esp32_file");
-//   lua_setmetatable(L, -2);
-//   return 1;
-// }
-
-// File handle struct to track which filesystem a file belongs to.
-// is_sd gates the SPI bus lock; is_flash gates the USB flash guard (LittleFS
-// only — SD and USB writes never stall the cache). A U: file has both false.
-// NOTE: sound.cpp carries a duplicate definition — keep them in sync.
-struct LuaFileHandle {
-    fs::File* file;
-    bool is_sd;
-    bool is_flash;
-    bool is_write;   // opened "w"/"a": close/flush can write internal flash
-};
+// LuaFileHandle, the userdata behind a Lua file object, is in meshpunk_fs.h.
 
 // Safe io.open that parses L: (LittleFS) or S: (SD) prefix
 // Usage: io.open("L:/lua/apps/myapp/save.txt", "r")

@@ -25,6 +25,17 @@ struct MeshpunkFile {
     bool     valid;     // true if file opened successfully
 };
 
+// The userdata behind a Lua file object (metatable "esp32_file"): io.open in
+// main.cpp creates it; sound.cpp reads it for the sounds that take an open
+// file. is_sd gates the SPI bus lock, is_flash the USB flash guard (a U:
+// file has both false).
+struct LuaFileHandle {
+    fs::File* file;
+    bool is_sd;
+    bool is_flash;
+    bool is_write;   // opened "w"/"a": close/flush can write internal flash
+};
+
 // Parse an S:/L: prefixed path and open the file.
 // `default_sd` controls the default when no prefix is present
 // (true = default to SD, false = default to LittleFS).

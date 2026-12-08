@@ -10,18 +10,12 @@
 #include <freertos/task.h>
 #include <freertos/semphr.h>
 #include "meshpunk_sync.h"
+#include "meshpunk_fs.h"   // LuaFileHandle
 
 extern "C" {
 #include <lua.h>
 #include <lauxlib.h>
 }
-
-struct LuaFileHandle {   // must match the definition in main.cpp
-    fs::File* file;
-    bool is_sd;
-    bool is_flash;
-    bool is_write;
-};
 
 // ── State ─────────────────────────────────────────────────────────────────────
 
@@ -133,7 +127,7 @@ static SemaphoreHandle_t s_sound_mutex = nullptr;
 static SemaphoreHandle_t s_audio_mutex = nullptr;
 static volatile bool     s_sound_suspended = false;  // I2S halted for native module
 
-extern void sd_spi_release();   // sd_spi_take() is inline in meshpunk_sync.h
+// sd_spi_take() / sd_spi_release() are inline in meshpunk_sync.h.
 
 // ── Playback diagnostics (permanent) ─────────────────────────────────────────
 // Lock-free counters bumped on the hot paths; read by the pump's stall

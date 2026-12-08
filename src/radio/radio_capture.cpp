@@ -5,8 +5,7 @@
 #include <string.h>
 
 #include "../meshpunk_sync.h"   // SLog; MESH_LOCK is the callers' contract
-
-extern uint32_t firmware_rtc_epoch();   // main.cpp; host clock authority
+#include "../meshpunk_main.h"   // firmware_rtc_epoch
 
 namespace rcap {
 

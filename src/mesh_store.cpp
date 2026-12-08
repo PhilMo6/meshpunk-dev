@@ -17,11 +17,11 @@ extern "C" {
 #include <new>
 #include <stdarg.h>
 
-#include "meshpunk_sync.h"   // SLog, sd_spi_take, SPI lock, meshpunk_gps_last_fix
+#include "meshpunk_sync.h"   // SLog, sd_spi_take / sd_spi_release, SPI lock, meshpunk_gps_last_fix
 #include "usb_manager.h"     // UsbFlashGuardIf, usbdrive_active
 #include "notify.h"          // notify_post: the bell notice of a failed write
 
-extern void sd_spi_release();
+// Declared here, not through emoji_font.h: that header includes lvgl.h.
 extern "C" char * emoji_compose(const char * in);
 
 // Hex codec — byte-identical to the MeshCore Utils versions this code used

@@ -8,9 +8,8 @@
 #include "ble_transport.h"
 #include "proto_pool.h"
 #include "../meshpunk_sync.h"   // SLog
+#include "../meshpunk_main.h"   // meshpunk_persist_and_quiesce
 #include "../notify.h"
-
-extern void meshpunk_persist_and_quiesce(const char* why);   // main.cpp
 
 // ── The BLE protocol slot ───────────────────────────────────────────────────
 // The slot's description and the host API its protocols are handed. The

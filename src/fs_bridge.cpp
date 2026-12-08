@@ -27,6 +27,7 @@
 #include "fs_bridge.h"
 #include "meshpunk_fs.h"
 #include "meshpunk_sync.h"
+#include "meshpunk_main.h"   // sd_mounted
 #include "usb_manager.h"   // UsbFlashGuardIf — pause USB audio around flash writes
 #include "usb_fs.h"        // usb_fs()/usb_fs_mounted() — the U: drive
 
@@ -42,9 +43,6 @@ extern "C" {
 #include <lua.h>
 #include <lauxlib.h>
 }
-
-extern bool sd_mounted;
-extern void sd_spi_release();
 
 // A resolved path: which filesystem it lives on and the prefix-stripped path.
 // `ok` is false when the path routes to a drive that isn't mounted. is_sd

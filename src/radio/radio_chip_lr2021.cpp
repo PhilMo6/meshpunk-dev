@@ -166,19 +166,26 @@ public:
   // comes back last.
   // Calibrate, calFeMHz and getMod() (the BUSY wait) are below RadioLib's
   // public API (RADIOLIB_GODMODE, lib/RadioLib src/BuildOpt.h).
-  void recalibrate(float freq_mhz, bool rx_boost) override {
-    r->standby();
-    r->calibrate(RADIOLIB_LR2021_CALIBRATE_ALL);
+  int16_t recalibrate(float freq_mhz, bool rx_boost) override {
+    int16_t first = RADIOLIB_ERR_NONE;
+    radio_chip_recovery_step(first, "standby", r->standby());
+    radio_chip_recovery_step(first, "calibrate", r->calibrate(RADIOLIB_LR2021_CALIBRATE_ALL));
     Module* m = r->getMod();
     m->hal->delay(5);
     uint32_t start = millis();
     while (m->hal->digitalRead(m->getGpio())) {
-      if (millis() - start > 50) break;
+      if (millis() - start > 50) {
+        radio_chip_recovery_step(first, "BUSY low after calibrate", RADIOLIB_ERR_SPI_CMD_TIMEOUT);
+        break;
+      }
       m->hal->yield();
     }
     r->calFeMHz = 0;
-    if (freq_mhz > 0.0f) r->setFrequency(freq_mhz);
-    if (rx_boost) r->setRxBoostedGainMode(7);
+    if (freq_mhz > 0.0f) {
+      radio_chip_recovery_step(first, "front-end calibration and frequency", r->setFrequency(freq_mhz));
+    }
+    if (rx_boost) radio_chip_recovery_step(first, "rx boost", r->setRxBoostedGainMode(7));
+    return first;
   }
 };
 

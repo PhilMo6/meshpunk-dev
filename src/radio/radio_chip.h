@@ -73,9 +73,16 @@ public:
 
   // Receiver recovery: redo the chip's calibrations for the operating
   // frequency, then re-apply the board wiring and the rx boost state.
-  // Leaves the chip in standby.
-  virtual void recalibrate(float freq_mhz, bool rx_boost) = 0;
+  // Leaves the chip in standby. Every step runs; each one that fails is
+  // logged (radio_chip_recovery_step) and the first failing step's RadioLib
+  // code is returned, RADIOLIB_ERR_NONE when all passed.
+  virtual int16_t recalibrate(float freq_mhz, bool rx_boost) = 0;
 };
+
+// One step of an adapter's recalibrate(): a code other than
+// RADIOLIB_ERR_NONE is logged ("[RADIO] recovery: <step> = <code> FAILED")
+// and kept in `first` when it is the first one. Defined in radio_hal.cpp.
+void radio_chip_recovery_step(int16_t& first, const char* step, int16_t code);
 
 class SX1262;
 class LR2021;

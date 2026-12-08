@@ -1,11 +1,8 @@
 // meshpunk_tasks.cpp — Core 1 (radio domain) task bodies.
 //
 // Core 0 runs Arduino loop() with LVGL + Lua. Core 1 runs the mesh
-// dispatcher here. They communicate through:
-//   tx_cmd_queue    : Core 0 -> Core 1  (reserved; not used yet)
-//   gps_event_queue : Core 1 -> Core 0  (reserved; see meshpunk_gps_task)
-// (Mesh RX events queue inside the protocol module; the protocol's lua_tick
-// drains them on Core 0.)
+// dispatcher here. Mesh RX events queue inside the protocol module; the
+// protocol's lua_tick drains them on Core 0.
 //
 // The mesh task takes MESH_LOCK around proto_slot_loop_all() (the loop() of
 // every running protocol, the LoRa slot's first) so that Lua bindings on
@@ -18,17 +15,13 @@
 #include <freertos/task.h>
 
 #include "meshpunk_sync.h"
+#include "meshpunk_main.h"            // host_rtc, the g_lua_* counters, gps_sync_*
 #include "mesh_store.h"               // mstore::tick
 #include "radio/proto_slot.h"
 #include "notify.h"
 #include <helpers/ArduinoHelpers.h>   // VolatileRTCClock
 #include <esp_heap_caps.h>
 #include "lv_mem_psram.h"             // lv_mem_small_stats: LVGL's small-block pool
-
-extern VolatileRTCClock* host_rtc;    // host-owned device clock (main.cpp)
-extern volatile uint32_t g_lua_arena_spill_count;   // main.cpp: Lua allocs that missed the arena
-extern volatile uint32_t g_lua_heap_bytes;          // main.cpp: bytes Lua holds (arena + spilled)
-extern volatile uint32_t g_lua_arena_free_bytes;    // main.cpp: free bytes inside the Lua arena
 
 static TaskHandle_t s_mesh_task_handle = nullptr;
 volatile bool mesh_task_paused = false;
@@ -148,12 +141,7 @@ void meshpunk_spawn_mesh_task() {
 // ── GPS sync task ────────────────────────────────────────────────
 // Polls UART for NMEA until a fix seeds the RTC (or timeout), then sleeps
 // 5 minutes and repeats. Can be woken early via task notification.
-// gps_sync_poll()/gps_sync_restart() are defined in main.cpp.
-
-extern void gps_sync_poll();
-extern bool gps_sync_is_done();
-extern void gps_sync_restart(bool manual);
-extern uint32_t gps_next_cycle_delay_ms();
+// gps_sync_poll()/gps_sync_restart() are defined in main.cpp (meshpunk_main.h).
 
 static TaskHandle_t s_gps_task_handle = nullptr;
 

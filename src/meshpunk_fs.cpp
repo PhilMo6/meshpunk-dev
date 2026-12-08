@@ -1,5 +1,6 @@
 #include "meshpunk_fs.h"
 #include "meshpunk_sync.h"
+#include "meshpunk_main.h" // sd_mounted, g_lfs_mount_label
 #include "usb_manager.h"   // UsbFlashGuardIf — pause USB audio around flash writes
 #include "usb_fs.h"        // usb_fs()/usb_fs_mounted() — the U: backend
 
@@ -8,10 +9,6 @@
 #include <esp_heap_caps.h>
 #include <esp_littlefs.h>
 #include <string.h>
-
-extern bool sd_mounted;
-extern void sd_spi_release();
-extern const char* g_lfs_mount_label;   // set in main.cpp at LittleFS mount
 
 bool mp_littlefs_df(size_t* total, size_t* used) {
     size_t t = 0, u = 0;

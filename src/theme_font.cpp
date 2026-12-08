@@ -10,11 +10,8 @@
 #include "meshpunk_fs.h"
 #include "meshpunk_sync.h"   // SLog
 
-// The ui-role chain head: the emoji imgfont created in setupLvgl() (main.cpp)
-// that every style in the system points at. NULL (or == montserrat, the
-// emoji-create-failed fallback, which is const and must never be written)
-// disables ui-role swapping. The text-role head is owned here.
-extern lv_font_t *g_ui_font;
+// The ui-role chain head is g_ui_font (theme_font.h); the text-role head is
+// owned here.
 
 namespace {
 

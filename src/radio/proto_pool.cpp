@@ -17,10 +17,8 @@
 #include "../storage/sd_dev.h"
 
 #include "lora_slot.h"          // lora_slot, proto_slot_saved (pool sizing)
-#include "../meshpunk_sync.h"   // SLog, sd_spi_take
-
-extern bool sd_mounted;           // main.cpp — the card mounted at boot
-extern void sd_spi_release();     // main.cpp
+#include "../meshpunk_sync.h"   // SLog, sd_spi_take / sd_spi_release
+#include "../meshpunk_main.h"   // sd_mounted
 
 // Sized by what THIS boot will load (the pref precedes us; an idle reserve
 // is a real tax on the big-game PSRAM ceiling — the skyloopers lesson):

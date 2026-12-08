@@ -9,10 +9,8 @@
 #include <esp_heap_caps.h>
 
 #include "../meshpunk_fs.h"
-#include "../meshpunk_sync.h"   // SLog, sd_spi_take
+#include "../meshpunk_sync.h"   // SLog, sd_spi_take / sd_spi_release
 #include "../usb_manager.h"     // UsbFlashGuardIf
-
-extern void sd_spi_release();
 
 #define STATS_STEP   4          // statistics read every 4th pixel of every 4th row
 #define WRITE_CHUNK  65536      // file writes go out in pieces of this size

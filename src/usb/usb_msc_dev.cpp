@@ -55,9 +55,7 @@
 #include "../boards/board_pins.h"  // MESHPUNK_BOARD_LABEL (the drive's name)
 #endif
 
-extern bool sd_mounted;            // main.cpp
-extern bool meshpunk_sd_mount();   // main.cpp: boot/remount probe
-void sd_spi_release();             // main.cpp (take is inline in meshpunk_sync.h)
+#include "../meshpunk_main.h"      // sd_mounted, meshpunk_sd_mount
 
 static volatile bool     s_active     = false;
 static volatile bool     s_ejected    = false;

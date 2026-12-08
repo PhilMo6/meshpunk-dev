@@ -25,10 +25,8 @@
 #include <esp_system.h>      // esp_reset_reason
 
 #include "power_dev.h"
-#include "../boards/punk_heltec_board.h"
+#include "../boards/punk_heltec_board.h"   // PunkHeltecBoard, board
 #include "../boards/board_pins.h"   // PIN_BOOT_BTN
-
-extern PunkHeltecBoard board;   // main.cpp
 
 #define HELTEC_VEXT_CTRL   40   // P-FET gate: LOW = Vext rail ON
 #define HELTEC_VGNSS_CTRL  42   // P-FET gate: LOW = GNSS rail ON

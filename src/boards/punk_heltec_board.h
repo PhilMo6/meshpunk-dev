@@ -66,4 +66,7 @@ static inline int8_t heltec_radiated_to_chip_dbm(int8_t radiated) {
   return 22;
 }
 
+// The firmware's board object (main.cpp).
+extern PunkHeltecBoard board;
+
 #endif // BOARD_HELTEC_V4
