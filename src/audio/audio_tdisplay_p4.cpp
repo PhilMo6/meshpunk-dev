@@ -5,8 +5,10 @@
 // src/audio/es8311.cpp) fed by I2S MCLK 13 / BCK 12 / WS 9 / DOUT 10
 // (LilyGo's v1 config.h, `es8311` namespace; the codec's ADC data line 11 is
 // not used), driving the speaker through an NS4150B amplifier whose power is
-// expander IO6 (LilyGo `kAudioPowerEn`), high since the board layer's
-// power sequence. The mixer, volume/mute prefs and the notification melody
+// expander IO6 (TDP4_IO_AUDIO_EN, tdisplay_p4_board.h; it is the codec's
+// analog supply too): high from the board layer's power sequence on, low
+// during a standby and at power-off (power_tdisplay_p4.cpp). The mixer,
+// volume/mute prefs and the notification melody
 // live above this in sound.cpp / notify.cpp, exactly as on the T-Deck's
 // I2S path: the codec runs at 0 dB and the player's software volume sets
 // loudness.

@@ -7721,7 +7721,7 @@ static void standby_run() {
   input_dev_kbd_backlight(0);
   kbd_timed_out = true;
   display_dev_sleep(true);      // the restore below repaints the UI on wake
-  power_dev_standby_enter();    // Heltec: GNSS rail off
+  power_dev_standby_enter();    // Heltec: GNSS rail off; T-Display P4: touch reset, audio power off
 
   // Keep the wake pins' runtime input config through light sleep instead of
   // letting the pads switch to their sleep configuration at entry. DIO1 is a
@@ -7885,7 +7885,7 @@ static void standby_run() {
     gpio_intr_enable((gpio_num_t)PIN_LORA_DIO1);
   }
   input_dev_wake_pin_restore();   // re-attach the GPIO0 click ISR (edge config included)
-  power_dev_standby_exit();     // Heltec: GNSS rail back on
+  power_dev_standby_exit();     // Heltec: GNSS rail back on; T-Display P4: audio power, touch
   display_dev_sleep(false);
   // Not every panel keeps its frame memory through sleep (display_dev.h):
   // repaint the whole UI. It is rendered here, before the backlight comes on

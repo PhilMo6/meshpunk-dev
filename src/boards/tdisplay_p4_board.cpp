@@ -229,11 +229,11 @@ bool tdp4_board_init(void) {
   // the P4 reaching its low-power state only with that rail on.
   ok = tdp4_exp_set(TDP4_IO_GPS_WAKE, true) &&
        tdp4_exp_set(TDP4_IO_VCCA_EN, true) &&
-       tdp4_exp_set(TDP4_IO_5V_EN, true);
+       tdp4_exp_set(TDP4_IO_AUDIO_EN, true);
   delay(200);
-  ok = ok && tdp4_exp_set(TDP4_IO_5V_EN, false);
+  ok = ok && tdp4_exp_set(TDP4_IO_AUDIO_EN, false);
   delay(200);
-  ok = ok && tdp4_exp_set(TDP4_IO_5V_EN, true) &&
+  ok = ok && tdp4_exp_set(TDP4_IO_AUDIO_EN, true) &&
              tdp4_exp_set(TDP4_IO_3V3_EN, false);
   delay(200);
   ok = ok && tdp4_exp_set(TDP4_IO_3V3_EN, true);

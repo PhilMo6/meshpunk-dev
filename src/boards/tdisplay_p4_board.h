@@ -40,7 +40,7 @@
 #define TDP4_IO_TOUCH_RST    3
 #define TDP4_IO_TOUCH_INT    4    // input
 #define TDP4_IO_ETH_RST      5    // IP101 Ethernet PHY reset, active LOW (LilyGo: kEthernetRst)
-#define TDP4_IO_5V_EN        6
+#define TDP4_IO_AUDIO_EN     6    // audio power, high = on (see below)
 #define TDP4_IO_SENSOR_INT   7    // input
 #define TDP4_IO_VCCA_EN      10   // LilyGo: kUsbPhyPowerEn
 #define TDP4_IO_GPS_WAKE     11   // high = L76K running, low = parked (LilyGo's L76k::Sleep)
@@ -49,6 +49,12 @@
 #define TDP4_IO_SD_EN        15   // active LOW
 #define TDP4_IO_RADIO_RST    16   // SX1262 and LR2021 SKUs alike
 #define TDP4_IO_RADIO_DIO1   17   // input
+// IO6 is the schematic's PWR_EN (LilyGo: kAudioPowerEn; V1.0 AMOLED
+// schematic, power and audio pages): through Q11 it drives Q10, which
+// switches INPUT_5V to OUT_5V. OUT_5V supplies the NS4150B speaker amplifier
+// (VDD, and CTRL through R67) and the LDO U18, whose output AD_3V3 is the
+// ES8311 codec's analog supply; nothing else is on it. The 2x8 expansion
+// header's 5 V pin is INPUT_5V, ahead of that switch.
 
 // ── Panel ───────────────────────────────────────────────────────────────────
 // Two versions of the board, told apart by tdp4_board_init()'s panel check:

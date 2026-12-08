@@ -32,7 +32,8 @@ void power_dev_shutdown(void);
 // to lose while the radio keeps receiving; exit() restores it.
 // T-Deck: no-ops — the radio lives on the switched V3V rail (GPIO10 keeps
 // driving through light sleep), and the Plus GPS is on the always-on rail
-// with no power control. Heltec: VGNSS rail off/on (GPS).
+// with no power control. Heltec: VGNSS rail off/on (GPS). T-Display P4: the
+// touch controller held in reset, audio power off/on.
 void power_dev_standby_enter(void);
 void power_dev_standby_exit(void);
 

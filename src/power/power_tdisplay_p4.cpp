@@ -78,7 +78,7 @@ uint16_t power_dev_battery_mv(void) {
 void power_dev_shutdown(void) {
   tdp4_exp_set(TDP4_IO_TOUCH_RST, false);   // touch controller in reset
   tdp4_exp_set(TDP4_IO_C6_EN, false);       // C6 off
-  tdp4_exp_set(TDP4_IO_5V_EN, false);       // audio power (LilyGo kAudioPowerEn)
+  tdp4_exp_set(TDP4_IO_AUDIO_EN, false);    // amplifier and codec analog supply off
   tdp4_exp_set(TDP4_IO_SD_EN, true);        // card slot power off (active LOW)
 
   // BOOT is also the select key: the press that chose Off must be over
@@ -111,6 +111,13 @@ void power_dev_shutdown(void) {
 // IMU and RTC interrupt lines. The touch controller is held in reset for the
 // standby with its INT line (IO4) driven LOW, so touches cannot assert INT;
 // the IMU is never started and the RTC's alarm and timer are unused.
+// Audio power (IO6: the speaker amplifier and the codec's analog supply,
+// tdisplay_p4_board.h) is off for the standby. standby_run() stops the I2S
+// clocks before power_dev_standby_enter() (sound_suspend) and starts them
+// after power_dev_standby_exit() (sound_resume), so nothing plays in
+// between. Heard on the AMOLED unit: with audio power left on, the speaker
+// clicked at random through a standby and hissed; switched off it is
+// silent, and it clicks once as the power returns.
 
 void power_dev_standby_enter(void) {
   gpio_config_t io = {};
@@ -125,6 +132,7 @@ void power_dev_standby_enter(void) {
   tdp4_exp_set(TDP4_IO_TOUCH_RST, false);
   tdp4_exp_set(TDP4_IO_TOUCH_INT, false);
   tdp4_exp_dir(TDP4_IO_TOUCH_INT, false);
+  tdp4_exp_set(TDP4_IO_AUDIO_EN, false);
 }
 
 // The touch controller comes back in its power-on order: INT an input
@@ -132,8 +140,9 @@ void power_dev_standby_enter(void) {
 // standby_run() wakes the display and repaints; the first touch poll runs
 // after standby_run() returns. The release is counted
 // (tdp4_touch_reset_release): on the TFT that first poll initialises the
-// controller again (input_tdisplay_p4.cpp).
+// controller again (input_tdisplay_p4.cpp). Audio power comes back first.
 void power_dev_standby_exit(void) {
+  tdp4_exp_set(TDP4_IO_AUDIO_EN, true);
   tdp4_exp_dir(TDP4_IO_TOUCH_INT, true);
   tdp4_exp_set(TDP4_IO_TOUCH_INT, true);   // output latch back to the base state
   tdp4_touch_reset_release();
