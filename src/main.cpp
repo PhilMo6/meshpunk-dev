@@ -7743,6 +7743,7 @@ static void standby_run() {
   // Hand GPIO0 over to wake duty: its click ISR is detached for the whole
   // standby; the drain windows read the pin level directly instead.
   input_dev_wake_pin_release();
+  input_dev_standby(true);      // T-Deck, Wio L2: touch controller asleep; T-Display P4: keyboard LEDs off
   gps_dev_power_down();         // T-Deck: CFG-SLEEP (always-on rail); Heltec: no-op
 
   // A press is visible two ways: the wake-status/level right after a sleep,
@@ -7885,6 +7886,7 @@ static void standby_run() {
     gpio_intr_enable((gpio_num_t)PIN_LORA_DIO1);
   }
   input_dev_wake_pin_restore();   // re-attach the GPIO0 click ISR (edge config included)
+  input_dev_standby(false);       // the touch controller awake again, the keyboard LEDs back
   power_dev_standby_exit();     // Heltec: GNSS rail back on; T-Display P4: audio power, touch
   display_dev_sleep(false);
   // Not every panel keeps its frame memory through sleep (display_dev.h):

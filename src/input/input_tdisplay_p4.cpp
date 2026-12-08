@@ -1009,6 +1009,16 @@ void input_dev_wake_pin_restore(void) {
   attachInterrupt(PIN_BOOT_BTN, ISR_boot_btn, FALLING);
 }
 
+// Standby: the keyboard's three LED lines high (the LEDs off); the wake
+// sets the Caps Lock LED to its latch again. LED2 and LED3 are never lit by
+// this file. The touch controller is held in reset by
+// power_dev_standby_enter (power_tdisplay_p4.cpp).
+void input_dev_standby(bool asleep) {
+  if (!s_kbd_present || s_kbd_gone) return;
+  if (asleep) kbd_exp_out(KBD_XL_LED1 | KBD_XL_LED2 | KBD_XL_LED3, true);
+  else        kbd_led(KBD_XL_LED1, s_caps);
+}
+
 // ── Keyboard facet: the expansion keyboard (kbd_init above) ──────────────────────────────
 
 // One poll = the scanner's status and event count, then one read per

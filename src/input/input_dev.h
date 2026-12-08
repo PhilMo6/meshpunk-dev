@@ -66,6 +66,15 @@ void input_dev_shutdown_prepare(void);
 void input_dev_wake_pin_release(void);
 void input_dev_wake_pin_restore(void);
 
+// Standby: park the input hardware that has a sleep state (asleep true, as
+// the standby begins) and bring it back (false, at the wake).
+// T-Deck: GT911 sleep with INT held LOW through the light sleeps; the wake
+// is the INT pulse. Wio L2: GT911 sleep; the wake is a reset pulse.
+// T-Display P4: the keyboard's LEDs off, then back to the Caps Lock state
+// (its touch controller is held in reset by power_dev_standby_enter).
+// Heltec: no-op.
+void input_dev_standby(bool asleep);
+
 // ── Keyboard sampling ───────────────────────────────────────────────────────
 // poll performs ONE bus transaction and stores the sample; the query calls
 // below read that stored sample. Single-reader by construction: the LVGL

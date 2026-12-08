@@ -126,6 +126,26 @@ void input_dev_wake_pin_restore(void) {
   attachInterrupt(PIN_BOOT_BTN, ISR_user_btn, FALLING);
 }
 
+// Standby: the GT911 sleeps as at power-off (command 0x05; the expander
+// holds INT LOW). The wake is the reset pulse wio_l2_board_init() sends at
+// every boot, with its 60 ms for the controller to start; input_dev_init
+// writes no configuration to the controller, so none is lost.
+void input_dev_standby(bool asleep) {
+  if (!s_touch_ok) return;
+  if (asleep) {
+    touch.sleep();
+    return;
+  }
+  const bool low  = wio_l2_exp_set(WIO_L2_EXP_TP_RST, false);
+  delay(10);
+  const bool high = wio_l2_exp_set(WIO_L2_EXP_TP_RST, true);
+  delay(60);
+  if (!low || !high) {
+    SLog.printf("[TOUCH] FAIL: GT911 reset pulse after standby (expander write: low %s, high %s)\n",
+                low ? "ok" : "failed", high ? "ok" : "failed");
+  }
+}
+
 // ── Keyboard facet: no keyboard on this board ──────────────────────────────
 
 void    input_dev_kbd_poll(bool detect_legacy_fw) { (void)detect_legacy_fw; }

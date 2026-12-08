@@ -124,6 +124,9 @@ void input_dev_wake_pin_restore(void) {
   attachInterrupt(HELTEC_BTN_PRG, ISR_prg_btn, FALLING);
 }
 
+// Standby: nothing is parked here.
+void input_dev_standby(bool asleep) { (void)asleep; }
+
 // ── Keyboard facet: no keyboard on this board ──────────────────────────────
 
 void    input_dev_kbd_poll(bool detect_legacy_fw) { (void)detect_legacy_fw; }

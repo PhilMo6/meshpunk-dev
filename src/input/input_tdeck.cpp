@@ -12,6 +12,7 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <esp_system.h>   // esp_reset_reason (GT911 wake pulse gate)
+#include <driver/gpio.h>  // gpio_hold_en (the touch INT pad through a standby)
 #include "TouchDrvGT911.hpp"
 
 #include "input_dev.h"
@@ -148,6 +149,22 @@ void input_dev_wake_pin_release(void) {
 void input_dev_wake_pin_restore(void) {
   pinMode(TDECK_TRACKBALL_CLICK, INPUT_PULLUP);
   attachInterrupt(TDECK_TRACKBALL_CLICK, ISR_click, FALLING);
+}
+
+// Standby: the GT911 sleeps as at power-off (INT driven LOW, then command
+// 0x05). The pad's RTC hold keeps INT LOW independent of any sleep-mode pad
+// switching, as power_tdeck.cpp holds BOARD_POWERON (GPIO16 is an RTC pad):
+// a HIGH on INT for more than 5 ms wakes the controller. The wake releases
+// the hold and sends that pulse (TouchDrvGT911::wakeup: HIGH for 8 ms, then
+// the pin an input again), the one input_dev_init sends after a power-off.
+void input_dev_standby(bool asleep) {
+  if (asleep) {
+    touch.sleep();
+    gpio_hold_en((gpio_num_t)BOARD_TOUCH_INT);
+  } else {
+    gpio_hold_dis((gpio_num_t)BOARD_TOUCH_INT);
+    touch.wakeup();
+  }
 }
 
 void input_dev_shutdown_prepare(void) {
