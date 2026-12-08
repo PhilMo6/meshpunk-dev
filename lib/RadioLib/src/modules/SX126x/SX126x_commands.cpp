@@ -69,7 +69,12 @@ int16_t SX126x::sleep(bool retainConfig) {
   int16_t state = this->mod->SPIwriteStream(RADIOLIB_SX126X_CMD_SET_SLEEP, &sleepMode, 1, false, false);
 
   // wait for SX126x to safely enter sleep mode
-  this->mod->hal->delay(1);
+  // MESHPUNK: a whole millisecond, busy-waited. The chip takes no command
+  // for about 500 us after SetSleep (DS 13.1.1); a wake (NSS low) inside
+  // that time is lost and BUSY stays high until the next NSS edge. Upstream
+  // waits hal->delay(1), which the Arduino HAL makes one FreeRTOS tick:
+  // anything from 0 to 1 ms.
+  this->mod->hal->delayMicroseconds(1000);
 
   return(state);
 }
