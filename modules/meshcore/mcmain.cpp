@@ -12,10 +12,11 @@
 //   McRTC          RTCClock: reads the host clock; setCurrentTime routes to
 //                  clock_suggest (the host authority decides — tier PHONE)
 //   McRNG          mesh::RNG over the host TRNG
-//   McBoard        MainBoard: battery via H->batt_mv; TX FEM hooks are a
-//                  no-op (DIO2-as-RF-switch is programmed by the host HAL,
-//                  the mtlite-proven arrangement); reboot is refused loudly —
-//                  a protocol module must not restart the device.
+//   McBoard        MainBoard: battery via H->batt_mv; the transmit hooks are
+//                  MainBoard's empty defaults (the host HAL runs the board's
+//                  own hooks around every transmission: the Heltec V4's
+//                  front-end switching); reboot is refused loudly — a
+//                  protocol module must not restart the device.
 
 #include "lora_proto_abi.h"
 #include "mc_internal.h"

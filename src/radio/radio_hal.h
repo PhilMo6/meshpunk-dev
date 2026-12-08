@@ -39,10 +39,22 @@ struct RadioParams {
 // setup() before radio_hal_begin().
 void radio_hal_init(SX1262* radio);
 
-// Chip bring-up: the adapter's begin() (RadioLib begin() plus the board's
-// module wiring — Heltec V4: 1.8V TCXO on DIO3, DIO2 as RF switch, 140mA
-// current limit; Wio L2: the same at 3.0 V). On the T-Display P4 the LR2021
-// is tried first and the SX1262 when no LR2021 answers (the two SKUs).
+// The board's transmit hooks, run by the HAL around every transmission
+// whichever protocol sends, both under the SPI lock: before() ahead of the
+// chip's transmit; after() once the chip has left transmit (send finished,
+// a failed start, or a standby, sleep, receive start, recovery or standby
+// oscillator change that ends it). main.cpp hands over its MainBoard's
+// onBeforeTransmit / onAfterTransmit: the Heltec V4 switches its front end
+// there; on the other boards they do nothing. nullptr = none. Call once in
+// setup() before radio_hal_begin().
+void radio_hal_set_tx_hooks(void (*before)(void), void (*after)(void));
+
+// Chip bring-up: the adapter's begin() (RadioLib begin() with the board's
+// TCXO voltage, then the board's module wiring: the SX1262 boards a 140 mA
+// current limit, the Heltec V4 and Wio L2 DIO2 as RF switch, the Heltec V4
+// register 0x8B5 bit 0; the LR2021 its RF-switch DIOs). On the T-Display P4
+// the LR2021 is tried first and the SX1262 when no LR2021 answers (the two
+// SKUs).
 // Returns false if begin() failed (logged either way); the chip is then not
 // driven at all.
 bool radio_hal_begin();

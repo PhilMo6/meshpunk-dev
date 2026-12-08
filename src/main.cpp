@@ -160,7 +160,7 @@ ESP32Board board;
 #endif
 // mesh::Radio over the polled HAL — one chip access path for every protocol
 // (the ISR-era PunkSX1262Wrapper is retired; see radio/punk_polled_radio.h).
-PunkPolledRadio radio_driver(board);
+PunkPolledRadio radio_driver;
 
 // Board battery reading for LoRa protocol modules (LoraHostApi batt_mv).
 uint16_t firmware_batt_mv() { return board.getBattMilliVolts(); }
@@ -7304,9 +7304,14 @@ void setup() {
   board.begin();
 #endif
 
-  // Chip bring-up + per-board module wiring (Heltec TCXO/DIO2/current limit)
-  // live in the HAL; log lines are unchanged.
+  // Chip bring-up and the per-board module wiring live in the HAL (the
+  // adapters radio_chip_sx126x.cpp and radio_chip_lr2021.cpp). The board's
+  // transmit hooks run inside the HAL around every transmission, whichever
+  // protocol sends: the Heltec V4 switches its front end there
+  // (PunkHeltecBoard); the other boards' hooks are MeshCore's empty
+  // defaults.
   radio_hal_init(&radio);
+  radio_hal_set_tx_hooks([] { board.onBeforeTransmit(); }, [] { board.onAfterTransmit(); });
   radio_hal_begin();
 #if defined(BOARD_TDISPLAY_P4)
   // The keyboard's radio chips share the bus radio_hal_begin() used: the

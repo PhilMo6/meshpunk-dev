@@ -19,12 +19,11 @@
 // isSendComplete()/timeout), so exactly one method polls the IRQ register in
 // any state. TX_DONE stays latched until radio_hal_send_finished() clears it;
 // RX_DONE until radio_hal_read_packet() does. SPI locking lives inside every
-// HAL op.
+// HAL op, and so do the board's transmit hooks (radio_hal_set_tx_hooks).
 class PunkPolledRadio : public mesh::Radio {
   static const uint16_t NUM_FLOOR_SAMPLES = 64;   // RadioLibWrapper's values
   static const int      FLOOR_SAMPLING_THRESHOLD = 14;
 
-  mesh::MainBoard* _board;
   bool     _tx_wait = false;          // startSendRaw accepted, TX_DONE not yet seen
   uint32_t n_recv = 0, n_sent = 0, n_recv_errors = 0;
   int16_t  _noise_floor = 0;
@@ -40,7 +39,7 @@ class PunkPolledRadio : public mesh::Radio {
   }
 
 public:
-  explicit PunkPolledRadio(mesh::MainBoard& board) : _board(&board) {}
+  PunkPolledRadio() {}
 
   void begin() override {
     _noise_floor = 0;
@@ -64,12 +63,10 @@ public:
   }
 
   bool startSendRaw(const uint8_t* bytes, int len) override {
-    _board->onBeforeTransmit();
     if (radio_hal_start_send(bytes, len)) {
       _tx_wait = true;
       return true;
     }
-    _board->onAfterTransmit();
     radio_hal_start_receive();   // failed start: back to RX now
     return false;
   }
@@ -86,7 +83,6 @@ public:
   void onSendFinished() override {
     _tx_wait = false;
     radio_hal_send_finished();   // finishTransmit (clears IRQ) + re-enter RX
-    _board->onAfterTransmit();
   }
 
   bool isInRecvMode() const override { return radio_hal_in_recv(); }

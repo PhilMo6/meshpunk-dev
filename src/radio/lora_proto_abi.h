@@ -59,6 +59,11 @@ typedef struct LoraHostApi {
     // and TIMEOUT show only beside one of those.
     uint32_t (*radio_poll_irq)(void);
     int      (*radio_read_packet)(uint8_t* buf, int max_len); // after RX_DONE; re-arms RX
+    // A transmission. The host runs the board's front-end switching around
+    // it (the Heltec V4's power amplifier and LNA), from the start to
+    // radio_send_finished() or whatever ends it first (radio_standby,
+    // radio_sleep, radio_start_receive, radio_reset_agc,
+    // radio_keep_oscillator): a protocol switches nothing itself.
     bool     (*radio_start_send)(const uint8_t* buf, int len);
     void     (*radio_send_finished)(void);                  // after TX_DONE; re-enters RX
     float    (*radio_last_rssi)(void);                      // the last packet's
@@ -69,8 +74,10 @@ typedef struct LoraHostApi {
     uint32_t (*radio_time_on_air_ms)(int len_bytes);
     // Instantaneous channel RSSI.
     float    (*radio_current_rssi)(void);
-    // Full receiver recovery (warm sleep + recalibration). Leaves standby:
-    // the protocol re-enters RX afterwards.
+    // Full receiver recovery: the chip's calibrations redone for the
+    // frequency set last (SX1262: warm sleep, Calibrate(ALL), image
+    // calibration; LR2021: Calibrate(ALL), front-end calibration). Leaves
+    // standby: the protocol re-enters RX afterwards.
     void     (*radio_reset_agc)(void);
     void     (*radio_set_rx_boost)(bool en);
 
@@ -132,7 +139,7 @@ typedef struct LoraHostApi {
     // receiver. A retune tries it once and returns false at once when it
     // fails (radio_config() repeats it up to 10 times, 100 ms apart); the
     // next retune tries again. RadioLib takes
-    // SX1262 150-960 MHz and LR2021 150-1090, 1900-2200 and 2400-2500 MHz.
+    // SX1262 150-960 MHz and LR2021 150-960, 1900-2200 and 2400-2500 MHz.
     // Every other parameter is kept. On the LR2021 three of them depend on
     // the band (below or above 1500 MHz): a receive uses the receive path
     // and the receive boost of its own band

@@ -38,12 +38,26 @@ static bool    s_rx_boost = false;
 
 // Antenna selection on boards with a switch (radio_hal.h): false = internal.
 static bool    s_antenna_external = false;
-// A transmission is on the air: start_send accepted, send_finished (or a
-// standby/sleep) not yet called. The antenna switch waits for it to clear.
+// A transmission is on the air: start_send accepted, and neither
+// send_finished nor a standby, sleep, receive start, recovery or standby
+// oscillator change has ended it yet (hal_tx_ended). The antenna switch
+// waits for it to clear.
 static volatile bool s_tx_active = false;
 // The transmission in flight, for the send_finished log line.
 static int      s_tx_len = 0;
 static uint32_t s_tx_start_ms = 0;
+// The board's transmit hooks (radio_hal_set_tx_hooks); nullptr = none.
+static void (*s_tx_before)(void) = nullptr;
+static void (*s_tx_after)(void)  = nullptr;
+
+// A transmission has ended and the chip has left transmit: the flag clears
+// and the board's after-hook runs, once per transmission. Called with the
+// SPI lock held.
+static void hal_tx_ended() {
+  if (!s_tx_active) return;
+  s_tx_active = false;
+  if (s_tx_after) s_tx_after();
+}
 
 // Radiated-dBm (UI/prefs unit) -> chip output dBm. Same mapping as
 // board_tx_dbm_to_chip in main.cpp: identity except on boards with a PA
@@ -54,6 +68,11 @@ static inline int8_t hal_tx_dbm_to_chip(int8_t radiated) {
 #else
   return radiated;
 #endif
+}
+
+void radio_hal_set_tx_hooks(void (*before)(void), void (*after)(void)) {
+  s_tx_before = before;
+  s_tx_after = after;
 }
 
 void radio_hal_init(SX1262* radio) {
@@ -201,6 +220,7 @@ bool radio_hal_start_receive() {
   if (!s_chip) return false;
   SPI_LOCK();
   int16_t s = s_chip->startReceive();
+  hal_tx_ended();
   SPI_UNLOCK();
   s_in_recv = (s == RADIOLIB_ERR_NONE);
   if (s != RADIOLIB_ERR_NONE) {
@@ -260,6 +280,7 @@ int radio_hal_read_packet(uint8_t* buf, int max_len) {
 bool radio_hal_start_send(const uint8_t* buf, int len) {
   if (!s_chip || !buf || len <= 0) return false;
   SPI_LOCK();
+  if (s_tx_before) s_tx_before();
   int16_t s = s_chip->startTransmit(buf, (size_t)len);
   if (s == RADIOLIB_ERR_NONE) {   // in TX until send_finished
     s_in_recv = false;
@@ -267,6 +288,7 @@ bool radio_hal_start_send(const uint8_t* buf, int len) {
     s_tx_len = len;
     s_tx_start_ms = millis();
   } else {
+    if (s_tx_after) s_tx_after();   // no transmission started
     SLog.printf("[RADIO] startTransmit(len=%d) = %d FAILED\n", len, (int)s);
   }
   SPI_UNLOCK();
@@ -278,9 +300,9 @@ void radio_hal_send_finished() {
   uint32_t t0 = millis();
   SPI_LOCK();
   int16_t f = s_chip->finishTransmit();
+  hal_tx_ended();
   // in_recv follows the re-arm result (see radio_hal_read_packet).
   int16_t s = s_chip->startReceive();
-  s_tx_active = false;
   SPI_UNLOCK();
   s_in_recv = (s == RADIOLIB_ERR_NONE);
   SLog.printf("[RADIO] tx len=%d done after %u ms: finish=%d rearm=%d (%u ms)\n",
@@ -308,7 +330,7 @@ bool radio_hal_standby() {
   if (!s_chip) return false;
   SPI_LOCK();
   int16_t s = s_chip->standby();
-  s_tx_active = false;
+  hal_tx_ended();
   SPI_UNLOCK();
   s_in_recv = false;
   return s == RADIOLIB_ERR_NONE;
@@ -318,7 +340,7 @@ bool radio_hal_sleep() {
   if (!s_chip) return false;
   SPI_LOCK();
   int16_t s = s_chip->sleep();
-  s_tx_active = false;
+  hal_tx_ended();
   SPI_UNLOCK();
   s_in_recv = false;
   return s == RADIOLIB_ERR_NONE;
@@ -358,6 +380,7 @@ void radio_hal_reset_agc() {
   if (!s_chip) return;
   SPI_LOCK();
   s_chip->recalibrate(s_last_freq_mhz, s_rx_boost);
+  hal_tx_ended();
   SPI_UNLOCK();
   s_in_recv = false;
 }
@@ -388,7 +411,7 @@ bool radio_hal_keep_oscillator(bool on) {
   if (!s_chip) return false;
   SPI_LOCK();
   int16_t s = s_chip->keepOscillator(on);
-  s_tx_active = false;
+  hal_tx_ended();
   SPI_UNLOCK();
   s_in_recv = false;
   if (s != RADIOLIB_ERR_NONE) {
