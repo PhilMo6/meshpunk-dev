@@ -1,26 +1,21 @@
 // radio_chip_lr2021.cpp — RadioChip over RadioLib's LR2021 (contract:
 // radio_chip.h): the T-Display P4's LR2021 SKU. Facts from the bring-up
-// rungs (p4/main/rung5_radio.c; rung6_lora_rx.cpp received and transmitted
-// against a T-Deck with this configuration) and LilyGo's v1 board driver:
+// rungs (p4/main/rung5_radio.c, rung6_lora_rx.cpp) and LilyGo's v1 board
+// driver:
 //  - Module(cs 24, irq NC, rst NC, busy 6): RESET is XL9535 IO16, pulsed
 //    here before begin() (RadioLib's reset() skips an NC pin); the board's
 //    DIO1 line, LR2021 DIO11 (LilyGo's v1 InitLr2021 sets DIO11 to the IRQ
 //    function), is XL9535 IO17, so there is no interrupt GPIO and the HAL
 //    polls the IRQ register. begin() selects DIO11 as RadioLib's IRQ pin;
 //    the standby wake reads it through the expander (power_tdisplay_p4.cpp).
-//  - begin(..., tcxoVoltage 3.3) = TCXO mode at 3.3 V, the setting LilyGo's
-//    v1 driver programs (lr20xx_system_set_tcxo_mode, 3.3 V, 32768 ticks;
-//    RadioLib's default delay gives the same tick count). Rung 6 ran crystal
-//    mode (0.0) and received and transmitted; TCXO mode at 1.6 V received
-//    nothing there. At 3.3 V begin() and its Calibrate(ALL) pass and frames
-//    decode (build 31 on).
-//  - LilyGo's driver (lilygo_device_driver v1 driver.cpp, InitLr2021) also
-//    runs the DC-DC regulator, DIO6/DIO7/DIO8/DIO10 as RF-switch outputs
-//    and DIO11 as the IRQ pin. With all of them applied the P4 still
-//    decoded 1 of 104 frames from two repeaters a T-Deck beside it heard at
-//    -53 and -74 dBm, so this adapter leaves the regulator and the RF-switch
-//    lines at RadioLib's defaults. The cause was the preamble length
-//    (setPreambleLength below).
+//  - The chip setup of LilyGo's v1 driver (lilygo_device_driver driver.cpp,
+//    InitLr2021): TCXO mode at 3.0 V with a start time of 32768 periods of
+//    32 MHz (RadioLib's setTCXO default, MESHPUNK-converted), the DC-DC
+//    regulator, the RF-switch DIOs (setRfSwitch below) and DIO11 as the IRQ
+//    pin. The supply is 3.3 V and the TCXO voltage must stay 200 mV below it
+//    (LR2021 datasheet rev 2.2 Table 3-25). RadioLib's begin() also loads
+//    Semtech's patch RAM after the reset (DS 22.3.1; MESHPUNK
+//    LR2021::loadPram()), which LilyGo's driver does not.
 //  - IRQ flags: RADIOLIB_LR2021_IRQ_* bits translated to the SX126x
 //    positions the HAL reports. A CRC-errored receive keeps its flags
 //    latched until they are cleared (rung 6: startReceive() alone does
@@ -41,6 +36,35 @@
 class ChipLR2021 : public RadioChip {
   LR2021* r;
 
+
+  // The RF-switch DIOs, LilyGo's v1 driver's table: DIO6 drives the AT2401C
+  // 2.4 GHz front end's RXEN and DIO7 its TXEN (LilyGo's LR2021 module
+  // schematic: KG2 = RXEN from DIO6, KG1 = TXEN from DIO7), so DIO6 is high
+  // in receive and DIO7 in transmit above 1500 MHz and both are low in every
+  // other mode, the AT2401C's shut-down state (AT2401C datasheet 3.4); DIO8
+  // is high in receive and transmit below 1500 MHz, DIO10 in receive and
+  // transmit above it. A config byte's bits (DS 6.8.2 Table 6-45): 0 standby,
+  // 1 rx_lf, 2 tx_lf, 3 rx_hf, 4 tx_hf. Each DIO is pulled down in sleep.
+  // SetDioFunction is accepted in STDBY_RC only (DS 5.1.1). setDioFunction
+  // and setDioRfSwitchConfig are below RadioLib's public API
+  // (RADIOLIB_GODMODE, lib/RadioLib src/BuildOpt.h).
+  int16_t setRfSwitch() {
+    static const struct { uint8_t dio; uint8_t modes; } kRfSwitch[] = {
+      { 6, 0x08 }, { 7, 0x10 }, { 8, 0x06 }, { 10, 0x18 },
+    };
+    int16_t state = r->standby(RADIOLIB_LR2021_STANDBY_RC);
+    if (state != RADIOLIB_ERR_NONE) return state;
+    for (const auto& s : kRfSwitch) {
+      state = r->setDioFunction(s.dio, RADIOLIB_LR2021_DIO_FUNCTION_RF_SWITCH,
+                                RADIOLIB_LR2021_DIO_SLEEP_PULL_DOWN);
+      if (state == RADIOLIB_ERR_NONE) state = r->setDioRfSwitchConfig(s.dio, s.modes);
+      if (state != RADIOLIB_ERR_NONE) {
+        SLog.printf("[RADIO] LR2021 RF switch DIO%u = %d FAILED\n", (unsigned)s.dio, (int)state);
+        return state;
+      }
+    }
+    return RADIOLIB_ERR_NONE;
+  }
 
   static uint32_t to_sx126x(uint32_t raw) {
     uint32_t f = 0;
@@ -69,10 +93,16 @@ public:
     // IRQ output on DIO11, the pin wired to IO17; RadioLib's default is
     // DIO5, and its config() programs irqDioNum during begin().
     r->irqDioNum = 11;
+    r->regulatorDCDC = true;
     // RadioLib's LoRa defaults (434 MHz, 125 kHz, SF9, CR7, private sync
-    // word, 10 dBm, 8 symbols) with TCXO mode at 3.3 V; radio_hal_config()
+    // word, 10 dBm, 8 symbols) with TCXO mode at 3.0 V; radio_hal_config()
     // programs the protocol's parameters next.
-    return r->begin(434.0f, 125.0f, 9, 7, RADIOLIB_LR2021_LORA_SYNC_WORD_PRIVATE, 10, 8, 3.3f);
+    int16_t state = r->begin(434.0f, 125.0f, 9, 7, RADIOLIB_LR2021_LORA_SYNC_WORD_PRIVATE, 10, 8, 3.0f);
+    if (state != RADIOLIB_ERR_NONE) return state;
+    uint16_t pram = 0;
+    state = r->getPramVersion(&pram);
+    SLog.printf("[RADIO] LR2021 patch RAM version 0x%04X (read = %d)\n", (unsigned)pram, (int)state);
+    return setRfSwitch();
   }
 
   int16_t setFrequency(float mhz) override             { return r->setFrequency(mhz); }
@@ -128,13 +158,14 @@ public:
   int16_t  keepOscillator(bool on) override            { return r->setStandbyXOSC(on); }
 
   // Receiver recovery: Calibrate(ALL) in standby — the command RadioLib's
-  // config() runs at begin() — then setFrequency() retunes to the operating
-  // frequency without a front-end calibration while it lies within 10 MHz of
-  // the last one (Calibrate(ALL) holds no front-end block, so that
-  // calibration and RadioLib's record of it stay), and the rx boost comes
-  // back.
-  // Calibrate and getMod() (the BUSY wait) are below RadioLib's public API
-  // (RADIOLIB_GODMODE, lib/RadioLib src/BuildOpt.h).
+  // config() runs at begin() — then the front-end calibration for the
+  // operating frequency (recalibration advised after a large temperature
+  // change, DS 6.4): Calibrate(ALL) holds no front-end block, and
+  // setFrequency() runs CalibFE only away from the frequency of RadioLib's
+  // record of the last one, so the record is cleared first. The rx boost
+  // comes back last.
+  // Calibrate, calFeMHz and getMod() (the BUSY wait) are below RadioLib's
+  // public API (RADIOLIB_GODMODE, lib/RadioLib src/BuildOpt.h).
   void recalibrate(float freq_mhz, bool rx_boost) override {
     r->standby();
     r->calibrate(RADIOLIB_LR2021_CALIBRATE_ALL);
@@ -145,6 +176,7 @@ public:
       if (millis() - start > 50) break;
       m->hal->yield();
     }
+    r->calFeMHz = 0;
     if (freq_mhz > 0.0f) r->setFrequency(freq_mhz);
     if (rx_boost) r->setRxBoostedGainMode(7);
   }

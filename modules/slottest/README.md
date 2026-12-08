@@ -124,8 +124,27 @@ slot keeps a protocol whose start failed).
 - `"standby_rx", on` -> `on`, after `radio_standby_rx(on)`; the console line
   `[RADIO] standby: radio wake on` / `off ...` appears when the value
   changes.
+- `"tx", mhz, dbm, len [, sf [, bw_khz]]` -> ms: `radio_standby`,
+  `radio_config` (`mhz`, `bw_khz` default 125, `sf` default 12, coding rate
+  4/5, `dbm` radiated -20 to 22, CRC on, sync word 0x12, preamble 8) and
+  `radio_start_send` of `len` bytes (1 to 255, each 0x55); `ms` is the
+  packet's air time (`radio_time_on_air_ms`): 255 bytes at SF12 and 125 kHz
+  take about 9 s. The chip goes on transmitting after the call returns.
+  `radio_config` fails where the chip refuses the power (the console line
+  `[RADIO] setOutputPower(chip ...)` gives RadioLib's code). The chip keeps
+  that configuration: an `"rssi"` after it at SF10 and above needs a longer
+  `settle_us` (LR2021 on the T-Display P4: -255 after 1 ms at SF10 / SF11,
+  valid after 5 ms; -255 after 5 ms at SF12, valid after 20 ms).
+- `"txend" [, wait_ms]` -> the IRQ flags last read: `radio_poll_irq()` until
+  TX_DONE (bit 0) or `wait_ms` (1 to 3000, default 3000) has passed, then
+  `radio_send_finished()`: RadioLib's `finishTransmit()` (standby, which
+  ends a transmission still running) and `startReceive()`. The console line
+  `[RADIO] tx len=... done after ... ms` follows.
+- `"reset_agc"` -> ms: `radio_reset_agc()`, the receiver recovery (the
+  chip's calibrations redone for the frequency set last), timed, then
+  `radio_start_receive()`.
 - Frequencies are 1 to 3000 MHz here; RadioLib refuses what the chip does
-  not cover (SX1262 150-960, LR2021 150-1090, 1900-2200, 2400-2500 MHz).
+  not cover (SX1262 150-960, LR2021 150-960, 1900-2200, 2400-2500 MHz).
 
 ### `_slottest_ble`
 `start()`: `scan_open()`; `stop()`: `scan_close()`.
@@ -227,3 +246,9 @@ ends the field detection `"field"` turned on).
 With the LR2021 SKU: `_slottest_nrf24("carrier", 40)` puts a carrier on
 2440 MHz; `_slottest_lora("rssi", 2440)` and a few MHz beside it show whether
 the LR2021 hears it; `_slottest_nrf24("carrier_off")` ends it.
+
+The other way: `_slottest_lora("tx", 2440, dbm, 255)` starts a 9 s
+transmission on 2440 MHz, `_slottest_nrf24("rpd", 40)` (1 = the nRF24
+receives more than -64 dBm on that channel) shows whether the nRF24 hears
+it, and `_slottest_lora("txend", 1)` ends it. A chunk returns within about
+3 s (see `"sweep"`), so one chunk makes one transmission and its readings.

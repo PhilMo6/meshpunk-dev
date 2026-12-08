@@ -2,6 +2,7 @@
 
 #include "../LR11x0/LR_common.h"
 #include "LR2021_registers.h"
+#include "LR2021_pram.h"   // MESHPUNK: loadPram()
 
 #include <string.h>
 #include <math.h>
@@ -335,6 +336,35 @@ int16_t LR2021::getPramVersion(uint16_t* version) {
   int16_t state = this->readRegMem32(RADIOLIB_LR2021_PRAM_ADDR_VERSION, &val, 1);
   if(version) { *version = ((val >>8) & 0xFFFF);  }
   return(state);
+}
+
+// MESHPUNK: Semtech's procedure (DS 22.3.1; their lr20xx_pram.c): the table
+// written with WriteRegMem32 from 0x801000 in blocks of 32 words (128 bytes,
+// the most one RadioLib frame carries), then the activation command. The
+// check is theirs (DS 22.3.2; lr20xx_pram_check_version): 0x800FF8 holds
+// 0x600DB002, and bits 15:8 of 0x800FFC equal bits 15:8 of the table's
+// second word.
+int16_t LR2021::loadPram(void) {
+  const size_t block = RADIOLIB_LRXXXX_SPI_MAX_READ_WRITE_LEN / sizeof(uint32_t);
+  int16_t state = RADIOLIB_ERR_NONE;
+  for(size_t i = 0; i < RADIOLIB_LR2021_PRAM_WORDS; i += block) {
+    size_t n = RADIOLIB_LR2021_PRAM_WORDS - i;
+    if(n > block) { n = block; }
+    state = this->writeRegMem32(RADIOLIB_LR2021_PRAM_BASE + i*sizeof(uint32_t), &lr2021Pram[i], n);
+    RADIOLIB_ASSERT(state);
+  }
+  state = this->activatePram();
+  RADIOLIB_ASSERT(state);
+  bool loaded = false;
+  state = this->checkPramLoaded(&loaded);
+  RADIOLIB_ASSERT(state);
+  uint32_t version = 0;
+  state = this->readRegMem32(RADIOLIB_LR2021_PRAM_ADDR_VERSION, &version, 1);
+  RADIOLIB_ASSERT(state);
+  if(!loaded || (((version >> 8) & 0xFF) != ((lr2021Pram[1] >> 8) & 0xFF))) {
+    return(RADIOLIB_ERR_PRAM_NOT_LOADED);
+  }
+  return(RADIOLIB_ERR_NONE);
 }
 
 int16_t LR2021::setRegulatorLDO() {

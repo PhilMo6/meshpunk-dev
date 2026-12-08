@@ -110,7 +110,9 @@ int16_t LR2021::setFrequency(float freq, bool skipCalibration) {
 // (upstream: always RADIOLIB_LR2021_MAX_CAL_ATTEMPTS).
 int16_t LR2021::setFrequency(float freq, bool skipCalibration, int calAttempts) {
   #if RADIOLIB_CHECK_PARAMS
-  if(!(((freq >= 150.0f) && (freq <= 1090.0f)) ||
+  // MESHPUNK: 150-960 MHz below 1 GHz, the range of the RFI_LF input (DS
+  // Table 3-8); upstream accepts up to 1090 MHz
+  if(!(((freq >= 150.0f) && (freq <= 960.0f)) ||
     ((freq >= 1900.0f) && (freq <= 2200.0f)) ||
     ((freq >= 2400.0f) && (freq <= 2500.0f)))) {
       return(RADIOLIB_ERR_INVALID_FREQUENCY);
@@ -484,7 +486,9 @@ int16_t LR2021::setPreambleLength(size_t preambleLength) {
 
 int16_t LR2021::setTCXO(float voltage, uint32_t delay) {
   // set mode to standby
-  standby();
+  // MESHPUNK: STDBY_RC, the only mode SetTcxoMode is accepted in (DS
+  // 6.11.3); standby() gives STDBY_XOSC while setStandbyXOSC(true) is in force
+  standby(RADIOLIB_LR2021_STANDBY_RC);
 
   // check oscillator startup error flag and clear it
   uint16_t errors = 0;
@@ -524,7 +528,9 @@ int16_t LR2021::setTCXO(float voltage, uint32_t delay) {
   }
 
   // calculate delay value
-  uint32_t delayValue = (uint32_t)((float)delay / 30.52f);
+  // MESHPUNK: start_time counts 32 MHz clock periods (DS 6.11.3), 32 per us;
+  // upstream divides by 30.52, the period of the 32.768 kHz clock in us
+  uint32_t delayValue = delay * 32UL;
   if(delayValue == 0) {
     delayValue = 1;
   }

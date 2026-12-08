@@ -696,8 +696,11 @@ static bool touch_init(void) {
 #define KBD_XL_RF_IO1     0x02
 #define KBD_XL_RF_IO2     0x04
 
-// TCA8418 registers (datasheet): CFG 0x01 (bit 7 auto-increment, bit 5
-// overflow flush), INT_STAT 0x02 (bit 3 FIFO overflow, bit 0 key events;
+// TCA8418 registers (datasheet): CFG 0x01 (bit 7 AI, auto-increment; bit 5
+// OVR_FLOW_M, on a full FIFO the newest event pushes the oldest out; bit 3
+// OVR_FLOW_IEN, the overflow interrupt: the datasheet's overflow errata
+// (8.6.4.1) enables overflow only with bits 3 and 5 both set), INT_STAT
+// 0x02 (bit 3 FIFO overflow, bit 0 key events;
 // writing 1 clears), KEY_LCK_EC 0x03 (bits 0-3 = events waiting in the
 // 10-deep FIFO), KEY_EVENT_A 0x04 (reading pops one event: bit 7 press /
 // release, bits 0-6 key number = row * 10 + column + 1), KP_GPIO1-3
@@ -709,7 +712,8 @@ static bool touch_init(void) {
 #define TCA_REG_KEY_EVENT  0x04
 #define TCA_REG_KP_GPIO1   0x1D
 #define TCA_CFG_AI         0x80
-#define TCA_CFG_OVR_FLUSH  0x20
+#define TCA_CFG_OVR_FLOW_M 0x20
+#define TCA_CFG_OVR_FLOW_IEN 0x08
 #define TCA_INT_OVR_FLOW   0x08
 #define TCA_INT_ALL        0x1F
 #define TCA_KEYS           70
@@ -834,9 +838,12 @@ static bool tca_flush(void) {
   return tca_write(TCA_REG_INT_STAT, TCA_INT_ALL);
 }
 
+// 8-bit PWM at 20 kHz: one step is 195 ns. The SY7200A needs a first pulse
+// longer than 200 ns to turn on (AN_SY7200A Rev. 0.1 p. 2), so level 1 is
+// driven as 2 (390 ns).
 static void kbd_backlight_set(uint8_t value) {
   if (!s_kbd_bl_ready) return;
-  ledcWrite(KBD_BL_GPIO, value);
+  ledcWrite(KBD_BL_GPIO, value == 1 ? 2 : value);
 }
 
 // The keyboard's I2C bus, its two device handles and the port 0 lock. false
@@ -926,11 +933,11 @@ static bool kbd_setup(void) {
     return false;
   }
 
-  // Scanner: auto-increment + overflow flush, rows 0-6 and columns 0-9 as
-  // the keypad (KP_GPIO1-3 in one auto-incremented write), FIFO and flags
-  // cleared.
+  // Scanner: auto-increment and overflow (OVR_FLOW_M + OVR_FLOW_IEN), rows
+  // 0-6 and columns 0-9 as the keypad (KP_GPIO1-3 in one auto-incremented
+  // write), FIFO and flags cleared.
   const uint8_t kp[4] = { TCA_REG_KP_GPIO1, 0x7F, 0xFF, 0x03 };
-  if (!tca_write(TCA_REG_CFG, TCA_CFG_AI | TCA_CFG_OVR_FLUSH) ||
+  if (!tca_write(TCA_REG_CFG, TCA_CFG_AI | TCA_CFG_OVR_FLOW_M | TCA_CFG_OVR_FLOW_IEN) ||
       i2c_master_transmit(s_tca, kp, sizeof(kp), 100) != ESP_OK ||
       !tca_flush()) {
     SLog.printf("[KBD] FAIL: TCA8418 setup (no scanner at 0x%02X?)\n", KBD_TCA_ADDR);

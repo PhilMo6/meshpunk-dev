@@ -43,6 +43,15 @@ class LR2021: public LRxxxx {
     */
     uint32_t irqDioNum = 5;
 
+    /*!
+      \brief MESHPUNK: whether begin() selects the DC-DC regulator (SetRegMode SIMO_NORMAL) instead of
+      the LDO, the chip's default (DS 6.3.18). begin() sends it in STDBY_RC after the TCXO setting and
+      before Calibrate. Semtech's LR20xx driver notes a sub-GHz sensitivity loss with the DC-DC regulator
+      that its patch RAM fixes; begin() loads that patch RAM (loadPram).
+      \ingroup module_config_vars
+    */
+    bool regulatorDCDC = false;
+
     /*! 
       \brief Determines the type of Lora CAD to perform, either "standard" CAD
       (same as is implemented LR11x0, SX126x and others), or a "fast" CAD if set to true.
@@ -566,11 +575,12 @@ class LR2021: public LRxxxx {
       \param voltage TCXO reference voltage in volts. Allowed values are 1.6, 1.7, 1.8, 2.2. 2.4, 2.7, 3.0 and 3.3 V.
       Set to 0 to disable TCXO.
       NOTE: After setting this parameter to 0, the module will be reset (since there's no other way to disable TCXO).
-      \param delay TCXO timeout in us. Defaults to 1000000 (1 second), because especially on the first startup,
-      this delay may be measured very inaccurately.
+      \param delay TCXO timeout in us. MESHPUNK: sent as start_time, the most the chip waits for the
+      TCXO's clock before HF_XOSC_START_ERR, in 32 MHz clock periods (DS 6.11.3). Defaults to 1024
+      (32768 periods). Upstream: 1000000, divided by 30.52 (32765 periods, 1.02 ms by the datasheet).
       \returns \ref status_codes
     */
-    int16_t setTCXO(float voltage, uint32_t delay = 1000000);
+    int16_t setTCXO(float voltage, uint32_t delay = 1024);
 
     /*!
       \brief Sets CRC configuration.
@@ -1019,6 +1029,8 @@ class LR2021: public LRxxxx {
     int16_t activatePram(void);
     int16_t checkPramLoaded(bool* loaded);
     int16_t getPramVersion(uint16_t* version);
+    // MESHPUNK: writes Semtech's patch RAM (LR2021_pram.h) and activates it
+    int16_t loadPram(void);
 
     // radio frequency front end commands
     int16_t setRfFrequency(uint32_t rfFreq);

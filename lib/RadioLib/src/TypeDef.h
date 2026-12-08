@@ -652,6 +652,12 @@
 */
 #define RADIOLIB_ERR_INVALID_SIDE_DETECT                        (-1301)
 
+/*!
+  \brief MESHPUNK: the chip did not report the patch RAM loaded with the expected version after
+  LR2021::loadPram() (DS 22.3.2).
+*/
+#define RADIOLIB_ERR_PRAM_NOT_LOADED                            (-1302)
+
 // ADS-B-specific status codes
 /*!
   \brief The message type is invalid for this operation.

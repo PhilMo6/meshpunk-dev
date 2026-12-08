@@ -750,13 +750,27 @@ int16_t LR2021::modSetup(float freq, uint8_t modem) {
   }
   RADIOLIB_DEBUG_BASIC_PRINTLN("M\tLR2021");
 
+  // MESHPUNK: the patch RAM, which a reset clears, first (DS 22.3.1: "after
+  // a reset, as part of the reset sequence")
+  int16_t state = loadPram();
+  RADIOLIB_ASSERT(state);
+
   // set mode to standby
-  int16_t state = standby();
+  state = standby();
   RADIOLIB_ASSERT(state);
 
   // set TCXO control, if requested
   if(this->tcxoVoltage > 0.0f) {
     state = setTCXO(this->tcxoVoltage);
+    RADIOLIB_ASSERT(state);
+  }
+
+  // MESHPUNK: the DC-DC regulator, if requested, set in STDBY_RC, the only
+  // mode SetRegMode is accepted in (DS 6.3.18); config() calibrates after it
+  if(this->regulatorDCDC) {
+    state = standby(RADIOLIB_LR2021_STANDBY_RC);
+    RADIOLIB_ASSERT(state);
+    state = setRegulatorDCDC();
     RADIOLIB_ASSERT(state);
   }
 

@@ -41,7 +41,7 @@ static const LoraHostApi* H = nullptr;
 // What RadioLib takes per chip, in kHz (lora_proto_abi.h radio_set_frequency).
 struct Range { int32_t lo, hi; };
 static const Range kSx1262[] = { { 150000, 960000 } };
-static const Range kLr2021[] = { { 150000, 1090000 }, { 1900000, 2200000 }, { 2400000, 2500000 } };
+static const Range kLr2021[] = { { 150000, 960000 }, { 1900000, 2200000 }, { 2400000, 2500000 } };
 
 enum Phase { PH_CONFIG, PH_TUNE, PH_WAIT };
 

@@ -35,10 +35,17 @@ static uint32_t s_loops = 0;         // loop() calls since init()
 #define ST_MHZ_MAX    3000.0f
 // The wait from radio_start_receive() to radio_current_rssi() when a command
 // names none. The LR2021's instantaneous RSSI reads -255 until about 0.9 ms
-// after receive starts (measured on the T-Display P4); the SX1262 datasheet
-// gives that delay for GFSK only (DS.SX1261-2 Table 13-82), none for LoRa.
+// after receive starts at SF7 and SF9, 125 kHz (measured on the T-Display
+// P4); at SF10 and SF11 it still reads -255 after 1 ms and is valid after
+// 5 ms, at SF12 it still reads -255 after 5 ms and is valid after 20 ms. The
+// SX1262 datasheet gives that delay for GFSK only (DS.SX1261-2 Table 13-82),
+// none for LoRa.
 #define ST_SETTLE_US      1000
 #define ST_SETTLE_MAX_US  100000
+// TX_DONE in radio_poll_irq()'s snapshot: the SX126x IRQ register bit
+// (RadioLib's RADIOLIB_SX126X_IRQ_TX_DONE; the LR2021 adapter maps its flags
+// onto the SX126x positions, radio_chip.h).
+#define ST_IRQ_TX_DONE    0x0001u
 // A sweep takes at most this many steps.
 #define ST_SWEEP_MAX      256
 // A sweep that has run this long stops: a binding busy-waits on the Lua task
@@ -96,6 +103,23 @@ static int st_fail_at(lua_State* L, const char* call, float mhz) {
 //                                    nil, reason when a step failed or the
 //                                    sweep ran over 3000 ms
 //  "standby_rx", on               -> on, after radio_standby_rx(on)
+//  "tx", mhz, dbm, len [, sf [, bw_khz]]
+//                                 -> ms: radio_standby(), radio_config(mhz,
+//                                    bw_khz (default 125), sf (default 12),
+//                                    coding rate 4/5, dbm radiated, CRC on,
+//                                    sync word 0x12, 8 preamble symbols),
+//                                    radio_start_send() of len bytes (1 to
+//                                    255, each 0x55); ms = the packet's air
+//                                    time (radio_time_on_air_ms). The
+//                                    transmission goes on after the call:
+//                                    "txend" ends it. nil, reason
+//  "txend" [, wait_ms]            -> the IRQ flags last read: radio_poll_irq()
+//                                    until TX_DONE, at most wait_ms (default
+//                                    and most 3000), then radio_send_finished()
+//                                    (the chip receives again)
+//  "reset_agc"                    -> ms: radio_reset_agc() (the receiver
+//                                    recovery), timed, then
+//                                    radio_start_receive(); nil, reason
 static int st_lua(void* Lv) {
     lua_State* L = (lua_State*)Lv;
     const char* cmd = luaL_checklstring(L, 1, nullptr);
@@ -177,6 +201,44 @@ static int st_lua(void* Lv) {
         const bool on = st_bool_arg(L, 2, "standby_rx: on");
         H->radio_standby_rx(on);
         lua_pushboolean(L, on ? 1 : 0);
+        return 1;
+    }
+    if (strcmp(cmd, "tx") == 0) {
+        const float mhz = st_mhz_arg(L, 2, "tx: mhz");
+        const int dbm = (int)st_int_arg(L, 3, true, 0, -20, 22, "tx: dbm");
+        const int len = (int)st_int_arg(L, 4, true, 0, 1, 255, "tx: len");
+        const int sf = (int)st_int_arg(L, 5, false, 12, 5, 12, "tx: sf");
+        const int bw = (int)st_int_arg(L, 6, false, 125, 62, 500, "tx: bw_khz");
+        static uint8_t buf[255];
+        memset(buf, 0x55, (size_t)len);
+        if (!H->radio_standby()) return st_fail(L, "radio_standby failed");
+        if (!H->radio_config(mhz, (float)bw, (uint8_t)sf, ST_CR, (int8_t)dbm, true,
+                             ST_SYNC_WORD, ST_PREAMBLE)) {
+            return st_fail_at(L, "radio_config", mhz);
+        }
+        if (!H->radio_start_send(buf, len)) return st_fail_at(L, "radio_start_send", mhz);
+        lua_pushinteger(L, (lua_Integer)H->radio_time_on_air_ms(len));
+        return 1;
+    }
+    if (strcmp(cmd, "txend") == 0) {
+        const uint32_t wait_ms = (uint32_t)st_int_arg(L, 2, false, 3000, 1, 3000, "txend: wait_ms");
+        const uint32_t t0 = H->host.millis32();
+        uint32_t flags = 0;
+        for (;;) {
+            flags = H->radio_poll_irq();
+            if ((flags & ST_IRQ_TX_DONE) || H->host.millis32() - t0 >= wait_ms) break;
+            st_wait_us(&H->host, 1000);
+        }
+        H->radio_send_finished();
+        lua_pushinteger(L, (lua_Integer)flags);
+        return 1;
+    }
+    if (strcmp(cmd, "reset_agc") == 0) {
+        const uint32_t t0 = H->host.millis32();
+        H->radio_reset_agc();
+        const uint32_t ms = H->host.millis32() - t0;
+        if (!H->radio_start_receive()) return st_fail(L, "radio_start_receive failed");
+        lua_pushinteger(L, (lua_Integer)ms);
         return 1;
     }
     return st_unknown_cmd(L, cmd, "lora");

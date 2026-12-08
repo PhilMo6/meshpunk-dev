@@ -85,7 +85,7 @@ protocol's `loop()` (WiFi: in its `lua_tick()`), a small step per pass.
 
 - `_spec_lora_info()` -> `{ id, slot, abi, chip, running, max_bins = 512,
   ranges = { { lo, hi }, ... } }`: `chip` is `"sx1262"` or `"lr2021"`;
-  `ranges` in MHz: sx1262 150-960; lr2021 150-1090, 1900-2200, 2400-2500.
+  `ranges` in MHz: sx1262 150-960; lr2021 150-960, 1900-2200, 2400-2500.
 - `_spec_lora_start{ f0, f1, step, bw, settle_ms }`: `f0`, `f1`, `step` in
   MHz (taken to the kHz); `bw` 125, 250 or 500 kHz (default 125), the
   receive bandwidth; `settle_ms` 0 to 100, the time in receive before the
