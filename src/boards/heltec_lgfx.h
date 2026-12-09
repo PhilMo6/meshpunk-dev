@@ -18,6 +18,12 @@
 
 #include <LovyanGFX.hpp>
 
+// The panel's chip select and its reset line (the reset is shared with the
+// touch controller's): named here for display_heltec.cpp, which keeps their
+// levels through a standby.
+#define HELTEC_TFT_CS_PIN   47
+#define HELTEC_TFT_RST_PIN  21
+
 // The panel's start-up commands and MADCTL values are TFT_eSPI 2.5.43's for
 // this configuration, so the panel shows what it always has:
 //  - getInitCommands: TFT_Drivers/ST7789_Init.h, the default sequence (no
@@ -91,8 +97,8 @@ class HeltecLgfx : public lgfx::LGFX_Device {
     }
     {
       auto cfg = _panel.config();
-      cfg.pin_cs          = 47;
-      cfg.pin_rst         = 21;           // shared with the touch controller's reset
+      cfg.pin_cs          = HELTEC_TFT_CS_PIN;
+      cfg.pin_rst         = HELTEC_TFT_RST_PIN;   // shared with the touch controller's reset
       cfg.pin_busy        = -1;
       cfg.panel_width     = 240;
       cfg.panel_height    = 320;

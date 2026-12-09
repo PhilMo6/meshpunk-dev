@@ -95,14 +95,29 @@ void power_dev_shutdown(void) {
 // deliberately NOT held: the T-Deck's backlight pin proved that digital pad
 // holds release unreliably after light-sleep cycles, leaving the pad
 // latched through the exit's writes (here that would strand the GPS rail
-// off until reboot). Driven output levels persist through light sleep on
-// their own — T-Deck-proven on its V3V rail-enable — and the exit re-latches
-// the pad config before re-driving as the belt. The FEM's CSD/CTX switching
-// pins are not held either — the mesh task drives them on every TX in the
-// awake windows.
+// off until reboot).
+//
+// Light sleep switches every pad to its sleep configuration, which this
+// build makes "output off, no pull" for all of them (sdkconfig
+// CONFIG_ESP_SLEEP_GPIO_RESET_WORKAROUND: esp_sleep_config_gpio_isolate at
+// startup). A pad taken out of that switching (gpio_sleep_sel_dis) keeps its
+// runtime configuration and its driven level instead. That is done here for
+// the two rail gates and the FEM's mode pins: the rail gates have hardware
+// pull-ups that switch their rail off when the pad stops driving (Vext
+// feeds the LCD and the card), and the FEM's pins select its receive mode.
+// The mesh task still drives the FEM pins on every TX in the awake windows.
 void power_dev_standby_enter(void) {
   digitalWrite(HELTEC_VGNSS_CTRL, HIGH);         // GPS rail off for the standby
   gpio_hold_en((gpio_num_t)P_LORA_PA_POWER);     // HIGH: FEM LDO stays up (RX path)
+  gpio_sleep_sel_dis((gpio_num_t)HELTEC_VEXT_CTRL);
+  gpio_sleep_sel_dis((gpio_num_t)HELTEC_VGNSS_CTRL);
+  if (board.fem.getFEMType() == KCT8103L_PA) {
+    gpio_sleep_sel_dis((gpio_num_t)P_LORA_KCT8103L_PA_CSD);
+    gpio_sleep_sel_dis((gpio_num_t)P_LORA_KCT8103L_PA_CTX);
+  } else if (board.fem.getFEMType() == GC1109_PA) {
+    gpio_sleep_sel_dis((gpio_num_t)P_LORA_GC1109_PA_EN);
+    gpio_sleep_sel_dis((gpio_num_t)P_LORA_GC1109_PA_TX_EN);
+  }
 }
 
 void power_dev_standby_exit(void) {

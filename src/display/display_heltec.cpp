@@ -24,6 +24,7 @@
 
 #include <Arduino.h>
 #include <SPI.h>
+#include <driver/gpio.h>       // gpio_sleep_sel_dis
 #include "../boards/heltec_lgfx.h"
 #include "../boards/core1_job.h"
 
@@ -185,11 +186,18 @@ void display_dev_backlight_reset(uint8_t value) {
 }
 
 // SLPIN/SLPOUT. The panel needs 120ms after SLPOUT before it accepts
-// further commands (ST7789 datasheet minimum).
+// further commands (ST7789 datasheet minimum). The panel's chip select and
+// reset keep their driven levels through the standby's light sleeps: both
+// pads are taken out of the sleep-configuration switching, which would turn
+// their outputs off (see power_dev_standby_enter, power_heltec.cpp).
 void display_dev_sleep(bool sleep) {
   SPI_LOCK();
   panel_sleep(sleep);
   SPI_UNLOCK();
+  if (sleep) {
+    gpio_sleep_sel_dis((gpio_num_t)HELTEC_TFT_CS_PIN);
+    gpio_sleep_sel_dis((gpio_num_t)HELTEC_TFT_RST_PIN);
+  }
   delay(sleep ? 5 : 120);
 }
 
