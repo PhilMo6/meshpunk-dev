@@ -137,17 +137,29 @@ bool input_dev_kbd_rf_switch(bool drive, bool io1, bool io2);
 uint32_t input_dev_kbd_epoch(void);
 #endif
 
-// ── Nav pulse counters (device-NEUTRAL, defined in input_ui.cpp) ───────────
-// Shared accumulator channel for discrete nav events. Producers: the T-Deck
-// trackball ISRs (this backend) and the USB HID driver's arrow/mouse
-// injection (usb_core.cpp, any board). Consumers: the UI nav model
-// (input_ui.cpp) and the ELF host's momentum/raw models (elf_host.cpp), each
-// keeping its own consumption discipline on the raw counters.
+// ── Trackball counters (device-NEUTRAL, defined in input_ui.cpp) ───────────
+// Producers: the T-Deck trackball ISRs (this backend) and, for the click,
+// the select button of the Heltec and the Wio L2. Consumers: the UI
+// (input_ui.cpp: focus steps in TRACKBALL_FOCUS mode, the cursor in
+// TRACKBALL_CURSOR mode) and the ELF host's momentum/raw models
+// (elf_host.cpp), each keeping its own consumption discipline.
 extern volatile int trackball_up;
 extern volatile int trackball_down;
 extern volatile int trackball_left;
 extern volatile int trackball_right;
 extern volatile int trackball_click;
+
+// ── Nav step counters (device-NEUTRAL, defined in input_ui.cpp) ────────────
+// Discrete steps from keys and pads, one per press or repeat. Producers: the
+// USB nav socket (usb_core.cpp: USB keyboard arrows, gamepad d-pads and
+// buttons) and the T-Display P4 keyboard's arrow keys. Consumers: the UI's
+// focus steps (input_ui.cpp, in both trackball modes, in the direction they
+// name) and the ELF host, which moves them into the trackball counters.
+extern volatile int nav_step_up;
+extern volatile int nav_step_down;
+extern volatile int nav_step_left;
+extern volatile int nav_step_right;
+extern volatile int nav_step_click;
 
 // Live level of the nav click line (true while physically held). The click
 // ISR counts press EDGES only; LVGL release detection and module mouse

@@ -17,21 +17,24 @@ extern "C" {
 
 #include "input_dev.h"
 #include "input_ui.h"
+#include "input_pointer.h"      // mice: motion + buttons for the cursor
 #include "../display/display_dev.h"   // display_dev_orientation (trackball remap)
 #include "input_zones.h"        // controller-mode touch zones
 #include "../meshpunk_sync.h"   // SLog
 #include "../usb_manager.h"     // usb_kbd_snapshot + UsbFlashGuard
 #include "../emoji_font.h"      // emoji_preload
 
-// ── Nav pulse counters (declared in input_dev.h) ────────────────────────────
-// Neutral accumulators: produced by the board backend's trackball ISRs and by
-// the USB HID driver's arrow/mouse injection (usb_core.cpp), consumed by the
-// nav model below and by the ELF host's momentum/raw models (elf_host.cpp).
+// ── Trackball counters and nav step counters (declared in input_dev.h) ──────
 volatile int trackball_up = 0;
 volatile int trackball_down = 0;
 volatile int trackball_left = 0;
 volatile int trackball_right = 0;
 volatile int trackball_click = 0;
+volatile int nav_step_up = 0;
+volatile int nav_step_down = 0;
+volatile int nav_step_left = 0;
+volatile int nav_step_right = 0;
+volatile int nav_step_click = 0;
 
 // ── Prefs-save callback (stored by input_ui_init) ──────────────────────────
 static void (*s_prefs_save)(void) = nullptr;
@@ -60,6 +63,38 @@ static bool kb_alt_layer_active = false;
 // ── Trackball nav tuning ───────────────────────────────────────────────────
 static uint16_t trackball_sensitivity_ms = 75;  // ms between accepted direction pulses, persisted
 static uint16_t trackball_roll_ms = 0;          // drain interval: 0 = instant (no momentum), persisted
+
+// ── Trackball mode + cursor speed (input_ui.h) ─────────────────────────────
+static uint8_t s_trackball_mode = TRACKBALL_FOCUS;       // persisted
+static uint8_t s_cursor_speed   = CURSOR_SPEED_DEFAULT;  // persisted
+
+// The trackball moves the cursor (TRACKBALL_CURSOR on a board that has one).
+static bool ball_is_cursor(void) {
+  return s_trackball_mode == TRACKBALL_CURSOR && input_dev_has_trackball();
+}
+
+// Trackball remap for the display orientation: which PHYSICAL counter
+// produces each VISUAL direction (up, down, left, right). Derived from the
+// same quarter-turn algebra display_dev_orient_point uses, so a finger drag
+// and a trackball roll agree on every orientation. Identity at orientation
+// 0 — and module runs consume the raw counters in elf_host, where the
+// effective orientation is forced to 0 anyway.
+static volatile int* const tb_phys[4] =
+    { &trackball_up, &trackball_down, &trackball_left, &trackball_right };
+static const uint8_t tb_vis2phys[4][4] = {
+    { 0, 1, 2, 3 },   // orientation 0: identity
+    { 3, 2, 0, 1 },   // 1: visual up reads physical right
+    { 1, 0, 3, 2 },   // 2: inverted
+    { 2, 3, 1, 0 },   // 3: visual up reads physical left
+};
+
+// Take a counter's pulses: subtract what was read, so a pulse the ISR adds
+// between the read and the write is kept.
+static int ball_take(volatile int* c) {
+  int v = *c;
+  *c -= v;
+  return v;
+}
 
 // ── Alt emoji layer map ─────────────────────────────────────────────────────
 // Default emoji per key (normal-layer char -> Unicode codepoint), roughly the
@@ -270,6 +305,33 @@ static bool click_hold_update(void) {
   return s_click_hold;
 }
 
+// ── Alt + trackball click: the trackball's mode ────────────────────────────
+// A click edge while the physical Alt is held flips TRACKBALL_FOCUS <->
+// TRACKBALL_CURSOR in place of the click: its edges are dropped and the rest
+// of the press is ignored until release (the wake-press hold above), the Alt
+// hold counts as used (its release does not toggle the Alt latch), and
+// loop() saves the setting and shows the new mode
+// (input_ui_take_trackball_toggle). Both readers call it before they take a
+// click; kb_alt_active is the physical Alt as of the last keyboard read. Not
+// while the wake-press hold is armed or the Gamepad wizard captures.
+static volatile bool s_trackball_toggle_pending = false;
+
+static void trackball_chord_update(void) {
+  if (!kb_alt_active || trackball_click <= 0) return;
+  if (s_click_hold || s_input_capture_armed || !input_dev_has_trackball()) return;
+  input_ui_trackball_mode_set(s_trackball_mode == TRACKBALL_CURSOR ? TRACKBALL_FOCUS
+                                                                   : TRACKBALL_CURSOR);
+  input_ui_ignore_click_until_release();
+  kb_alt_used_while_held = true;
+  s_trackball_toggle_pending = true;
+}
+
+bool input_ui_take_trackball_toggle(void) {
+  if (!s_trackball_toggle_pending) return false;
+  s_trackball_toggle_pending = false;
+  return true;
+}
+
 // ── LVGL keyboard read callback ────────────────────────────────────────────
 static bool trackball_btn_pressed = false;
 
@@ -331,6 +393,9 @@ static void keyboard_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
     kb_sym_latched = false;
   }
   kb_sym_phys_prev = sym_phys;
+
+  // ── Alt + trackball click flips the trackball's mode ──
+  trackball_chord_update();
 
   // ── Bare mic press = notifications shortcut ──
   // The mic key has no normal-layer character (its bare press is dead in the
@@ -431,7 +496,7 @@ static void keyboard_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
   // Shift/layout already resolved at parse time (usb_manager.cpp); chars OR
   // into the same level-based state as matrix keys, so LVGL, nav, and the
   // Lua _kb_* bindings see USB keys identically. Arrows arrive separately
-  // via the trackball counters. Matrix keys win the resolved_key slot.
+  // via the nav step counters. Matrix keys win the resolved_key slot.
   {
     bool usb_held[128];
     if (usb_kbd_snapshot(usb_held)) {
@@ -519,20 +584,20 @@ static void keyboard_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
 
   // ── Input capture (Gamepad app mapping wizard; _input_capture_*) ──
   // While armed, the FIRST input this reader resolves is recorded as a
-  // module/driver code (chars as themselves incl. 0x0D/0x08; trackball →
-  // 0x81-0x84, click → 0x85) and ALL input is swallowed — the captured
-  // press must not also navigate the UI. Matrix and USB keys both land in
-  // kb_key_state, so both are capturable.
+  // module/driver code (chars as themselves incl. 0x0D/0x08; trackball and
+  // nav steps → 0x81-0x84, their clicks → 0x85) and ALL input is swallowed —
+  // the captured press must not also navigate the UI. Matrix and USB keys
+  // both land in kb_key_state, so both are capturable.
   if (s_input_capture_armed) {
     uint32_t got = 0;
     for (int ch = 1; ch < 128 && !got; ch++)
       if (kb_key_state[ch] && !kb_key_prev[ch]) got = ch;
     if (!got) {
-      if      (trackball_click > 0 && !click_hold) got = 0x85;
-      else if (trackball_up > 0)    got = 0x81;
-      else if (trackball_down > 0)  got = 0x82;
-      else if (trackball_left > 0)  got = 0x83;
-      else if (trackball_right > 0) got = 0x84;
+      if      ((trackball_click > 0 && !click_hold) || nav_step_click > 0) got = 0x85;
+      else if (trackball_up > 0    || nav_step_up > 0)    got = 0x81;
+      else if (trackball_down > 0  || nav_step_down > 0)  got = 0x82;
+      else if (trackball_left > 0  || nav_step_left > 0)  got = 0x83;
+      else if (trackball_right > 0 || nav_step_right > 0) got = 0x84;
     }
     if (got) {
       s_input_captured     = got;
@@ -540,6 +605,11 @@ static void keyboard_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
     }
     trackball_click = 0;
     trackball_up = trackball_down = trackball_left = trackball_right = 0;
+    nav_step_click = 0;
+    nav_step_up    = 0;
+    nav_step_down  = 0;
+    nav_step_left  = 0;
+    nav_step_right = 0;
     resolved_key = 0;
     kb_active = false;
   }
@@ -595,62 +665,57 @@ static void keyboard_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
     if (last_key_code != 0) last_key_code = 0;
   }
 
-  // ── Direction navigation — WASD + trackball, shared sensitivity ──
+  // ── Direction navigation — WASD, nav steps + trackball, shared sensitivity ──
+  // A step comes from w/a/s/d, else a nav step counter (in the direction it
+  // names), else, in TRACKBALL_FOCUS mode, a trackball counter (turned to the
+  // display orientation). In TRACKBALL_CURSOR mode the trackball's pulses and
+  // click belong to the pointer device (touchpad_read_cb). A nav step's click
+  // is Enter for one read.
+  bool ball_cursor = ball_is_cursor();
   if (!kb_active) {
-    if (trackball_click > 0 && !click_hold) {
+    if (nav_step_click > 0) {
+      ball_take(&nav_step_click);
+      last_key_code = LV_KEY_ENTER;
+      any_new = true;
+      key_from_trackball = true;
+    } else if (!ball_cursor && trackball_click > 0 && !click_hold) {
       trackball_click = 0;
       last_key_code = LV_KEY_ENTER;
       any_new = true;
       key_from_trackball = true;
       trackball_btn_pressed = true;
     } else {
-      // Trackball remap for the display orientation: which PHYSICAL counter
-      // produces each VISUAL direction. Derived from the same quarter-turn
-      // algebra display_dev_orient_point uses, so a finger drag and a
-      // trackball roll agree on every orientation. Identity at orientation
-      // 0 — and module runs consume the raw counters in elf_host, where the
-      // effective orientation is forced to 0 anyway.
-      static volatile int* const tb_phys[4] =
-          { &trackball_up, &trackball_down, &trackball_left, &trackball_right };
-      static const uint8_t tb_vis2phys[4][4] = {
-          { 0, 1, 2, 3 },   // orientation 0: identity
-          { 3, 2, 0, 1 },   // 1: visual up reads physical right
-          { 1, 0, 3, 2 },   // 2: inverted
-          { 2, 3, 1, 0 },   // 3: visual up reads physical left
-      };
-      const uint8_t* v2p = tb_vis2phys[display_dev_orientation() & 3];
-      volatile int* tb_up    = tb_phys[v2p[0]];
-      volatile int* tb_down  = tb_phys[v2p[1]];
-      volatile int* tb_left  = tb_phys[v2p[2]];
-      volatile int* tb_right = tb_phys[v2p[3]];
-
+      // The counter the step is taken from: none for w/a/s/d; a nav step
+      // counter is taken whole; a trackball counter is drained one pulse a
+      // step with the roll setting on, else taken whole.
+      volatile int* src = nullptr;
+      bool from_ball = false;
       uint32_t nav_dir = wasd_dir;
       if (!nav_dir) {
-        if      (*tb_up > 0)    nav_dir = LV_KEY_UP;
-        else if (*tb_down > 0)  nav_dir = LV_KEY_DOWN;
-        else if (*tb_left > 0)  nav_dir = LV_KEY_LEFT;
-        else if (*tb_right > 0) nav_dir = LV_KEY_RIGHT;
+        if      (nav_step_up > 0)    { nav_dir = LV_KEY_UP;    src = &nav_step_up; }
+        else if (nav_step_down > 0)  { nav_dir = LV_KEY_DOWN;  src = &nav_step_down; }
+        else if (nav_step_left > 0)  { nav_dir = LV_KEY_LEFT;  src = &nav_step_left; }
+        else if (nav_step_right > 0) { nav_dir = LV_KEY_RIGHT; src = &nav_step_right; }
+      }
+      if (!nav_dir && !ball_cursor) {
+        const uint8_t* v2p = tb_vis2phys[display_dev_orientation() & 3];
+        if      (*tb_phys[v2p[0]] > 0) { nav_dir = LV_KEY_UP;    src = tb_phys[v2p[0]]; }
+        else if (*tb_phys[v2p[1]] > 0) { nav_dir = LV_KEY_DOWN;  src = tb_phys[v2p[1]]; }
+        else if (*tb_phys[v2p[2]] > 0) { nav_dir = LV_KEY_LEFT;  src = tb_phys[v2p[2]]; }
+        else if (*tb_phys[v2p[3]] > 0) { nav_dir = LV_KEY_RIGHT; src = tb_phys[v2p[3]]; }
+        from_ball = (src != nullptr);
       }
 
       if (nav_dir) {
         static uint32_t last_nav_ms = 0;
         uint32_t now = millis();
-        uint16_t interval = (!wasd_dir && trackball_roll_ms > 0)
+        uint16_t interval = (from_ball && trackball_roll_ms > 0)
                             ? trackball_roll_ms : trackball_sensitivity_ms;
         if (now - last_nav_ms >= interval) {
           last_nav_ms = now;
-          if (!wasd_dir) {
-            if (trackball_roll_ms > 0) {
-              if      (nav_dir == LV_KEY_UP)    (*tb_up)--;
-              else if (nav_dir == LV_KEY_DOWN)  (*tb_down)--;
-              else if (nav_dir == LV_KEY_LEFT)  (*tb_left)--;
-              else if (nav_dir == LV_KEY_RIGHT) (*tb_right)--;
-            } else {
-              if      (nav_dir == LV_KEY_UP)    *tb_up = 0;
-              else if (nav_dir == LV_KEY_DOWN)  *tb_down = 0;
-              else if (nav_dir == LV_KEY_LEFT)  *tb_left = 0;
-              else if (nav_dir == LV_KEY_RIGHT) *tb_right = 0;
-            }
+          if (src) {
+            if (from_ball && trackball_roll_ms > 0) *src -= 1;
+            else                                    *src = 0;
           }
           last_key_code = nav_dir;
           kb_mapped_key = nav_dir;
@@ -688,14 +753,288 @@ static void keyboard_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
   }
 }
 
+// ── The cursor ──────────────────────────────────────────────────────────────
+// The pointer device carries the finger and the cursor. The cursor is a
+// position, moved by mice (input_pointer.h) and in TRACKBALL_CURSOR mode by
+// the trackball; its left button is a mouse's left button or the
+// trackball's click. LVGL draws the image below at the pointer's point.
+
+// An arrow, 12 x 19, ARGB8888: CK = black edge, CW = white fill, CT = clear.
+// Its tip is the top-left pixel, the corner LVGL places at the point.
+#define CURSOR_W 12
+#define CURSOR_H 19
+#define CT 0x00000000u
+#define CK 0xFF000000u
+#define CW 0xFFFFFFFFu
+static const uint32_t k_cursor_px[CURSOR_W * CURSOR_H] = {
+  CK,CT,CT,CT,CT,CT,CT,CT,CT,CT,CT,CT,
+  CK,CK,CT,CT,CT,CT,CT,CT,CT,CT,CT,CT,
+  CK,CW,CK,CT,CT,CT,CT,CT,CT,CT,CT,CT,
+  CK,CW,CW,CK,CT,CT,CT,CT,CT,CT,CT,CT,
+  CK,CW,CW,CW,CK,CT,CT,CT,CT,CT,CT,CT,
+  CK,CW,CW,CW,CW,CK,CT,CT,CT,CT,CT,CT,
+  CK,CW,CW,CW,CW,CW,CK,CT,CT,CT,CT,CT,
+  CK,CW,CW,CW,CW,CW,CW,CK,CT,CT,CT,CT,
+  CK,CW,CW,CW,CW,CW,CW,CW,CK,CT,CT,CT,
+  CK,CW,CW,CW,CW,CW,CW,CW,CW,CK,CT,CT,
+  CK,CW,CW,CW,CW,CW,CW,CW,CW,CW,CK,CT,
+  CK,CW,CW,CW,CW,CW,CW,CK,CK,CK,CK,CK,
+  CK,CW,CW,CW,CK,CW,CW,CK,CT,CT,CT,CT,
+  CK,CW,CW,CK,CT,CK,CW,CW,CK,CT,CT,CT,
+  CK,CW,CK,CT,CT,CK,CW,CW,CK,CT,CT,CT,
+  CK,CK,CT,CT,CT,CT,CK,CW,CW,CK,CT,CT,
+  CK,CT,CT,CT,CT,CT,CK,CW,CW,CK,CT,CT,
+  CT,CT,CT,CT,CT,CT,CT,CK,CW,CW,CK,CT,
+  CT,CT,CT,CT,CT,CT,CT,CT,CK,CK,CT,CT,
+};
+#undef CT
+#undef CK
+#undef CW
+
+// Cursor motion per speed setting (CURSOR_SPEED_MIN..MAX): pixels per
+// trackball pulse, and quarter pixels per mouse count.
+static const uint8_t k_ball_px[CURSOR_SPEED_MAX]   = { 2, 3, 4, 6, 8, 10, 12, 14, 16, 20 };
+static const uint8_t k_mouse_qpx[CURSOR_SPEED_MAX] = { 1, 2, 4, 6, 8, 10, 12, 14, 16, 20 };
+// This many trackball pulses on one axis within one read move the cursor
+// twice as far.
+#define BALL_ACCEL_PULSES 2
+// For this long after the trackball's button went up, a click edge or a low
+// click line does not start a new press.
+#define BALL_REARM_MS 50
+// Pixels a mouse wheel notch scrolls.
+#define WHEEL_PX 40
+
+// Whose press the pointer device reports.
+enum { PRESS_NONE = 0, PRESS_FINGER, PRESS_CURSOR };
+static uint8_t s_press_by = PRESS_NONE;
+
+static lv_obj_t*      s_cursor_obj = nullptr;
+static lv_image_dsc_t s_cursor_dsc;
+static bool     s_cursor_shown = false;
+static bool     s_cursor_want  = false;   // show at the next read (set by the switch to TRACKBALL_CURSOR)
+static int32_t  s_cur_x = 0, s_cur_y = 0;     // display coordinates
+static int32_t  s_cur_qx = 0, s_cur_qy = 0;   // mouse motion below one pixel, in quarter pixels
+static bool     s_cur_left = false;           // the left button as last reported
+
+// The trackball's button as the cursor's left button.
+static bool     s_ball_btn = false;
+static uint32_t s_ball_up_ms = 0;
+
+static void cursor_show(bool on) {
+  if (!s_cursor_obj || on == s_cursor_shown) return;
+  if (on) lv_obj_remove_flag(s_cursor_obj, LV_OBJ_FLAG_HIDDEN);
+  else    lv_obj_add_flag(s_cursor_obj, LV_OBJ_FLAG_HIDDEN);
+  s_cursor_shown = on;
+}
+
+// The trackball's button: down at a click edge or while the click line is
+// low, up at the first later read that finds the line released, so a click
+// that went down and up between two reads is down for one read. Nothing
+// while the standby wake press is held (click_hold_update).
+static bool ball_button_update(void) {
+  int edges = trackball_click;
+  trackball_click -= edges;
+  bool level = input_dev_nav_click_held();
+  if (s_click_hold) {
+    edges = 0;
+    level = false;
+  }
+  if (!s_ball_btn) {
+    if ((edges > 0 || level) && millis() - s_ball_up_ms >= BALL_REARM_MS)
+      s_ball_btn = true;
+  } else if (!level) {
+    s_ball_btn = false;
+    s_ball_up_ms = millis();
+  }
+  return s_ball_btn;
+}
+
+// While a finger is down, the mice's motion and clicks are dropped, and in
+// TRACKBALL_CURSOR mode the trackball's pulses and click edges too.
+static void cursor_drop_input(bool ball_cursor) {
+  input_pointer_take(nullptr, nullptr, nullptr, nullptr);
+  s_cur_qx = 0;
+  s_cur_qy = 0;
+  if (ball_cursor && !s_input_capture_armed) {
+    for (int i = 0; i < 4; i++) ball_take(tb_phys[i]);
+    ball_take(&trackball_click);
+  }
+}
+
+// The scroll target: the object the wheel and the edge push scroll. Each
+// cursor move looks for it (scroll_target_find); it stays while the cursor is
+// on something that does not scroll and outside it, so a list stays the
+// target while the cursor is on the top bar above it. It is checked with
+// lv_obj_is_valid and lv_obj_is_visible before each use (cursor_scroll).
+static lv_obj_t* s_scroll_target = nullptr;
+
+// An object the cursor scrolls: scrollable, with content past its edge in a
+// direction it scrolls.
+static bool cursor_scrolls(lv_obj_t *o) {
+  if (!lv_obj_has_flag(o, LV_OBJ_FLAG_SCROLLABLE)) return false;
+  lv_dir_t dir = lv_obj_get_scroll_dir(o);
+  if ((dir & LV_DIR_VER) && (lv_obj_get_scroll_top(o) > 0 || lv_obj_get_scroll_bottom(o) > 0))
+    return true;
+  return (dir & LV_DIR_HOR) && (lv_obj_get_scroll_left(o) > 0 || lv_obj_get_scroll_right(o) > 0);
+}
+
+// The object under the cursor (the top layer first, then the screen) or its
+// nearest parent that cursor_scrolls becomes the scroll target. When there is
+// none, a target the cursor is inside is dropped: what is under the cursor
+// there (a dialog, say) lies on top of it.
+static void scroll_target_find(lv_display_t *disp) {
+  lv_point_t p = { s_cur_x, s_cur_y };
+  lv_obj_t *o = lv_indev_search_obj(lv_display_get_layer_top(disp), &p);
+  if (!o) o = lv_indev_search_obj(lv_display_get_screen_active(disp), &p);
+  while (o && !cursor_scrolls(o)) o = lv_obj_get_parent(o);
+  if (o) {
+    s_scroll_target = o;
+    return;
+  }
+  if (!s_scroll_target) return;
+  if (!lv_obj_is_valid(s_scroll_target)) {
+    s_scroll_target = nullptr;
+    return;
+  }
+  lv_area_t a;
+  lv_obj_get_coords(s_scroll_target, &a);
+  if (p.x >= a.x1 && p.x <= a.x2 && p.y >= a.y1 && p.y <= a.y2) s_scroll_target = nullptr;
+}
+
+// Scroll the scroll target by dx, dy in lv_obj_scroll_by's sense (> 0 moves
+// the content right / down), on the axes it scrolls and no further than its
+// content. A target that is gone or not on view is dropped and the object
+// under the cursor is looked for again.
+static void cursor_scroll(lv_display_t *disp, int32_t dx, int32_t dy) {
+  if (s_scroll_target &&
+      !(lv_obj_is_valid(s_scroll_target) && lv_obj_is_visible(s_scroll_target)))
+    s_scroll_target = nullptr;
+  if (!s_scroll_target) scroll_target_find(disp);
+  lv_obj_t *t = s_scroll_target;
+  if (!t) return;
+  lv_dir_t dir = lv_obj_get_scroll_dir(t);
+  if (!(dir & LV_DIR_HOR)) dx = 0;
+  if (!(dir & LV_DIR_VER)) dy = 0;
+  lv_obj_scroll_by_bounded(t, dx, dy, LV_ANIM_OFF);
+}
+
+// No finger down: report the cursor. It moves by the mice's motion and, in
+// TRACKBALL_CURSOR mode, by the trackball's pulses turned to the screen's
+// orientation (both outside the Gamepad wizard's capture), stays on the
+// screen, and is PRESSED while a left button is down. It shows when a cursor
+// source moves or clicks, hides while none is there (trackball in
+// TRACKBALL_FOCUS mode or none, and no mouse). A wheel notch scrolls the
+// scroll target WHEEL_PX; with no button down, motion past a screen edge
+// scrolls it as many pixels, the content moving against the push.
+static void cursor_read(lv_indev_t *indev, lv_indev_data_t *data, bool ball_cursor) {
+  int mdx = 0, mdy = 0, mwheel = 0, mpresses = 0;
+  input_pointer_take(&mdx, &mdy, &mwheel, &mpresses);
+  uint32_t mbtn = input_pointer_buttons();
+  bool mouse = input_pointer_any();
+  int sp = s_cursor_speed - CURSOR_SPEED_MIN;
+
+  s_cur_qx += mdx * k_mouse_qpx[sp];
+  s_cur_qy += mdy * k_mouse_qpx[sp];
+  int32_t dx = s_cur_qx / 4;
+  int32_t dy = s_cur_qy / 4;
+  s_cur_qx -= dx * 4;
+  s_cur_qy -= dy * 4;
+
+  bool ball_left = false;
+  if (ball_cursor && !s_input_capture_armed) {
+    const uint8_t* v2p = tb_vis2phys[display_dev_orientation() & 3];
+    int up    = ball_take(tb_phys[v2p[0]]);
+    int down  = ball_take(tb_phys[v2p[1]]);
+    int left  = ball_take(tb_phys[v2p[2]]);
+    int right = ball_take(tb_phys[v2p[3]]);
+    int px = k_ball_px[sp];
+    dx += (right - left) * px * ((left + right >= BALL_ACCEL_PULSES) ? 2 : 1);
+    dy += (down - up)    * px * ((up + down   >= BALL_ACCEL_PULSES) ? 2 : 1);
+    ball_left = ball_button_update();
+  } else if (s_ball_btn) {
+    s_ball_btn = false;
+    s_ball_up_ms = millis();
+  }
+
+  lv_display_t *disp = lv_indev_get_display(indev);
+  int32_t w = lv_display_get_horizontal_resolution(disp);
+  int32_t h = lv_display_get_vertical_resolution(disp);
+  // The position on the screen as it is now (turning the screen changes its
+  // size), then this read's motion; what the clamp takes off the motion is
+  // the push past an edge.
+  int32_t nx = s_cur_x;
+  int32_t ny = s_cur_y;
+  if (nx > w - 1) nx = w - 1;
+  if (ny > h - 1) ny = h - 1;
+  nx += dx;
+  ny += dy;
+  int32_t ex = 0, ey = 0;
+  if (nx > w - 1) { ex = nx - (w - 1); nx = w - 1; }
+  if (nx < 0)     { ex = nx;           nx = 0; }
+  if (ny > h - 1) { ey = ny - (h - 1); ny = h - 1; }
+  if (ny < 0)     { ey = ny;           ny = 0; }
+  bool moved = (nx != s_cur_x || ny != s_cur_y);
+  s_cur_x = nx;
+  s_cur_y = ny;
+
+  bool active = ball_cursor || mouse;
+  // A mouse click that went down and up since the previous read is down
+  // for this read.
+  bool left = active && (ball_left || (mbtn & INPUT_POINTER_LEFT) || mpresses > 0);
+  bool input = dx || dy || mwheel || left || left != s_cur_left;
+
+  if (active) {
+    if (moved) scroll_target_find(disp);
+    if (mwheel) cursor_scroll(disp, 0, mwheel * WHEEL_PX);
+    if ((ex || ey) && !left && !s_cur_left) cursor_scroll(disp, -ex, -ey);
+  }
+
+  if (!active)                       cursor_show(false);
+  else if (input || s_cursor_want)   cursor_show(true);
+  s_cursor_want = false;
+  if (input) {
+    firmware_note_activity();
+    firmware_wake_restore();
+  }
+
+  data->point.x = s_cur_x;
+  data->point.y = s_cur_y;
+  if (left) {
+    // A cursor press disarms gridnav as a touch does (nav_disarm_on_touch).
+    if (s_press_by != PRESS_CURSOR) {
+      s_press_by = PRESS_CURSOR;
+      nav_disarm_on_touch();
+    }
+    data->state = LV_INDEV_STATE_PRESSED;
+  } else {
+    if (s_press_by == PRESS_CURSOR) s_press_by = PRESS_NONE;
+    data->state = LV_INDEV_STATE_RELEASED;
+  }
+  s_cur_left = left;
+}
+
 static void touchpad_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
   nav_input_tick_begin();
+  trackball_chord_update();
+  bool ball_cursor = ball_is_cursor();
 
   // All points, so controller mode can hold a direction and a button at
   // once; LVGL's pointer only ever uses point 0 (it is single-point).
   int16_t xs[INPUT_DEV_TOUCH_MAX], ys[INPUT_DEV_TOUCH_MAX];
   int n = input_dev_touch_read_multi(xs, ys, INPUT_DEV_TOUCH_MAX);
   if (n > 0) {
+    cursor_drop_input(ball_cursor);
+    cursor_show(false);
+    // A press the cursor holds is released first, at the cursor; the
+    // finger's own press starts at the next read.
+    if (s_press_by == PRESS_CURSOR) {
+      s_press_by = PRESS_NONE;
+      s_cur_left = false;
+      data->point.x = s_cur_x;
+      data->point.y = s_cur_y;
+      data->state = LV_INDEV_STATE_RELEASED;
+      return;
+    }
     // Controller mode intercepts EVERY touch before LVGL sees a pointer:
     // zone hits become held keys (merged in keyboard_read_cb), everything
     // else is swallowed.
@@ -708,6 +1047,9 @@ static void touchpad_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
     data->state = LV_INDEV_STATE_PRESSED;
     data->point.x = xs[0];
     data->point.y = ys[0];
+    s_cur_x = xs[0];
+    s_cur_y = ys[0];
+    s_press_by = PRESS_FINGER;
     firmware_note_activity();
     firmware_wake_restore();
 
@@ -717,7 +1059,8 @@ static void touchpad_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
     nav_disarm_on_touch();
   } else {
     input_zones_touch_multi(nullptr, nullptr, 0);   // release every held zone
-    data->state = LV_INDEV_STATE_RELEASED;
+    if (s_press_by == PRESS_FINGER) s_press_by = PRESS_NONE;
+    cursor_read(indev, data, ball_cursor);
   }
 }
 
@@ -826,11 +1169,29 @@ static void osk_group_focus_cb(lv_group_t *g) {
 }
 
 void input_ui_setup_indevs(lv_display_t* disp) {
-  // Register a touchscreen input device
+  // Register the pointer device: the touchscreen and the cursor
   lv_indev_t *touch_indev = lv_indev_create();
   lv_indev_set_type(touch_indev, LV_INDEV_TYPE_POINTER);
   lv_indev_set_read_cb(touch_indev, touchpad_read_cb);
   lv_indev_set_display(touch_indev, disp);
+
+  // The cursor's image, on the system layer (above every screen and the top
+  // layer); LVGL moves it to the pointer's point at every read. It starts
+  // hidden, at the middle of the screen.
+  s_cursor_dsc.header.magic  = LV_IMAGE_HEADER_MAGIC;
+  s_cursor_dsc.header.cf     = LV_COLOR_FORMAT_ARGB8888;
+  s_cursor_dsc.header.w      = CURSOR_W;
+  s_cursor_dsc.header.h      = CURSOR_H;
+  s_cursor_dsc.header.stride = CURSOR_W * 4;
+  s_cursor_dsc.data          = (const uint8_t *)k_cursor_px;
+  s_cursor_dsc.data_size     = sizeof(k_cursor_px);
+  s_cursor_obj = lv_image_create(lv_display_get_layer_sys(disp));
+  lv_image_set_src(s_cursor_obj, &s_cursor_dsc);
+  lv_obj_add_flag(s_cursor_obj, LV_OBJ_FLAG_HIDDEN);
+  s_cursor_shown = false;
+  s_cur_x = lv_display_get_horizontal_resolution(disp) / 2;
+  s_cur_y = lv_display_get_vertical_resolution(disp) / 2;
+  lv_indev_set_cursor(touch_indev, s_cursor_obj);
 
   // Register the keypad indev on EVERY board: with no physical keyboard the
   // same callback still delivers USB-keyboard keys, nav pulses (buttons /
@@ -866,6 +1227,30 @@ void     input_ui_sym_toggle_set(bool on)        { kb_sym_toggle_pref = on;
 bool     input_ui_alt_toggle_get(void)           { return kb_alt_toggle_pref; }
 void     input_ui_alt_toggle_set(bool on)        { kb_alt_toggle_pref = on;
                                                    if (!on) kb_alt_latched = false; }
+
+uint8_t input_ui_trackball_mode_get(void) { return s_trackball_mode; }
+
+void input_ui_trackball_mode_set(uint8_t mode) {
+  uint8_t m = (mode == TRACKBALL_CURSOR && input_dev_has_trackball())
+              ? TRACKBALL_CURSOR : TRACKBALL_FOCUS;
+  if (m == s_trackball_mode) return;
+  s_trackball_mode = m;
+  // Pulses and click edges counted so far are dropped, not handed to the
+  // other device.
+  for (int i = 0; i < 4; i++) ball_take(tb_phys[i]);
+  ball_take(&trackball_click);
+  s_cursor_want = (m == TRACKBALL_CURSOR);
+}
+
+uint8_t input_ui_cursor_speed_get(void) { return s_cursor_speed; }
+
+void input_ui_cursor_speed_set(uint8_t speed) {
+  if (speed < CURSOR_SPEED_MIN) speed = CURSOR_SPEED_MIN;
+  if (speed > CURSOR_SPEED_MAX) speed = CURSOR_SPEED_MAX;
+  s_cursor_speed = speed;
+}
+
+lv_obj_t* input_ui_cursor_obj(void) { return s_cursor_obj; }
 
 // ── Lua bindings (names unchanged from the pre-split main.cpp) ─────────────
 
@@ -985,6 +1370,38 @@ void input_ui_register_lua(lua_State *L) {
   });
   lua_register(L, "_trackball_roll_get", [](lua_State* L) -> int {
     lua_pushinteger(L, trackball_roll_ms);
+    return 1;
+  });
+
+  // Trackball mode: 0 = TRACKBALL_FOCUS, 1 = TRACKBALL_CURSOR (input_ui.h).
+  // Persisted. Returns the mode set: 0 for any other value, and on a board
+  // without a trackball.
+  lua_register(L, "_trackball_mode_set", [](lua_State* L) -> int {
+    lua_Integer v = luaL_checkinteger(L, 1);
+    input_ui_trackball_mode_set(v == TRACKBALL_CURSOR ? TRACKBALL_CURSOR : TRACKBALL_FOCUS);
+    if (s_prefs_save) s_prefs_save();
+    lua_pushinteger(L, s_trackball_mode);
+    return 1;
+  });
+  lua_register(L, "_trackball_mode_get", [](lua_State* L) -> int {
+    lua_pushinteger(L, s_trackball_mode);
+    return 1;
+  });
+
+  // Cursor speed CURSOR_SPEED_MIN..CURSOR_SPEED_MAX (1..10; a value outside
+  // is clamped): how far the cursor moves for the trackball and for a mouse.
+  // Persisted. Returns the speed set.
+  lua_register(L, "_cursor_speed_set", [](lua_State* L) -> int {
+    lua_Integer v = luaL_checkinteger(L, 1);
+    if (v < CURSOR_SPEED_MIN) v = CURSOR_SPEED_MIN;
+    if (v > CURSOR_SPEED_MAX) v = CURSOR_SPEED_MAX;
+    input_ui_cursor_speed_set((uint8_t)v);
+    if (s_prefs_save) s_prefs_save();
+    lua_pushinteger(L, s_cursor_speed);
+    return 1;
+  });
+  lua_register(L, "_cursor_speed_get", [](lua_State* L) -> int {
+    lua_pushinteger(L, s_cursor_speed);
     return 1;
   });
 

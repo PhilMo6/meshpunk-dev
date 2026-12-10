@@ -327,6 +327,71 @@ end
 -- ── Trackball Sensitivity ────────────────────────────────────────────────────
 content:Label { text = "-- Trackball --", w = lvgl.PCT(100), h = 16 }
 
+-- Trackball mode: Focus = rolling moves the highlight and a click selects
+-- it; Cursor = rolling moves an on-screen cursor and a click presses what is
+-- under it. Shown on boards with a trackball. Cursor speed: how far the
+-- cursor moves, for the trackball and for a mouse. Guarded so the page still
+-- loads on firmware without the bindings.
+local in_caps_ok, in_caps = pcall(_input_caps)
+if _trackball_mode_get and in_caps_ok and type(in_caps) == "table" and in_caps.trackball then
+    local TRK_MODE_NAMES = { [0] = "Focus", [1] = "Cursor" }
+    local function trk_mode_text()
+        return "Trackball: < " .. (TRK_MODE_NAMES[_trackball_mode_get()] or "?") .. " >"
+    end
+    local trk_mode_btn = content:Button { w = lvgl.PCT(100), h = 30 }
+    local trk_mode_lbl = trk_mode_btn:Label { text = trk_mode_text(), align = lvgl.ALIGN.LEFT_MID }
+
+    trk_mode_btn:onClicked(function()
+        local m = _trackball_mode_set(1 - _trackball_mode_get())
+        trk_mode_lbl:set({ text = trk_mode_text() })
+        status.text = (m == 1) and "Trackball: moves the cursor"
+                               or "Trackball: moves the highlight"
+    end)
+end
+if _cursor_speed_get then
+    local CUR_SEGS = 10
+    local cur_label = content:Label { text = "", w = lvgl.PCT(100), h = 16 }
+
+    local cur_bar = content:Object {
+        flex = { flex_direction = "row", flex_wrap = "nowrap" },
+        w = lvgl.PCT(100), h = 18, border_width = 0, pad_hor = 0, pad_ver = 2,
+        pad_column = 1,
+    }
+    cur_bar:clear_flag(lvgl.FLAG.SCROLLABLE)
+    cur_bar:clear_flag(lvgl.FLAG.CLICKABLE)
+    local csegs = {}
+    for i = 1, CUR_SEGS do
+        csegs[i] = cur_bar:Object { w = math.min(24, math.floor((lvgl.HOR_RES() - 12) / CUR_SEGS) - 1), h = 14, border_width = 1, pad_all = 0, bg_color = "#24ba24" }
+        csegs[i]:clear_flag(lvgl.FLAG.SCROLLABLE)
+        csegs[i]:clear_flag(lvgl.FLAG.CLICKABLE)
+    end
+
+    local function refresh_cur()
+        local v = _cursor_speed_get()
+        cur_label.text = "Cursor speed: " .. v
+        for i = 1, CUR_SEGS do
+            csegs[i]:set { bg_opa = (i <= v) and 255 or 40 }
+        end
+    end
+    refresh_cur()
+
+    local cur_dn = content:Button { w = lvgl.PCT(45), h = 30 }
+    cur_dn:Label { text = "Slower", align = lvgl.ALIGN.CENTER }
+    local cur_up = content:Button { w = lvgl.PCT(45), h = 30 }
+    cur_up:Label { text = "Faster", align = lvgl.ALIGN.CENTER }
+
+    cur_dn:onClicked(function()
+        _cursor_speed_set(_cursor_speed_get() - 1)
+        refresh_cur()
+        status.text = "Cursor speed: " .. _cursor_speed_get()
+    end)
+    cur_up:onClicked(function()
+        _cursor_speed_set(_cursor_speed_get() + 1)
+        refresh_cur()
+        status.text = "Cursor speed: " .. _cursor_speed_get()
+    end)
+end
+
 local TRK_STEP = 25
 local TRK_MAX  = 500
 local TRK_SEGS = 20

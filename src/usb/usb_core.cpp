@@ -45,7 +45,8 @@
 #include "meshpunk_sync.h"          // sd_spi_take — SD-base driver-dir scans
 #include "tdeck_link.h"             // peer-link bridge (link socket backend)
 #include "power/power_dev.h"        // USB host port power (board)
-#include "input/input_dev.h"        // the trackball counters (HID nav keys)
+#include "input/input_dev.h"        // the nav step counters (HID nav keys)
+#include "input/input_pointer.h"    // the pointer socket's sources
 #include <dirent.h>                 // POSIX dir walk over the driver bases
 #include <sys/stat.h>               // .disabled marker probe
 #include <errno.h>                  // driver file errors → the USB log
@@ -353,6 +354,9 @@ struct DrvSlot {
     // per code; usb_kbd_snapshot merges every driver's.
     uint8_t held[16];
     uint8_t nheld;
+    // The driver's pointer source (input_pointer.h), -1 = none open; opened
+    // at its first input_pointer report, closed when the driver stops.
+    int8_t  ptr_src;
     // Per-driver config blob (the install dir's `conf` file, re-read each
     // attach; heap-caps alloc, freed on slot removal) + the publish channel.
     uint8_t* conf;
@@ -375,7 +379,7 @@ static portMUX_TYPE s_reg_mux = portMUX_INITIALIZER_UNLOCKED;
 
 void usb_registry_add_builtin(const UsbDriverDesc* d) {
     if (!d || s_ndrv >= USB_MAX_DRIVERS) return;
-    if (d->abi != USB_DRIVER_ABI_VERSION) return;
+    if (d->abi < USB_DRIVER_ABI_VERSION || d->abi > USB_DRIVER_ABI_MAX) return;
     portENTER_CRITICAL(&s_reg_mux);
     s_drv[s_ndrv].d        = d;
     s_drv[s_ndrv].probed   = false;
@@ -386,6 +390,7 @@ void usb_registry_add_builtin(const UsbDriverDesc* d) {
     s_drv[s_ndrv].dir[0]   = 0;
     s_drv[s_ndrv].base     = NULL;
     s_drv[s_ndrv].nheld    = 0;
+    s_drv[s_ndrv].ptr_src  = -1;
     s_drv[s_ndrv].conf     = NULL;
     s_drv[s_ndrv].conf_len = 0;
     s_drv[s_ndrv].pub_len  = 0;
@@ -499,7 +504,7 @@ static bool match_line(char* line, const IfTriple* t, int nt) {
 
 // Structural validation of a module's exported ops.
 static bool dyn_desc_valid(const UsbDriverDesc* d) {
-    if (!d || d->abi != USB_DRIVER_ABI_VERSION) return false;
+    if (!d || d->abi < USB_DRIVER_ABI_VERSION || d->abi > USB_DRIVER_ABI_MAX) return false;
     if (!d->name || !d->name[0] || !d->probe || !d->start || !d->stop) return false;
     // busy+resume are a pair; park is optional; all-NULL = guard-exempt.
     return (d->busy && d->resume) || (!d->busy && !d->resume && !d->park);
@@ -513,9 +518,18 @@ static void slot_file_close(DrvSlot* s) {
     s->file = NULL;
 }
 
+// The slot's pointer source is closed: its buttons no longer count, and with
+// no source left the cursor has no mouse.
+static void slot_pointer_close(DrvSlot* s) {
+    if (s->ptr_src < 0) return;
+    input_pointer_close(s->ptr_src);
+    s->ptr_src = -1;
+}
+
 // Remove one dynamic slot (must not be running) and unload its module.
 static void dyn_remove_slot(int i) {
     slot_file_close(&s_drv[i]);
+    slot_pointer_close(&s_drv[i]);
     void*    mod  = s_drv[i].mod;
     uint8_t* conf = s_drv[i].conf;
     portENTER_CRITICAL(&s_reg_mux);
@@ -615,8 +629,9 @@ static void dyn_scan_and_load(const IfTriple* triples, int ntriples) {
             if (!mod) continue;                              // (recursive) as needed
             const UsbDriverDesc* d = (const UsbDriverDesc*)ops;
             if (!dyn_desc_valid(d)) {
-                ulog("drv: %s invalid ops (abi %u, need %u)", de->d_name,
-                     d ? (unsigned)d->abi : 0, (unsigned)USB_DRIVER_ABI_VERSION);
+                ulog("drv: %s invalid ops (abi %u, need %u..%u)", de->d_name,
+                     d ? (unsigned)d->abi : 0, (unsigned)USB_DRIVER_ABI_VERSION,
+                     (unsigned)USB_DRIVER_ABI_MAX);
                 elf_usb_driver_unload(mod);
                 continue;
             }
@@ -648,6 +663,7 @@ static void dyn_scan_and_load(const IfTriple* triples, int ntriples) {
             s_drv[s_ndrv].dir[sizeof(s_drv[s_ndrv].dir) - 1] = 0;
             s_drv[s_ndrv].base     = base.drv;
             s_drv[s_ndrv].nheld    = 0;
+            s_drv[s_ndrv].ptr_src  = -1;
             s_drv[s_ndrv].conf     = conf;
             s_drv[s_ndrv].conf_len = conf_len;
             s_drv[s_ndrv].pub_len  = 0;
@@ -1233,7 +1249,7 @@ static void core_pipe_reset(UsbPipe* p) {
 
 // ── Input sockets ────────────────────────────────────────────────────────────
 // UI held-image (consumed by keyboard_read_cb via usb_kbd_snapshot), module
-// key edges (elf_input_inject) and nav counters (trackball ISR channel).
+// key edges (elf_input_inject) and nav step counters (input_dev.h).
 
 // The held image is each driver's own (DrvSlot.held), so a keyboard and a
 // gamepad behind a hub do not clear each other's keys; the snapshot merges
@@ -1256,15 +1272,32 @@ static void sock_input_key(uint8_t code, bool pressed) {
 }
 
 static void sock_input_nav(int up, int down, int left, int right, int click) {
-    if (up    > 0) trackball_up    += up;
-    if (down  > 0) trackball_down  += down;
-    if (left  > 0) trackball_left  += left;
-    if (right > 0) trackball_right += right;
-    if (click > 0) trackball_click += click;
+    if (up    > 0) nav_step_up    += up;
+    if (down  > 0) nav_step_down  += down;
+    if (left  > 0) nav_step_left  += left;
+    if (right > 0) nav_step_right += right;
+    if (click > 0) nav_step_click += click;
 }
 
 static bool sock_input_module_active(void) {
     return elf_input_active();
+}
+
+// usb_task: the calling driver's pointer source, opened at its first report
+// with any motion or button (a report of nothing opens none).
+static void sock_input_pointer(int dx, int dy, int wheel, uint32_t buttons) {
+    if (s_cur_slot < 0) return;
+    DrvSlot* s = &s_drv[s_cur_slot];
+    if (s->ptr_src < 0) {
+        if (!dx && !dy && !wheel && !buttons) return;
+        int src = input_pointer_open();
+        if (src < 0) {
+            ulog("drv: %s: no free pointer source", s->d->name);
+            return;
+        }
+        s->ptr_src = (int8_t)src;
+    }
+    input_pointer_feed(s->ptr_src, dx, dy, wheel, buttons);
 }
 
 // Pipeline-A consumer (keyboard_read_cb, core 0): the USB-held key set, every
@@ -2067,7 +2100,7 @@ static int32_t api_file_write(const void* self, const uint8_t* buf, uint32_t len
 }
 
 static const UsbHostApi s_api = {
-    USB_DRIVER_ABI_VERSION,
+    USB_DRIVER_ABI_MAX,
     &usbcore_log,
     &api_device_desc,
     &api_config_desc,
@@ -2121,6 +2154,7 @@ static const UsbHostApi s_api = {
     &sock_mic_push,
     &sock_mic_gap,
     &sock_mic_lost,
+    &sock_input_pointer,
 };
 
 const UsbHostApi* usbcore_api(void) { return &s_api; }
@@ -2639,6 +2673,7 @@ static void device_release(UsbDev* ud, bool present) {
             s_drv[i].d->stop(&s_api, present);
             s_drv[i].running = false;
         }
+        slot_pointer_close(&s_drv[i]);
         s_drv[i].probed = false;
         s_drv[i].dev    = -1;
     }
@@ -2862,6 +2897,7 @@ static void usb_task(void*) {
             } else if (!w && st->running) {
                 d->stop(&s_api, true);
                 st->running = false;
+                slot_pointer_close(st);
             }
             if (st->running && d->tick) d->tick(&s_api);
         }
@@ -2960,6 +2996,7 @@ bool usb_manager_start() {
         s_drv[i].running = false;
         s_drv[i].dev     = -1;
         s_drv[i].nheld   = 0;
+        slot_pointer_close(&s_drv[i]);
     }
     // 8KB stack. A 6KB trim caused crashes ("works then dies after a short
     // time") — the USB host library's enumeration/transfer callbacks run on

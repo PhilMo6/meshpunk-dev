@@ -94,7 +94,7 @@ Tools > USB Host, then Start. Press Stop when you are finished: host mode runs b
 WHAT WORKS
 - Audio adapter: routes all device audio out over USB - music, app sounds and game audio alike.
 - Gamepad: map it to controls for any game with the Games > Gamepad app.
-- Mouse: moves the highlight, click selects.
+- Mouse: moves an arrow on the screen, and the left button clicks what it points at. Push the arrow past the edge of the screen to scroll.
 - Keyboard: types, and its keys work anywhere a built-in keyboard would.
 - Thumb drive: browsable as the U: drive in Tools > Files.
 ]]

@@ -7,8 +7,11 @@
 // by driver-module builds (modules/usbdrv_*), which have no Arduino headers.
 //
 // VERSIONING: after the first dynamic driver ships, both structs are
-// APPEND-ONLY. Any breaking change bumps USB_DRIVER_ABI_VERSION and the
-// loader refuses mismatched modules (logged, non-fatal).
+// APPEND-ONLY. A driver's `abi` names the host API it needs:
+// USB_DRIVER_ABI_VERSION (1) = UsbHostApi up to mic_lost,
+// USB_DRIVER_ABI_POINTER (2) = also input_pointer. The core loads drivers of
+// versions 1..USB_DRIVER_ABI_MAX and refuses any other (logged, non-fatal),
+// so a core that predates a version refuses the drivers that need it.
 //
 // RULES (the invariants the vtable exists to enforce):
 //  - probe/start/stop/want/tick/park/resume/busy run in usb_task (core 1)
@@ -48,6 +51,8 @@ extern "C" {
 #endif
 
 #define USB_DRIVER_ABI_VERSION 1
+#define USB_DRIVER_ABI_POINTER 2
+#define USB_DRIVER_ABI_MAX     USB_DRIVER_ABI_POINTER
 
 typedef struct UsbPipe UsbPipe;      // opaque, core-owned
 
@@ -120,7 +125,7 @@ typedef struct {
 // for the lifetime of the USB session; descriptor pointers valid from
 // probe until the stop(dev_present=false)/detach that follows DEV_GONE.
 typedef struct UsbHostApi {
-    uint32_t abi;                    // == USB_DRIVER_ABI_VERSION
+    uint32_t abi;                    // == USB_DRIVER_ABI_MAX: the newest layout filled
 
     // Logging → the Tools/USB ring (serial is dead in host mode).
     void (*log)(const char* fmt, ...);
@@ -309,12 +314,25 @@ typedef struct UsbHostApi {
     void     (*mic_push)(const int16_t* samples, uint32_t n);
     void     (*mic_gap)(uint32_t n);
     void     (*mic_lost)(void);
+
+    // ── Pointer socket (USB_DRIVER_ABI_POINTER) ─────────────────────────────
+    // A mouse's state report: dx right and dy down in the device's own counts
+    // since its previous report, wheel notches (positive = away from the
+    // user), and the buttons held now (bit 0 left, 1 right, 2 middle). The
+    // firmware's cursor moves by it; while a module runs, the module gets it
+    // as the trackball's motion and click, the right button as key 0x95
+    // (src/input/input_pointer.h). usb_task.
+    // The driver's first report with any motion or button opens its pointer
+    // source; the core closes the source when the driver stops. A driver
+    // that stops sends (0, 0, 0, 0) first. A driver that calls it declares
+    // abi USB_DRIVER_ABI_POINTER, which an older core refuses.
+    void     (*input_pointer)(int dx, int dy, int wheel, uint32_t buttons);
 } UsbHostApi;
 
 // A class driver. Built-ins register this via the core; modules export it
 // as the symbol `usbdrv_ops` (fetched with elf_lookup after load).
 typedef struct {
-    uint32_t    abi;                 // must equal USB_DRIVER_ABI_VERSION
+    uint32_t    abi;                 // the host API it needs: USB_DRIVER_ABI_VERSION..USB_DRIVER_ABI_MAX
     const char* name;                // short + unique: "audio", "kbd", "msc"
 
     // Enumeration (usb_task): inspect config_desc(), return true to attach

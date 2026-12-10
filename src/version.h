@@ -824,6 +824,35 @@
 //                  their lines (`gdo_read`, `band_set`, `ce_set`,
 //                  `irq_read`). The catalog token `slots` holds on firmware
 //                  that has `_proto_slots`.
+//                  ALSO this level, the cursor: `_trackball_mode_get()` and
+//                  `_trackball_mode_set(n) -> n`: 0 = the trackball steps
+//                  the focus and its click is Enter (as before), 1 = it
+//                  moves an on-screen cursor and its click presses what is
+//                  under it (1 only on a board with a trackball, else 0);
+//                  `_cursor_speed_get()` and `_cursor_speed_set(n) -> n`,
+//                  1..10, how far the cursor moves. Both saved, settings file
+//                  keys `trackball_mode=` and `cursor_speed=`. A cursor
+//                  press reaches apps as a touch does: a press of the
+//                  pointer device at the cursor's point. The cursor's
+//                  scroll target is the scrollable object last under it;
+//                  it stays while the cursor is on something that does not
+//                  scroll and outside it (the top bar above a list).
+//                  Pushing the cursor past a screen edge with no button
+//                  down scrolls the target as many pixels as the push.
+//                  ALSO this level, the driver ABI's pointer socket:
+//                  `input_pointer(dx, dy, wheel, buttons)` at the end of
+//                  UsbHostApi, a mouse's state report, which moves the
+//                  cursor on every board; its wheel scrolls the cursor's
+//                  scroll target 40 px a notch. While a module runs, a mouse is
+//                  the trackball to it: its motion and left-button presses
+//                  add to `host_trackball_read`, its left button to
+//                  `host_trackball_button`, and for a module that does not
+//                  read the trackball its counts become arrow keys and its
+//                  left button key 0x85; its right button is key 0x95 in
+//                  every module. A driver that calls it declares
+//                  abi USB_DRIVER_ABI_POINTER (2); the core loads drivers of
+//                  abi 1 and 2, and a core that takes abi 1 only refuses
+//                  them.
 #define MESHPUNK_FW_API 17
 
 // BLE companion protocol identity (reported in the DEVICE_INFO frame — see

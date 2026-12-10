@@ -24,6 +24,7 @@
 #include "gps/gps_dev.h"
 #include "input/input_dev.h"
 #include "input/input_ui.h"
+#include "input/input_pointer.h"
 #include "input/input_zones.h"
 #include "input/punk_keyboard.h"
 #include "power/power_dev.h"
@@ -435,6 +436,8 @@ static void print_firmware_prefs(Print& f) {
   f.printf("ota_channel=%s\n", ota_channel_requested());
   f.printf("trackball_sens=%d\n", input_ui_trackball_sens_get());
   f.printf("trackball_roll=%d\n", input_ui_trackball_roll_get());
+  f.printf("trackball_mode=%d\n", input_ui_trackball_mode_get());
+  f.printf("cursor_speed=%d\n", input_ui_cursor_speed_get());
   f.printf("sym_toggle=%d\n", input_ui_sym_toggle_get() ? 1 : 0);
   f.printf("alt_toggle=%d\n", input_ui_alt_toggle_get() ? 1 : 0);
   f.printf("kb_legacy=%d\n", input_dev_kbd_legacy_get() ? 1 : 0);
@@ -612,6 +615,11 @@ static void firmware_prefs_load() {
     } else if (strcmp(key, "trackball_roll") == 0) {
       int v = atoi(val);
       if (v >= 0 && v <= 500) input_ui_trackball_roll_set((uint16_t)v);
+    } else if (strcmp(key, "trackball_mode") == 0) {
+      input_ui_trackball_mode_set(atoi(val) == TRACKBALL_CURSOR ? TRACKBALL_CURSOR : TRACKBALL_FOCUS);
+    } else if (strcmp(key, "cursor_speed") == 0) {
+      int v = atoi(val);
+      if (v >= CURSOR_SPEED_MIN && v <= CURSOR_SPEED_MAX) input_ui_cursor_speed_set((uint8_t)v);
     } else if (strcmp(key, "sym_toggle") == 0) {
       input_ui_sym_toggle_set(atoi(val) == 1);
     } else if (strcmp(key, "alt_toggle") == 0) {
@@ -7505,6 +7513,29 @@ static void dispatch_mode_button() {
   }
 }
 
+// Alt + trackball click flipped the trackball's mode (input_ui.cpp): save the
+// setting and show the new mode for as long as the touch-mode toast shows,
+// with the same call lib/touchlayout.lua makes (utils.createNotification on
+// the active screen).
+static void dispatch_trackball_toggle() {
+  if (!input_ui_take_trackball_toggle()) return;
+  firmware_prefs_save();
+  if (!L) return;
+  static const char k_toast[] =
+      "require('lib/utils').createNotification(require('lvgl').disp.get_scr_act(), ..., 1500)";
+  if (luaL_loadstring(L, k_toast) != LUA_OK) {
+    SLog.printf("[input] trackball toast error: %s\n", lua_tostring(L, -1));
+    lua_pop(L, 1);
+    return;
+  }
+  lua_pushstring(L, input_ui_trackball_mode_get() == TRACKBALL_CURSOR
+                        ? "Trackball: Cursor" : "Trackball: Focus");
+  if (lua_pcall(L, 1, 0, 0) != LUA_OK) {
+    SLog.printf("[input] trackball toast error: %s\n", lua_tostring(L, -1));
+    lua_pop(L, 1);
+  }
+}
+
 // Screenshot: the _screenshot binding or a tap on a SHOT zone in controller
 // mode. Runs here because it drives its own refresh — see the state block by
 // disp_flush_cb. Blocking loop() for the write is deliberate and short (the
@@ -7530,11 +7561,17 @@ static void dispatch_screenshot() {
   s_shot_retrying = false;
 
   // Hidden only for the capture refresh. The panel is not written during it,
-  // so the button never visibly blinks.
+  // so the button never visibly blinks. The cursor is left out the same way.
   bool hidden = false;
   if (s_shot_hide && !lv_obj_has_flag(s_shot_hide, LV_OBJ_FLAG_HIDDEN)) {
     lv_obj_add_flag(s_shot_hide, LV_OBJ_FLAG_HIDDEN);
     hidden = true;
+  }
+  lv_obj_t *cursor = input_ui_cursor_obj();
+  bool cursor_hidden = false;
+  if (cursor && !lv_obj_has_flag(cursor, LV_OBJ_FLAG_HIDDEN)) {
+    lv_obj_add_flag(cursor, LV_OBJ_FLAG_HIDDEN);
+    cursor_hidden = true;
   }
 
   lv_obj_t *scr = lv_screen_active();
@@ -7544,6 +7581,7 @@ static void dispatch_screenshot() {
   s_shot_armed = false;
 
   if (hidden && s_shot_hide) lv_obj_remove_flag(s_shot_hide, LV_OBJ_FLAG_HIDDEN);
+  if (cursor_hidden) lv_obj_remove_flag(cursor, LV_OBJ_FLAG_HIDDEN);
   // The armed refresh left LVGL believing the panel holds pixels it never
   // received; invalidating again repaints it from the real tree on the next
   // lv_timer_handler.
@@ -7751,6 +7789,12 @@ static void standby_run() {
   // counts so the entry tap can't instantly bounce us back out.
   trackball_up = trackball_down = trackball_left = trackball_right = 0;
   trackball_click = 0;
+  nav_step_up = 0;
+  nav_step_down = 0;
+  nav_step_left = 0;
+  nav_step_right = 0;
+  nav_step_click = 0;
+  input_pointer_take(nullptr, nullptr, nullptr, nullptr);   // mice: motion + clicks
 
 
   uint32_t hb_last = millis();   // heartbeat pacing (first glow after one interval)
@@ -7901,6 +7945,12 @@ static void standby_run() {
   display_dev_backlight_reset(display_brightness);
   wake_activity();              // backlights + inactivity timers
   trackball_up = trackball_down = trackball_left = trackball_right = 0;
+  nav_step_up = 0;
+  nav_step_down = 0;
+  nav_step_left = 0;
+  nav_step_right = 0;
+  nav_step_click = 0;
+  input_pointer_take(nullptr, nullptr, nullptr, nullptr);   // mice: motion + clicks
   // The wake press must not click whatever was focused: the click ISR
   // re-attached above is live while that press can still be held
   // (input_ui.h).
@@ -7993,6 +8043,9 @@ void loop() {
 
   // Input-mode button (IO key / MODE zone tap; same flag pattern).
   dispatch_mode_button();
+
+  // Alt + trackball click: the trackball's mode (same flag pattern).
+  dispatch_trackball_toggle();
 
   // Screenshot request (Tools/Screenshot's button, or a SHOT zone tap).
   dispatch_screenshot();

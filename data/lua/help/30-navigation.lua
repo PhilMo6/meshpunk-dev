@@ -10,14 +10,16 @@ W, A, S and D do the same thing - up, left, down, right - so you can navigate wi
 
 You can also just tap the screen. Tapping acts on what you touch directly, with no highlight involved.
 
-Trackball and WASD share one speed setting: Settings > Device > Trackball sets the shortest time between accepted direction inputs, from 0 to 500 ms. Turn it up if a single roll jumps too far.]]
+Trackball and WASD share one speed setting: Settings > Device > Trackball sets the shortest time between accepted direction inputs, from 0 to 500 ms. Turn it up if a single roll jumps too far.
+
+The trackball can move an arrow instead, like a mouse. Set Trackball to Cursor in Settings > Device, or hold Alt and click the trackball to switch between Focus and Cursor. In Cursor mode, roll to move the arrow and click to press what it points at; hold the click while you roll to drag. Push the arrow past the edge of the screen to scroll. Cursor speed, in the same place, sets how far the arrow moves. W, A, S and D move the highlight in both modes, and a USB mouse moves the arrow in both.]]
 else
     body = [[
 Tap what you want. Tap once to open something, and drag to scroll a long list or page.
 
 That covers everyday use. For entering text and for game controls, see the Touch controls page.
 
-If you would rather use keys, you can add them: a USB keyboard, mouse or gamepad plugged in through Tools > USB Host. A keyboard types and its keys work as shortcuts, a mouse moves a highlight and clicks to select, and a gamepad plays the emulators.]]
+If you would rather use keys, you can add them: a USB keyboard, mouse or gamepad plugged in through Tools > USB Host. A keyboard types and its keys work as shortcuts, a mouse moves an arrow and clicks what it points at (push the arrow past the edge of the screen to scroll), and a gamepad plays the emulators.]]
     if dev.usb_power then
         body = body .. [[ This device powers them from its own USB-C port - the USB accessories page says what plugs in.]]
     else

@@ -21,12 +21,14 @@ typedef struct lua_State lua_State;
 // loader may run first.
 void input_ui_init(void (*prefs_save)(void));
 
-// Create + register the LVGL indevs (touch pointer always; keypad when the
-// backend reports a keyboard). Call from setupLvgl() after the display exists.
+// Create + register the LVGL indevs: the pointer device (touch and the
+// cursor) and the keypad device, both on every board, and the cursor's image.
+// Call from setupLvgl() after the display exists.
 void input_ui_setup_indevs(lv_display_t* disp);
 
 // Register the input Lua bindings: _kb_*, _input_capture_*, _trackball_*,
-// _kb_emoji_*, _emoji_popup_insert/release, _kb_legacy_*, _input_caps.
+// _cursor_speed_*, _kb_emoji_*, _emoji_popup_insert/release, _kb_legacy_*,
+// _input_caps.
 void input_ui_register_lua(lua_State* L);
 
 // ── Legacy ASCII keyboard mode (T-Deck facet) ──────────────────────────────
@@ -87,6 +89,11 @@ uint8_t input_ui_touch_mode_cycle(bool has_pad, bool has_mouse,
 // while a module owns the device.
 bool input_ui_take_touch_chord(void);
 
+// Alt + trackball click flipped the trackball's mode (TRACKBALL_FOCUS <->
+// TRACKBALL_CURSOR); true once per flip. loop() saves the setting and shows
+// the new mode.
+bool input_ui_take_trackball_toggle(void);
+
 // ── Pref accessors (prefs writer/loader + Settings bindings state) ─────────
 uint16_t input_ui_trackball_sens_get(void);
 void     input_ui_trackball_sens_set(uint16_t v);
@@ -96,6 +103,32 @@ bool     input_ui_sym_toggle_get(void);
 void     input_ui_sym_toggle_set(bool on);
 bool     input_ui_alt_toggle_get(void);
 void     input_ui_alt_toggle_set(bool on);
+
+// ── Trackball mode and cursor speed ────────────────────────────────────────
+// TRACKBALL_FOCUS: rolling the trackball steps the focus and its click is
+// Enter (the keypad device). TRACKBALL_CURSOR: rolling moves the on-screen
+// cursor and its click is the pointer's left button (the pointer device).
+// Only a board with a trackball takes TRACKBALL_CURSOR; set() turns any other
+// value, and any value on a board without one, into TRACKBALL_FOCUS. The
+// cursor speed (CURSOR_SPEED_MIN..MAX) sets how far the cursor moves for the
+// trackball and for a mouse. Both persisted. The setters touch no LVGL
+// object, so they work before the LVGL devices exist; a mode change drops
+// the trackball's pulses and click edges counted so far.
+enum {
+    TRACKBALL_FOCUS  = 0,
+    TRACKBALL_CURSOR = 1,
+};
+#define CURSOR_SPEED_MIN     1
+#define CURSOR_SPEED_MAX     10
+#define CURSOR_SPEED_DEFAULT 3
+uint8_t  input_ui_trackball_mode_get(void);
+void     input_ui_trackball_mode_set(uint8_t mode);
+uint8_t  input_ui_cursor_speed_get(void);
+void     input_ui_cursor_speed_set(uint8_t speed);
+
+// The cursor's image object (on the display's system layer), NULL before
+// input_ui_setup_indevs. A screen capture hides it for its refresh.
+lv_obj_t* input_ui_cursor_obj(void);
 
 // Load /emoji_keymap over the compiled defaults (boot, after FS mount).
 void input_ui_emoji_map_load(void);

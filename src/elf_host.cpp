@@ -120,6 +120,7 @@ extern "C" {
 #include "input/zone_overlay.h"
 #include "input/host_osk.h"
 #include "input/input_ui.h"   // shared touch-input mode (TOUCH_MODE_*)
+#include "input/input_pointer.h"   // mice: motion and buttons, taken as the trackball's
 
 // Alt combo layer for ELF modules, keyed by the key's SYM-layer char (which
 // uniquely names a physical key). Every entry exists because the T-Deck
@@ -409,19 +410,34 @@ static uint32_t s_legacy_release_at = 0;
 static uint8_t s_legacy_hist[3]  = {0, 0, 0};
 static bool    s_legacy_flip_req = false;
 
+// Nav steps (USB keyboard arrows, gamepad d-pads and buttons, the T-Display
+// P4 keyboard's arrow keys; input_dev.h) reach a module as trackball pulses
+// and clicks: before each read of the trackball counters they are moved
+// into them.
+static void nav_steps_to_trackball(void) {
+    int v;
+    v = nav_step_up;    nav_step_up    -= v; trackball_up    += v;
+    v = nav_step_down;  nav_step_down  -= v; trackball_down  += v;
+    v = nav_step_left;  nav_step_left  -= v; trackball_left  += v;
+    v = nav_step_right; nav_step_right -= v; trackball_right += v;
+    v = nav_step_click; nav_step_click -= v; trackball_click += v;
+}
+
 // Enter or leave the two mouse modes. In them the trackball sends no arrow
-// keys and its counters are host_trackball_read's; on the way out, counts the
-// module left unread are dropped so they cannot replay as arrow keys, and the
-// momentum restarts from rest either way.
+// keys and its counters, and the mice's motion, are host_trackball_read's; on
+// the way out, counts and motion the module left unread are dropped so they
+// cannot replay as arrow keys, and the momentum restarts from rest either way.
 static void touch_mouse_set(bool on) {
     if (on == s_mouse_mode) return;
     if (!on && !s_trk_raw_mode) {
+        nav_steps_to_trackball();
         int v;
         v = trackball_up;    trackball_up    -= v;
         v = trackball_down;  trackball_down  -= v;
         v = trackball_left;  trackball_left  -= v;
         v = trackball_right; trackball_right -= v;
         v = trackball_click; trackball_click -= v;
+        input_pointer_take(nullptr, nullptr, nullptr, nullptr);
     }
     trk_vel_x = 0;
     trk_vel_y = 0;
@@ -588,10 +604,19 @@ static void poll_input(bool kb_only = false) {
     if (shift) cur_state[0x80] = true; // pseudo-code for shift
 
     if (!kb_only && (s_trk_raw_mode || s_mouse_mode)) {
-        // Module reads raw deltas via host_trackball_read() (e.g. PC-XT's
-        // serial mouse, or any module in a touch mouse mode) — leave the ISR
-        // counters alone, emit no 0x81-0x85.
+        // Module reads raw deltas via host_trackball_read() (e.g. Dos's
+        // mouse, or any module in a touch mouse mode) — leave the ISR
+        // counters and the mice's motion alone, emit no 0x81-0x85.
     } else if (!kb_only) {
+        nav_steps_to_trackball();
+        // A mouse moves as the trackball does: its counts join the
+        // trackball's pulses.
+        int mdx = 0, mdy = 0, mpresses = 0;
+        input_pointer_take(&mdx, &mdy, nullptr, &mpresses);
+        if (mdy < 0) trackball_up    += -mdy;
+        if (mdy > 0) trackball_down  +=  mdy;
+        if (mdx < 0) trackball_left  += -mdx;
+        if (mdx > 0) trackball_right +=  mdx;
         // Trackball — momentum or legacy mode
         if (trk_momentum) {
             // Accumulate all pending ISR ticks into velocity
@@ -626,12 +651,19 @@ static void poll_input(bool kb_only = false) {
             if (trackball_right > 0) { trackball_right--; cur_state[0x84] = true; }
         }
         if (trackball_click > 0) { trackball_click = 0; cur_state[0x85] = true; }
+        // The mice's left button is key 0x85 too: down while held, and for
+        // one poll after a click that went down and up since the last one.
+        if (mpresses > 0 || (input_pointer_buttons() & INPUT_POINTER_LEFT))
+            cur_state[0x85] = true;
     } else {
         // Keyboard-only tick: carry the trackball's previous state forward so
         // edge detection sees no change (no spurious press/release) and the
         // momentum integration stays exclusively on the lower-rate full poll.
         for (int i = 0x81; i <= 0x85; i++) cur_state[i] = prev_key_state[i];
     }
+
+    // The mice's right button is key 0x95 in every mode, sampled every tick.
+    if (input_pointer_buttons() & INPUT_POINTER_RIGHT) cur_state[0x95] = true;
 
     // ALT+ENTER (rising edge) flips the binding layer. Anything held across
     // the flip is released under the OLD mapping first, or the guest would
@@ -891,6 +923,7 @@ static void elf_input_start() {
     esc_held = false;
     s_usb_bs_down = false;
     s_usb_alt_down = false;
+    input_pointer_take(nullptr, nullptr, nullptr, nullptr);   // mice: the UI's leftover motion
     s_legacy_down_ch = 0;
     s_legacy_release_at = 0;
     s_legacy_hist[0] = s_legacy_hist[1] = s_legacy_hist[2] = 0;
@@ -949,6 +982,7 @@ static void elf_input_stop() {
         }
         s_input_task = nullptr;
     }
+    input_pointer_take(nullptr, nullptr, nullptr, nullptr);   // mice: motion the module left unread
     // Zone/OSK teardown does NOT happen here: the blit task may still be
     // pushing chip/OSK pixels until blit_drain() — elf_zones_teardown() runs
     // after it in _launch_elf.
@@ -1794,27 +1828,33 @@ int host_get_key(int* pressed, unsigned char* key) {
 // consuming the ISR counters and stops emitting 0x81-0x85 pseudo-keys.
 // Subtract-what-was-read (not =0) so ticks landing between the read and the
 // write survive — same tolerance as the input task's own consumption.
-// Live trackball button level (1 = pressed). The click ISR only counts press
-// EDGES, so modules that want real press/release semantics (held mouse
-// buttons, dragging) read the level here each poll instead of inferring a
-// duration from the edge count.
+// Live trackball button level (1 = pressed), or a mouse's left button held.
+// The click ISR only counts press EDGES, so modules that want real
+// press/release semantics (held mouse buttons, dragging) read the level here
+// each poll instead of inferring a duration from the edge count.
 int host_trackball_button(void) {
-    return input_dev_nav_click_held() ? 1 : 0;
+    return (input_dev_nav_click_held() ||
+            (input_pointer_buttons() & INPUT_POINTER_LEFT)) ? 1 : 0;
 }
 
 // A read made while the module's latest host_touch_read reported a mouse mode
 // belongs to that mode, which already holds the counters: it does not opt
 // the module in, so arrow keys come back once the mode is left.
+// A mouse moves as the trackball does: its motion since the last read adds to
+// dx / dy, and its left-button presses to click.
 void host_trackball_read(int* dx, int* dy, int* click) {
     if (!s_touch_said_mouse) s_trk_raw_mode = true;
+    nav_steps_to_trackball();
     int up = trackball_up;    trackball_up    -= up;
     int dn = trackball_down;  trackball_down  -= dn;
     int lt = trackball_left;  trackball_left  -= lt;
     int rt = trackball_right; trackball_right -= rt;
     int ck = trackball_click; trackball_click -= ck;
-    if (dx)    *dx = rt - lt;
-    if (dy)    *dy = dn - up;
-    if (click) *click = ck;
+    int mdx = 0, mdy = 0, mpresses = 0;
+    input_pointer_take(&mdx, &mdy, nullptr, &mpresses);
+    if (dx)    *dx = rt - lt + mdx;
+    if (dy)    *dy = dn - up + mdy;
+    if (click) *click = ck + mpresses;
 }
 
 // Touch as a mouse. Returns -1 outside TOUCH_MODE_MOUSE and _MOUSE_PAD (touch

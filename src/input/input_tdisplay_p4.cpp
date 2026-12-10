@@ -731,8 +731,8 @@ static bool touch_init(void) {
 #define KN_RECORD  65
 #define KN_RIGHT   68
 
-// Arrow keys feed the nav pulse counters: one pulse at the press, then one
-// every KBD_REPEAT_MS once held for KBD_REPEAT_DELAY_MS.
+// Arrow keys feed the nav step counters (input_dev.h): one step at the
+// press, then one every KBD_REPEAT_MS once held for KBD_REPEAT_DELAY_MS.
 #define KBD_REPEAT_DELAY_MS 400
 #define KBD_REPEAT_MS       100
 
@@ -1100,7 +1100,7 @@ void input_dev_kbd_poll(bool detect_legacy_fw) {
   if (s_key_down[KN_META] && !s_key_prev[KN_META]) s_aux_pending = true;
 
   static const uint8_t k_arrow[4] = { KN_UP, KN_DOWN, KN_LEFT, KN_RIGHT };
-  volatile int* const k_ctr[4] = { &trackball_up, &trackball_down, &trackball_left, &trackball_right };
+  volatile int* const k_ctr[4] = { &nav_step_up, &nav_step_down, &nav_step_left, &nav_step_right };
   for (int i = 0; i < 4; i++) {
     const uint8_t num = k_arrow[i];
     if (!s_key_down[num]) continue;
