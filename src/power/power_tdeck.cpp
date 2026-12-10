@@ -27,11 +27,16 @@
 #include "../boards/board_pins.h"   // PIN_BAT_ADC
 
 void power_dev_init(void) {
+  // GPIO10's hold is released at every boot, or the pinMode/digitalWrite
+  // below (and the next power-off's LOW) do nothing against a frozen pad.
+  // Power-off holds it LOW (power_dev_shutdown) and standby holds it HIGH
+  // (power_dev_standby_enter); a hold stays through every reset that keeps
+  // the RTC domain (software, USB, watchdog), so a restart in the middle of
+  // a standby leaves it held.
+  rtc_gpio_hold_dis((gpio_num_t)BOARD_POWERON);
   if (esp_reset_reason() == ESP_RST_DEEPSLEEP) {
-    // Waking from power-off: release the RTC holds/routing the shutdown path
-    // armed, or the pinMode calls below (and input_dev_preinit's GPIO0 pull)
-    // silently do nothing against a frozen pad.
-    rtc_gpio_hold_dis((gpio_num_t)BOARD_POWERON);
+    // Waking from power-off: release the RTC routing the shutdown path
+    // armed, or input_dev_preinit's GPIO0 pull does nothing.
     rtc_gpio_deinit((gpio_num_t)BOARD_POWERON);
     rtc_gpio_deinit((gpio_num_t)BOARD_BOOT_PIN);
     // input_dev_preinit() already ran with GPIO0 possibly still RTC-routed;

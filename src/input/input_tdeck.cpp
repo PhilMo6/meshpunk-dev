@@ -11,7 +11,6 @@
 
 #include <Arduino.h>
 #include <Wire.h>
-#include <esp_system.h>   // esp_reset_reason (GT911 wake pulse gate)
 #include <driver/gpio.h>  // gpio_hold_en (the touch INT pad through a standby)
 #include "TouchDrvGT911.hpp"
 
@@ -156,7 +155,7 @@ void input_dev_wake_pin_restore(void) {
 // switching, as power_tdeck.cpp holds BOARD_POWERON (GPIO16 is an RTC pad):
 // a HIGH on INT for more than 5 ms wakes the controller. The wake releases
 // the hold and sends that pulse (TouchDrvGT911::wakeup: HIGH for 8 ms, then
-// the pin an input again), the one input_dev_init sends after a power-off.
+// the pin an input again), the one input_dev_init sends at every boot.
 void input_dev_standby(bool asleep) {
   if (asleep) {
     touch.sleep();
@@ -171,23 +170,30 @@ void input_dev_shutdown_prepare(void) {
   input_dev_kbd_backlight(0);
   // GT911 sleep: the driver drives INT low, then command 0x05. Only a >5ms
   // INT high pulse wakes it (I2C is dead in sleep) — input_dev_init sends
-  // that pulse on deep-sleep-wake boots. INT low also disarms the board's
+  // that pulse at every boot. INT low also disarms the board's
   // TP_EN touch-power latch (see power_tdeck.cpp).
   touch.sleep();
 }
 
 void input_dev_init(uint8_t kbd_backlight_boot) {
-  if (esp_reset_reason() == ESP_RST_DEEPSLEEP) {
-    // Waking from power-off: the shutdown path put the GT911 to sleep, and
-    // in that state its I2C is dead — begin() below would fail and hang the
-    // probe loop. It wakes only on a >5ms HIGH pulse on INT. Cold boots must
-    // skip this: an active GT911 drives INT itself (contention).
-    pinMode(BOARD_TOUCH_INT, OUTPUT);
-    digitalWrite(BOARD_TOUCH_INT, HIGH);
-    delay(8);
-    pinMode(BOARD_TOUCH_INT, INPUT);
-    delay(10);
-  }
+  // The GT911 is woken at every boot. Power-off and standby put it to sleep
+  // (input_dev_shutdown_prepare, input_dev_standby), and asleep its I2C
+  // answers nothing: begin() below would fail and the probe loop would wait
+  // forever. It sits on VDD3V3, which stays up while USB or the battery
+  // does, so it stays asleep through every restart, and the reset reason
+  // does not say whether it is: a restart in the middle of a standby skips
+  // the standby's own wake. Standby also holds INT LOW, and a hold stays
+  // through every reset that keeps the RTC domain: it is released first.
+  // The wake is a HIGH on INT for more than 5 ms. An awake GT911 drives INT
+  // LOW only while it reports a touch, so the pulse meets its drive only if
+  // the screen is touched during these 8 ms; it takes its I2C address from
+  // INT at its own power-up, long before this runs.
+  gpio_hold_dis((gpio_num_t)BOARD_TOUCH_INT);
+  pinMode(BOARD_TOUCH_INT, OUTPUT);
+  digitalWrite(BOARD_TOUCH_INT, HIGH);
+  delay(8);
+  pinMode(BOARD_TOUCH_INT, INPUT);
+  delay(10);
 
   // Set touch int input
   pinMode(BOARD_TOUCH_INT, INPUT);
