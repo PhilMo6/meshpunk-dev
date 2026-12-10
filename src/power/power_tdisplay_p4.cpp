@@ -26,6 +26,7 @@
 #include "../boards/board_pins.h"          // PIN_BOOT_BTN
 #include "../boards/tdisplay_p4_board.h"
 #include "../meshpunk_sync.h"   // SLog
+#include "esp32-hal-hosted.h"   // hostedIsInitialized
 
 #define BQ27220_ADDR          0x55
 #define BQ27220_CMD_VOLTAGE   0x08   // Voltage(): mV, 16-bit little-endian
@@ -40,6 +41,8 @@ static bool gauge_read_u16(uint8_t cmd, uint16_t* out) {
   *out = (uint16_t)(b[0] | (b[1] << 8));
   return true;
 }
+
+static bool s_c6_held = false;       // this standby drove the C6's enable line low
 
 void power_dev_init(void) {
   if (!tdp4_board_init()) {
@@ -118,6 +121,9 @@ void power_dev_shutdown(void) {
 // between. Heard on the AMOLED unit: with audio power left on, the speaker
 // clicked at random through a standby and hissed; switched off it is
 // silent, and it clicks once as the power returns.
+// The C6 is held in reset (its enable line, IO14, low) for a standby that
+// shut its link down. Measured at the battery with MeshCore receiving,
+// keyboard attached: 72 mA asleep with the C6 running, 47 mA with it held.
 
 void power_dev_standby_enter(void) {
   gpio_config_t io = {};
@@ -133,6 +139,17 @@ void power_dev_standby_enter(void) {
   tdp4_exp_set(TDP4_IO_TOUCH_INT, false);
   tdp4_exp_dir(TDP4_IO_TOUCH_INT, false);
   tdp4_exp_set(TDP4_IO_AUDIO_EN, false);
+  // The C6 (WiFi and Bluetooth) in reset for the standby when the link to
+  // it is shut down: standby_run() stopped the WiFi and Bluetooth slots
+  // before this hook, and Arduino shuts the link down with the second of
+  // them. A link still up means the C6 is in use: it keeps running.
+  s_c6_held = false;
+  if (hostedIsInitialized()) {
+    SLog.println("[P4] standby: C6 left running (its link is up)");
+  } else {
+    s_c6_held = tdp4_exp_set(TDP4_IO_C6_EN, false);
+    if (!s_c6_held) SLog.println("[P4] FAIL: expander write (C6 enable low)");
+  }
 }
 
 // The touch controller comes back in its power-on order: INT an input
@@ -141,7 +158,15 @@ void power_dev_standby_enter(void) {
 // after standby_run() returns. The release is counted
 // (tdp4_touch_reset_release): on the TFT that first poll initialises the
 // controller again (input_tdisplay_p4.cpp). Audio power comes back first.
+// A C6 this standby held in reset runs again: standby_run() starts the
+// WiFi and Bluetooth slots after this hook, and the host library pulses
+// the same line at every start of its link (c6_reset_level,
+// tdisplay_p4_board.cpp).
 void power_dev_standby_exit(void) {
+  if (s_c6_held) {
+    tdp4_exp_set(TDP4_IO_C6_EN, true);
+    s_c6_held = false;
+  }
   tdp4_exp_set(TDP4_IO_AUDIO_EN, true);
   tdp4_exp_dir(TDP4_IO_TOUCH_INT, true);
   tdp4_exp_set(TDP4_IO_TOUCH_INT, true);   // output latch back to the base state
