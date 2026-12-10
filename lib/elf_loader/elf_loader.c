@@ -8,10 +8,12 @@
 #include <sdkconfig.h>
 #include <esp_heap_caps.h>
 #include <esp_idf_version.h>
-#if defined(CONFIG_IDF_TARGET_ESP32P4)
-#include <esp_cache.h>       // esp_cache_msync: loaded code reaches the fetch path
+#include <esp_cache.h>         // esp_cache_msync: loaded code reaches memory and the fetch path
 #include <esp_err.h>
-#include <hal/cache_hal.h>   // cache level and line size of an address range
+#include <esp_memory_utils.h>  // esp_ptr_external_ram
+#include <hal/cache_hal.h>     // cache line sizes
+#if !defined(CONFIG_IDF_TARGET_ESP32S3) && !defined(CONFIG_IDF_TARGET_ESP32P4)
+#error "elf_loader's cache sync (code_sync) covers the ESP32-S3 and the ESP32-P4 only: add this chip's cache rules there"
 #endif
 
 // ---------------------------------------------------------------------------
@@ -255,63 +257,76 @@ static void* elf_alloc(size_t size, bool executable) {
     return p;
 }
 
-#if defined(CONFIG_IDF_TARGET_ESP32P4)
-// The longest cache line of the caches a loaded image passes through: the L1
-// instruction and data caches and L2 (hal/esp32p4/include/hal/cache_ll.h).
-static uint32_t p4_code_line(void) {
+// The longest cache line of the caches a loaded image passes through: on the
+// ESP32-S3 the instruction and data caches in front of external memory
+// (level 1 = CACHE_LL_LEVEL_EXT_MEM, hal/esp32s3/include/hal/cache_ll.h); on
+// the ESP32-P4 the L1 instruction and data caches and L2
+// (hal/esp32p4/include/hal/cache_ll.h).
+static uint32_t code_line(void) {
     uint32_t line = cache_hal_get_cache_line_size(1, CACHE_TYPE_INSTRUCTION);
     const uint32_t l1d = cache_hal_get_cache_line_size(1, CACHE_TYPE_DATA);
-    const uint32_t l2  = cache_hal_get_cache_line_size(2, CACHE_TYPE_DATA);
     if (l1d > line) line = l1d;
-    if (l2 > line)  line = l2;
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+    const uint32_t l2 = cache_hal_get_cache_line_size(2, CACHE_TYPE_DATA);
+    if (l2 > line) line = l2;
+#endif
     return line;
 }
 
 // n rounded up to whole cache lines.
-static uint32_t p4_line_up(uint32_t n) {
-    const uint32_t line = p4_code_line();
+static uint32_t line_up(uint32_t n) {
+    const uint32_t line = code_line();
     return (n + line - 1) & ~(line - 1);
 }
 
-// Make an image written through the data path fetchable as code: write its
-// data-cache lines back to memory, then drop the cached copies of the range,
-// so the next fetch reads the new code. esp_cache_msync's invalidation drops
-// every cache type of the range, written back or not
-// (cache_hal_invalidate_addr with CACHE_TYPE_ALL: the L1 instruction caches,
-// the L1 data cache and L2), and so takes whole cache lines only
-// (esp_mm/esp_cache_msync.c). addr and size are whole lines that hold
-// nothing but the image (image_block_size, image_start): no line carries
-// another block's data.
-static esp_err_t p4_code_sync(void* addr, size_t size) {
+// Make an image written through the data path the code the CPU fetches:
+// write its data-cache lines back to memory, then drop the cached copies of
+// the range on the fetch path, so the next fetch reads the new code and not
+// a module that ran from these addresses before. addr and size are whole
+// lines that hold nothing but the image (image_block_size, image_start): no
+// line carries another block's data.
+// - ESP32-S3: the write-back covers these lines only, through
+//   esp_cache_msync (IDF's errata-patched Cache_WriteBack_Addr,
+//   esp_rom/patches/esp_rom_cache_esp32s2_esp32s3.c). Erratum CACHE-126:
+//   while a write-back runs, the other core's access to a line being written
+//   back can read wrong data or lose its write. A write-back of the whole
+//   cache (the ROM's Cache_WriteBack_All, which IDF leaves unpatched) runs
+//   over every line the other core uses. The instruction cache is a cache
+//   of its own, keyed by the instruction-bus address (PSRAM_D2I_OFFSET above
+//   the data address): the invalidation takes that alias, and
+//   Cache_Invalidate_Addr acts on the cache whose address room holds it.
+//   Internal SRAM is behind neither cache: an image there needs neither step.
+// - ESP32-P4: instruction fetches go through the same L1/L2 hierarchy the
+//   data path wrote. esp_cache_msync's invalidation drops every cache type of
+//   the range, written back or not (cache_hal_invalidate_addr with
+//   CACHE_TYPE_ALL: the L1 instruction caches, the L1 data cache and L2), and
+//   so takes whole cache lines only (esp_mm/esp_cache_msync.c).
+static esp_err_t code_sync(void* addr, size_t size) {
+#if defined(CONFIG_IDF_TARGET_ESP32S3)
+    if (!esp_ptr_external_ram(addr)) return ESP_OK;
+    void* fetch = (void*)psram_data_to_inst((uint32_t)addr);
+#else
+    void* fetch = addr;
+#endif
     esp_err_t err = esp_cache_msync(addr, size,
                                     ESP_CACHE_MSYNC_FLAG_DIR_C2M |
                                     ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
     if (err != ESP_OK) return err;
-    return esp_cache_msync(addr, size,
+    return esp_cache_msync(fetch, size,
                            ESP_CACHE_MSYNC_FLAG_DIR_M2C |
                            ESP_CACHE_MSYNC_FLAG_TYPE_INST);
 }
-#endif
 
 // The block a module's segments are loaded into, for segments that span
-// `span` bytes, and where the image starts in it. On the ESP32-P4 the image
-// occupies whole cache lines of its own (p4_code_sync says why): the block
-// is the span rounded up to whole lines plus the room to start on a line
-// boundary. Elsewhere the block is the span and the image starts with it.
+// `span` bytes, and where the image starts in it: the image occupies whole
+// cache lines of its own (code_sync says why), so the block is the span
+// rounded up to whole lines plus the room to start on a line boundary.
 static uint32_t image_block_size(uint32_t span) {
-#if defined(CONFIG_IDF_TARGET_ESP32P4)
-    return p4_line_up(span) + p4_code_line() - 1;
-#else
-    return span;
-#endif
+    return line_up(span) + code_line() - 1;
 }
 
 static void* image_start(void* block) {
-#if defined(CONFIG_IDF_TARGET_ESP32P4)
-    return (void*)p4_line_up((uint32_t)block);
-#else
-    return block;
-#endif
+    return (void*)line_up((uint32_t)block);
 }
 
 // Forward declaration — defined after module struct
@@ -517,6 +532,56 @@ static int process_rela_section(elf_module_t* mod, void* load_base,
                       type, rela[i].r_offset);
                 return -1;
         }
+    }
+    return 0;
+}
+
+// Parse a module's DYNAMIC segment: point the module at its dynamic symbol
+// and string tables, then apply its relocations (DT_RELA, then DT_JMPREL).
+// -1 when a relocation fails (the reason is logged).
+static int apply_dynamic(elf_module_t* mod, void* load_base,
+                         Elf32_Addr vaddr_lo, const Elf32_Dyn* dynamic) {
+    Elf32_Addr  dt_symtab    = 0;
+    Elf32_Addr  dt_strtab    = 0;
+    Elf32_Addr  dt_rela      = 0;
+    Elf32_Word  dt_relasz    = 0;
+    Elf32_Word  dt_relaent   = sizeof(Elf32_Rela);
+    Elf32_Addr  dt_jmprel    = 0;
+    Elf32_Word  dt_pltrelsz  = 0;
+
+    for (const Elf32_Dyn* d = dynamic; d->d_tag != DT_NULL; d++) {
+        switch (d->d_tag) {
+            case DT_SYMTAB:    dt_symtab   = d->d_un.d_ptr; break;
+            case DT_STRTAB:    dt_strtab   = d->d_un.d_ptr; break;
+            case DT_RELA:      dt_rela     = d->d_un.d_ptr; break;
+            case DT_RELASZ:    dt_relasz   = d->d_un.d_val; break;
+            case DT_RELAENT:   dt_relaent  = d->d_un.d_val; break;
+            case DT_JMPREL:    dt_jmprel   = d->d_un.d_ptr; break;
+            case DT_PLTRELSZ:  dt_pltrelsz = d->d_un.d_val; break;
+        }
+    }
+
+    // Set up dynamic symbol table pointers (they point into the loaded segment)
+    if (dt_symtab) {
+        mod->dynsym = (Elf32_Sym*)((uint8_t*)load_base + (dt_symtab - vaddr_lo));
+    }
+    if (dt_strtab) {
+        mod->dynstr = (const char*)((uint8_t*)load_base + (dt_strtab - vaddr_lo));
+
+        // Estimate dynsym count from strtab offset (symtab ends where strtab begins)
+        if (dt_symtab && dt_strtab > dt_symtab) {
+            mod->dynsym_count = (dt_strtab - dt_symtab) / sizeof(Elf32_Sym);
+        }
+    }
+
+    // Process relocations
+    if (process_rela_section(mod, load_base, vaddr_lo,
+                             dt_rela, dt_relasz, dt_relaent) != 0) {
+        return -1;
+    }
+    if (process_rela_section(mod, load_base, vaddr_lo,
+                             dt_jmprel, dt_pltrelsz, dt_relaent) != 0) {
+        return -1;
     }
     return 0;
 }
@@ -768,54 +833,11 @@ elf_module_t* elf_load_ex(const void* data, size_t size,
         }
     }
 
+    // An image without one needs no relocation; it still takes the hot
+    // section copy and the cache sync below.
     if (!dynamic) {
         LOG_I("no DYNAMIC segment — no relocations needed");
-        mod->entry = remap_if_text(mod, ehdr->e_entry + mod->base);
-        return mod;
-    }
-
-    // Parse DYNAMIC entries
-    Elf32_Addr  dt_symtab    = 0;
-    Elf32_Addr  dt_strtab    = 0;
-    Elf32_Addr  dt_rela      = 0;
-    Elf32_Word  dt_relasz    = 0;
-    Elf32_Word  dt_relaent   = sizeof(Elf32_Rela);
-    Elf32_Addr  dt_jmprel    = 0;
-    Elf32_Word  dt_pltrelsz  = 0;
-
-    for (const Elf32_Dyn* d = dynamic; d->d_tag != DT_NULL; d++) {
-        switch (d->d_tag) {
-            case DT_SYMTAB:    dt_symtab   = d->d_un.d_ptr; break;
-            case DT_STRTAB:    dt_strtab   = d->d_un.d_ptr; break;
-            case DT_RELA:      dt_rela     = d->d_un.d_ptr; break;
-            case DT_RELASZ:    dt_relasz   = d->d_un.d_val; break;
-            case DT_RELAENT:   dt_relaent  = d->d_un.d_val; break;
-            case DT_JMPREL:    dt_jmprel   = d->d_un.d_ptr; break;
-            case DT_PLTRELSZ:  dt_pltrelsz = d->d_un.d_val; break;
-        }
-    }
-
-    // Set up dynamic symbol table pointers (they point into the loaded segment)
-    if (dt_symtab) {
-        mod->dynsym = (Elf32_Sym*)((uint8_t*)load_base + (dt_symtab - vaddr_lo));
-    }
-    if (dt_strtab) {
-        mod->dynstr = (const char*)((uint8_t*)load_base + (dt_strtab - vaddr_lo));
-
-        // Estimate dynsym count from strtab offset (symtab ends where strtab begins)
-        if (dt_symtab && dt_strtab > dt_symtab) {
-            mod->dynsym_count = (dt_strtab - dt_symtab) / sizeof(Elf32_Sym);
-        }
-    }
-
-    // Process relocations
-    if (process_rela_section(mod, load_base, vaddr_lo,
-                             dt_rela, dt_relasz, dt_relaent) != 0) {
-        elf_unload(mod);
-        return NULL;
-    }
-    if (process_rela_section(mod, load_base, vaddr_lo,
-                             dt_jmprel, dt_pltrelsz, dt_relaent) != 0) {
+    } else if (apply_dynamic(mod, load_base, vaddr_lo, dynamic) != 0) {
         elf_unload(mod);
         return NULL;
     }
@@ -843,30 +865,22 @@ elf_module_t* elf_load_ex(const void* data, size_t size,
         }
     }
 
-    // Flush data cache so instruction cache sees the new code.
-    // On ESP32-S3 with PSRAM, this is critical for code execution.
-#if defined(CONFIG_IDF_TARGET_ESP32S3)
-    extern void Cache_WriteBack_All(void);
-    Cache_WriteBack_All();
-#elif defined(CONFIG_IDF_TARGET_ESP32P4)
-    // The P4 fetches code through the same L1/L2 cache hierarchy the data
-    // path wrote. p4_code_sync writes the image's cache lines back and then
-    // drops their cached copies, so the first fetch reads the new code;
-    // fence.i then orders this hart's own instruction stream behind the
-    // writes (RISC-V Zifencei). A failed sync fails the load. The hot
-    // section stays in the image on RISC-V, so there is no second range.
+    // The image becomes the code the CPU fetches through code_sync; a failed
+    // sync fails the load. On RISC-V, fence.i then orders this hart's own
+    // instruction stream behind the writes (RISC-V Zifencei). The hot section
+    // stays in the image on RISC-V, so there is no second range; on the
+    // ESP32-S3 it is a copy in internal SRAM, which is behind no cache.
     {
-        esp_err_t err = p4_code_sync(load_base, p4_line_up(total_size));
+        esp_err_t err = code_sync(load_base, line_up(total_size));
         if (err != ESP_OK) {
             LOG_E("cache sync of the loaded code failed: %s", esp_err_to_name(err));
             elf_unload(mod);
             return NULL;
         }
+#if defined(__riscv)
         __asm__ volatile("fence.i" ::: "memory");
-    }
-#elif defined(__riscv)
-#error "RISC-V target: add this chip's cache writeback/invalidate here (IDF esp_cache_msync) so code written via the data path becomes fetchable — do not build without it"
 #endif
+    }
 
     mod->entry = remap_if_text(mod, ehdr->e_entry + mod->base);
     LOG_I("entry point: %p (data-side was %p)",
