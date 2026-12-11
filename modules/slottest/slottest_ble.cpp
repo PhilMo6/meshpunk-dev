@@ -14,6 +14,7 @@
 
 #include "ble_proto_abi.h"
 #include "slottest.h"
+#include "../../src/hid/hid_rdesc.h"   // the shared report map parser (bench: "rdesc")
 
 static const BleHostApi* H = nullptr;
 static bool     s_started = false;   // start() returned true
@@ -44,6 +45,9 @@ static uint32_t s_dl_n = 0, s_dl_max = 0, s_dl_sum = 0, s_dl_over10 = 0;
 static BleGattEntry s_table[BLE_GATT_ENTRIES];
 static uint8_t      s_value[BLE_GATT_VALUE_MAX];
 static BleBond      s_bonds[16];
+#define HID_KBD_SLOTS_BENCH 32
+static HidRdesc     s_rd;              // "rdesc" / "kbd_keys": the last map parsed
+static uint8_t      s_map[HID_RDESC_BYTES_MAX];
 
 // The address as written out: addr[5] first (addr[0] is the least
 // significant byte, ble_proto_abi.h). out: 18 bytes.
@@ -379,6 +383,70 @@ static int st_lua(void* Lv) {
     if (strcmp(cmd, "in_active") == 0) {
         lua_pushboolean(L, H->input->module_active() ? 1 : 0);
         return 1;
+    }
+
+    // ── The shared report map parser (src/hid/hid_rdesc.h) ──
+    if (strcmp(cmd, "rdesc") == 0) {
+        // "rdesc", hex: the map parsed; { fields = { {kind, rep, off, size,
+        // id, count, umin, lmin, lmax, app, rel}, ... }, out = { {id, bits},
+        // ... }, repid } or nil and the parser's reason.
+        const int n = st_hex_arg(L, 2, s_map, HID_RDESC_BYTES_MAX);
+        const char* err = nullptr;
+        if (!hid_rdesc_parse(&s_rd, s_map, (uint16_t)n, &err)) return st_fail(L, err ? err : "parse failed");
+        lua_createtable(L, 0, 3);
+        lua_createtable(L, s_rd.nfields, 0);
+        for (int i = 0; i < s_rd.nfields; i++) {
+            const HidField* f = &s_rd.fields[i];
+            lua_createtable(L, 0, 11);
+            st_set_int(L, "kind", f->kind);
+            st_set_int(L, "rep", f->rep_id);
+            st_set_int(L, "off", f->bit_off);
+            st_set_int(L, "size", f->bit_size);
+            st_set_int(L, "id", f->id);
+            st_set_int(L, "count", f->count);
+            st_set_int(L, "umin", f->umin);
+            st_set_int(L, "lmin", (lua_Integer)f->lmin);
+            st_set_int(L, "lmax", (lua_Integer)f->lmax);
+            st_set_int(L, "app", f->app);
+            st_set_bool(L, "rel", (f->flags & HID_FLD_REL) != 0);
+            lua_rawseti(L, -2, i + 1);
+        }
+        lua_setfield(L, -2, "fields");
+        lua_createtable(L, s_rd.nout, 0);
+        for (int i = 0; i < s_rd.nout; i++) {
+            lua_createtable(L, 0, 2);
+            st_set_int(L, "id", s_rd.out_id[i]);
+            st_set_int(L, "bits", s_rd.out_bits[i]);
+            lua_rawseti(L, -2, i + 1);
+        }
+        lua_setfield(L, -2, "out");
+        st_set_bool(L, "repid", s_rd.has_repid);
+        return 1;
+    }
+    if (strcmp(cmd, "kbd_keys") == 0) {
+        // "kbd_keys", rep_id, hex payload: through the last parsed map ->
+        // mods, { usage, ... } (or -1 and nothing: no keyboard field).
+        const lua_Integer id = st_int_arg(L, 2, true, 0, 0, 255, "kbd_keys: rep_id");
+        const int n = st_hex_arg(L, 3, s_value, BLE_GATT_VALUE_MAX);
+        uint8_t mods = 0, keys[HID_KBD_SLOTS_BENCH];
+        const int k = hid_rdesc_kbd_keys(&s_rd, (uint8_t)id, s_value, (uint32_t)n, &mods, keys,
+                                         HID_KBD_SLOTS_BENCH);
+        lua_pushinteger(L, k < 0 ? -1 : mods);
+        lua_createtable(L, k > 0 ? k : 0, 0);
+        for (int i = 0; i < k; i++) { lua_pushinteger(L, keys[i]); lua_rawseti(L, -2, i + 1); }
+        return 2;
+    }
+    if (strcmp(cmd, "led_report") == 0) {
+        // "led_report", leds: the LED output report through the last parsed
+        // map -> rep_id, hex payload (or 0, "" when it has none).
+        const lua_Integer leds = st_int_arg(L, 2, true, 0, 0, 31, "led_report: leds");
+        uint8_t id = 0, out[16];
+        const int n = hid_rdesc_led_report(&s_rd, (uint8_t)leds, &id, out, (int)sizeof(out));
+        char hex[2 * sizeof(out) + 1];
+        st_hex(out, n, hex);
+        lua_pushinteger(L, id);
+        lua_pushstring(L, hex);
+        return 2;
     }
 
     // ── Events, as loop() took them ──

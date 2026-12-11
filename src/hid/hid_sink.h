@@ -1,10 +1,12 @@
 // src/hid/hid_sink.h — where the shared HID interpreters (hid_pad.h,
-// hid_mouse.h) send what they decode. The transport fills one HidSink per
-// device; the USB gamepad and mouse driver modules fill it with their
-// UsbHostApi calls and pass ctx 0.
+// hid_mouse.h, hid_kbd.h) send what they decode. The transport fills one
+// HidSink per device; the USB drivers fill it with their UsbHostApi calls
+// and pass ctx 0.
 //
-// Header-only, plain C++, no platform headers. No firmware file includes it:
-// only the driver modules that use the interpreters do.
+// Header-only, plain C++, no platform headers. Members are only ever
+// appended: the drivers fill the struct positionally, and a member a driver
+// leaves out is NULL (an interpreter it does not use may need it).
+// hid_kbd.h needs kbd_nav and mods; hid_pad.h and hid_mouse.h do not.
 
 #pragma once
 
@@ -37,4 +39,12 @@ struct HidSink {
 
     // A line for the transport's log, printf-style.
     void (*log)(const char* fmt, ...);
+
+    // A keyboard's arrow steps for the UI (in a text field they move its
+    // text cursor, elsewhere the focus).
+    void (*kbd_nav)(void* ctx, int up, int down, int left, int right);
+
+    // A keyboard's modifier levels held now: bit 0 Shift, 1 Ctrl, 2 Alt,
+    // 3 Sym.
+    void (*mods)(void* ctx, uint32_t levels);
 };

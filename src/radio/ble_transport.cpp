@@ -312,12 +312,17 @@ bool ble_transport_scan_start(bool active, uint16_t interval_ms, uint16_t window
                     (unsigned)interval_ms, (unsigned)window_ms);
         return false;
     }
-    // The address an active scan's requests carry: the random static address
-    // when the host has one (BLEDevice's sync makes one,
-    // ble_hs_util_ensure_addr(1)), else the public one (ble_hs_id_infer_auto
-    // without privacy).
+    // The address the scan runs with (an active scan's requests carry it):
+    // while the central is open, the board's public address, the one it
+    // connects and bonds with: a bonded device that reconnects by directed
+    // advertising aims it at that address, and the controller reports a
+    // directed advertisement only to the address it is aimed at. For the
+    // scan alone, the random static address when the host has one
+    // (BLEDevice's sync makes one, ble_hs_util_ensure_addr(1)), else the
+    // public one (ble_hs_id_infer_auto without privacy).
     uint8_t own = BLE_OWN_ADDR_PUBLIC;
-    int rc = ble_hs_id_infer_auto(0, &own);
+    int rc = 0;
+    if (!s_cen_open) rc = ble_hs_id_infer_auto(0, &own);
     if (rc != 0) {
         SLog.printf("[BLEPROTO] scan start refused: no own address: rc=%d\n", rc);
         return false;

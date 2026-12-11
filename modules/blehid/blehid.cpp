@@ -1,0 +1,1072 @@
+// blehid.cpp — Bluetooth Input: Bluetooth LE keyboards, mice and gamepads
+// on the BLE slot (BLE protocol ABI 3), blehid.bleproto[.rv32].elf.
+//
+// The protocol owns the central (ble_proto_abi.h) and runs its loop() on
+// the slot's own task. Each device is a link: paired once (the app's
+// pairing page: _blehid_scan, _blehid_pair), then reconnected whenever it
+// comes back (a passive scan while a paired device is away). Its HID
+// services' report maps are parsed by the shared src/hid/ code, and its
+// reports go through the shared interpreters (hid_kbd.h, hid_mouse.h,
+// hid_pad.h) to the slot's input sockets (ProtoInput), the input path the
+// USB drivers feed. The module's paired devices are the bonds bond_list
+// reports with owner "blehid"; it writes no file. Its gamepad mapping is
+// `conf` in its data folder (the USB gamepad driver's format), written by
+// the Gamepad app.
+//
+// Plan: plan_2026-12-09_ble_input_protocol_v2.md, section 6.5.
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <string.h>
+#include <stdio.h>
+
+#include "ble_proto_abi.h"
+#include "../../src/hid/hid_kbd.h"
+#include "../../src/hid/hid_mouse.h"
+#include "../../src/hid/hid_pad.h"
+
+extern "C" {
+#include <lua.h>
+#include <lauxlib.h>
+}
+
+#define BH_ID   "blehid"
+#define BH_NAME "Bluetooth Input"
+
+#define BH_DEV_MAX   BLE_LINKS_MAX   // devices held at once
+#define BH_UNITS     2               // HID services of one device
+#define BH_REPORTS   12              // Report characteristics of one device
+#define BH_OPS       24              // queued GATT reads / writes of one device
+#define BH_FOUND     16              // advertisers the pairing scan lists
+#define BH_FEED      64              // gamepad events kept for the app
+#define BH_CONF_MAX  2048
+#define BH_EV_BATCH  16
+
+// Kinds a device offers.
+#define BH_KBD   1
+#define BH_MOUSE 2
+#define BH_PAD   4
+
+// Device states (_blehid_devices state names: kStateName).
+enum {
+    BH_FREE = 0,     // the slot holds no device
+    BH_AWAY,         // paired, not connected
+    BH_CONNECTING,   // link_connect runs
+    BH_SECURING,     // link_secure: pairing or encryption with the stored key
+    BH_DISCOVERING,  // gatt_discover
+    BH_READING,      // the read queue
+    BH_CONFIG,       // the write queue
+    BH_READY,        // reports flow
+    BH_FAILED,       // the last attempt failed (reason); the link is gone
+};
+static const char* const kStateName[] = {
+    "free", "away", "connecting", "securing", "discovering",
+    "reading", "config", "ready", "failed",
+};
+
+// One queued GATT operation.
+enum { OP_READ_NAME = 1, OP_READ_PNP, OP_READ_MAP, OP_READ_REF, OP_WRITE_CCCD };
+struct BhOp {
+    uint8_t  kind;
+    uint8_t  idx;        // OP_READ_MAP: unit; OP_READ_REF, OP_WRITE_CCCD: report
+    uint16_t handle;
+};
+
+struct BhReport {
+    uint16_t handle;     // the Report characteristic's value handle
+    uint16_t ref;        // its Report Reference descriptor (0 = none)
+    uint16_t cccd;       // its Client Characteristic Configuration (0 = none)
+    uint8_t  props;
+    uint8_t  unit;
+    uint8_t  id;         // from the Report Reference
+    uint8_t  type;       // 1 input, 2 output, 3 feature (Report Reference)
+};
+
+// A HID service. Its report map is parsed as it is read (from the read
+// buffer); only the field table is kept.
+struct BhUnit {
+    uint16_t svc_start, svc_end;
+    uint16_t map_handle;
+    uint16_t proto_mode;      // Protocol Mode value handle (0 = none)
+    uint16_t map_len;         // bytes the map had (0 = not read)
+    HidRdesc rd;
+    bool     parsed;
+};
+
+struct BhDev {
+    uint8_t  state;
+    uint8_t  addr[6];         // identity address (as bonded)
+    uint8_t  addr_type;
+    int8_t   link;            // -1 when none
+    bool     pairing;         // a new pairing (not a reconnect)
+    char     name[33];
+    char     reason[48];
+    uint32_t passkey;         // 0 = none shown
+    uint16_t vid, pid;
+    uint8_t  kinds;
+    uint32_t t_seen;          // ms: the advertisement that started this connection
+    uint32_t t_ready;         // ms: READY (t_ready - t_seen = reconnect time)
+    BhUnit   units[BH_UNITS];
+    int      nunits;
+    BhReport reports[BH_REPORTS];
+    int      nrep;
+    BhOp     ops[BH_OPS];
+    int      nops, op;        // queued, done
+    // Interpreters (one of each kind at most).
+    int8_t   kbd_unit, mouse_unit, pad_unit;
+    HidKbd   kbd;
+    HidMouse mouse;
+    HidPad   pad;
+    HidSink  sink;
+    // What this device holds now (merged into the slot's one source).
+    bool     held[128];
+    uint8_t  mods;
+    uint32_t buttons;
+};
+
+static const BleHostApi* H = nullptr;
+// The device table and the GATT scratch table come from the protocol pool
+// in start() (mem_alloc) and go back in stop(): the engine loads a module
+// while the protocol it replaces is still loaded, so what the module's
+// image holds must fit beside that one; at start() the old one is gone.
+static BhDev*   s_dev = nullptr;          // BH_DEV_MAX entries while started
+static bool     s_started = false;
+static bool     s_central = false;
+static bool     s_pair_scan = false;       // the app's pairing scan
+static bool     s_bg_scan = false;         // the reconnect scan
+static bool     s_connecting = false;      // a link_connect runs (one at a time)
+static int      s_max_devices = BH_DEV_MAX;
+static char     s_conf[BH_CONF_MAX];
+static bool     s_conf_ok = false;
+static char     s_dir[96];
+
+// Advertisers the pairing scan heard.
+struct BhFound {
+    uint8_t  addr[6];
+    uint8_t  type;
+    int8_t   rssi;
+    uint32_t ms;
+    char     name[33];
+};
+static BhFound s_found[BH_FOUND];
+static int     s_nfound = 0;
+
+// The gamepad event feed (_blehid_pad_read).
+static uint8_t  s_feed[BH_FEED][4];
+static int      s_feed_head = 0, s_feed_count = 0;
+static uint32_t s_feed_seq = 0;
+
+static BleEvent     s_ev[BH_EV_BATCH];
+static BleAdvReport s_adv[16];
+static BleGattEntry* s_tab = nullptr;     // BLE_GATT_ENTRIES while started
+static uint8_t      s_val[BLE_GATT_VALUE_MAX];
+static BleBond      s_bonds[16];
+
+// ── Small helpers ───────────────────────────────────────────────────────────
+
+static void addr_text(const uint8_t* a, char* out) {
+    static const char kDigits[] = "0123456789ABCDEF";
+    for (int i = 0; i < 6; i++) {
+        const uint8_t b = a[5 - i];
+        out[3 * i]     = kDigits[b >> 4];
+        out[3 * i + 1] = kDigits[b & 0x0F];
+        out[3 * i + 2] = (i < 5) ? ':' : '\0';
+    }
+}
+
+static int hexval(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool addr_parse(const char* t, uint8_t* out) {
+    if (!t || strlen(t) != 17) return false;
+    for (int i = 0; i < 6; i++) {
+        const int hi = hexval(t[3 * i]), lo = hexval(t[3 * i + 1]);
+        if (hi < 0 || lo < 0 || (i < 5 && t[3 * i + 2] != ':')) return false;
+        out[5 - i] = (uint8_t)(hi * 16 + lo);
+    }
+    return true;
+}
+
+static uint16_t uuid16(const BleGattEntry* e) {
+    return e->uuid_len == 2 ? (uint16_t)(e->uuid[0] | (e->uuid[1] << 8)) : 0;
+}
+
+static BhDev* dev_by_link(int link) {
+    if (link < 0) return nullptr;
+    for (int i = 0; i < BH_DEV_MAX; i++)
+        if (s_dev[i].state >= BH_CONNECTING && s_dev[i].state <= BH_READY && s_dev[i].link == link)
+            return &s_dev[i];
+    return nullptr;
+}
+
+static BhDev* dev_by_addr(const uint8_t* a) {
+    for (int i = 0; i < BH_DEV_MAX; i++)
+        if (s_dev[i].state != BH_FREE && memcmp(s_dev[i].addr, a, 6) == 0) return &s_dev[i];
+    return nullptr;
+}
+
+static BhDev* dev_free(void) {
+    int used = 0;
+    for (int i = 0; i < BH_DEV_MAX; i++) if (s_dev[i].state != BH_FREE) used++;
+    if (used >= s_max_devices) return nullptr;
+    for (int i = 0; i < BH_DEV_MAX; i++) if (s_dev[i].state == BH_FREE) return &s_dev[i];
+    return nullptr;
+}
+
+static const char* kinds_text(uint8_t k) {
+    switch (k) {
+    case BH_KBD:              return "keyboard";
+    case BH_MOUSE:            return "mouse";
+    case BH_PAD:              return "gamepad";
+    case BH_KBD | BH_MOUSE:   return "keyboard, mouse";
+    case BH_KBD | BH_PAD:     return "keyboard, gamepad";
+    case BH_MOUSE | BH_PAD:   return "mouse, gamepad";
+    case BH_KBD | BH_MOUSE | BH_PAD: return "keyboard, mouse, gamepad";
+    }
+    return "";
+}
+
+// ── The slot's one source: every device's input merged ──────────────────────
+
+static void merge_held(void) {
+    static bool all[128];
+    memset(all, 0, sizeof(all));
+    int n = 0;
+    for (int i = 0; i < BH_DEV_MAX; i++) {
+        if (s_dev[i].state != BH_READY) continue;
+        for (int c = 1; c < 128; c++)
+            if (s_dev[i].held[c] && !all[c]) { all[c] = true; n++; }
+    }
+    H->input->set_held(all, n);
+}
+
+static void merge_mods(void) {
+    uint32_t m = 0;
+    for (int i = 0; i < BH_DEV_MAX; i++)
+        if (s_dev[i].state == BH_READY) m |= s_dev[i].mods;
+    H->input->mods(m);
+}
+
+static uint32_t merged_buttons(void) {
+    uint32_t b = 0;
+    for (int i = 0; i < BH_DEV_MAX; i++)
+        if (s_dev[i].state == BH_READY) b |= s_dev[i].buttons;
+    return b;
+}
+
+// ── A device's sink (hid_sink.h): ctx = the device ──────────────────────────
+
+static void sk_key(void*, uint8_t code, bool pressed) { H->input->key(code, pressed); }
+// The device's held image is the one its interpreter set last. A device that
+// is both a keyboard and a gamepad holds the image of whichever reported
+// last (its two report kinds rarely overlap in time).
+static void sk_set_held(void* ctx, const bool held[128], int n) {
+    BhDev* d = (BhDev*)ctx;
+    (void)n;
+    memcpy(d->held, held, sizeof(d->held));
+    merge_held();
+}
+static void sk_nav(void*, int up, int down, int left, int right, int click) {
+    H->input->nav(up, down, left, right, click);
+}
+static void sk_kbd_nav(void*, int up, int down, int left, int right) {
+    H->input->kbd_nav(up, down, left, right);
+}
+static void sk_pointer(void* ctx, int dx, int dy, int wheel, uint32_t buttons) {
+    BhDev* d = (BhDev*)ctx;
+    d->buttons = buttons;
+    H->input->pointer(dx, dy, wheel, merged_buttons());
+}
+static void sk_mods(void* ctx, uint32_t levels) {
+    ((BhDev*)ctx)->mods = (uint8_t)levels;
+    merge_mods();
+}
+static bool sk_module_active(void*) { return H->input->module_active(); }
+static uint32_t sk_ticks(void*) { return H->host.millis32(); }
+static void sk_event(void*, const uint8_t* e, uint32_t n) {
+    if (n != 4) return;
+    if (s_feed_count == BH_FEED) s_feed_count--;
+    memcpy(s_feed[s_feed_head], e, 4);
+    s_feed_head = (s_feed_head + 1) % BH_FEED;
+    s_feed_count++;
+    s_feed_seq++;
+}
+
+static void dev_sink_init(BhDev* d) {
+    memset(&d->sink, 0, sizeof(d->sink));
+    d->sink.ctx           = d;
+    d->sink.key           = sk_key;
+    d->sink.set_held      = sk_set_held;
+    d->sink.nav           = sk_nav;
+    d->sink.pointer       = sk_pointer;
+    d->sink.module_active = sk_module_active;
+    d->sink.ticks_ms      = sk_ticks;
+    d->sink.event         = sk_event;
+    d->sink.log           = H->host.log;
+    d->sink.kbd_nav       = sk_kbd_nav;
+    d->sink.mods          = sk_mods;
+}
+
+// Everything the device holds is released (a disconnect, a stop).
+static void dev_release(BhDev* d) {
+    if (d->state != BH_READY) return;
+    if (d->kbd_unit >= 0)   hid_kbd_release_all(&d->kbd, &d->sink);
+    if (d->pad_unit >= 0)   hid_pad_all_up(&d->pad, &d->sink);
+    if (d->mouse_unit >= 0) hid_mouse_stop(&d->sink);
+    memset(d->held, 0, sizeof(d->held));
+    d->mods = 0;
+    d->buttons = 0;
+}
+
+// The slot becomes AWAY (paired) or FREE, its link gone.
+static void dev_drop(BhDev* d, uint8_t to) {
+    const uint8_t was = d->state;
+    dev_release(d);
+    d->state = to;   // released first: merge_* skip it from here
+    if (was == BH_READY) { merge_held(); merge_mods(); }
+    d->link = -1;
+    d->nops = d->op = 0;
+    if (to == BH_FREE) {
+        memset(d, 0, sizeof(*d));
+        d->link = -1;
+    }
+}
+
+static void dev_fail(BhDev* d, const char* why, int32_t status) {
+    snprintf(d->reason, sizeof(d->reason), "%s (%ld)", why, (long)status);
+    H->host.log("blehid: %s: %s", d->name[0] ? d->name : "device", d->reason);
+    const int link = d->link;
+    const bool paired = !d->pairing;
+    dev_drop(d, paired ? BH_AWAY : BH_FAILED);
+    if (link >= 0) H->link_disconnect(link);
+}
+
+// ── Connecting ──────────────────────────────────────────────────────────────
+
+static bool dev_connect(BhDev* d) {
+    if (s_connecting) return false;
+    const int link = H->link_connect(d->addr, d->addr_type, 10000);
+    // link_connect stops a running discovery (ble_proto_abi.h).
+    s_bg_scan = false;
+    if (link < 0) return false;
+    s_connecting = true;
+    d->link = (int8_t)link;
+    d->state = BH_CONNECTING;
+    d->reason[0] = '\0';
+    d->passkey = 0;
+    d->t_seen = H->host.millis32();
+    return true;
+}
+
+// The GATT table into units, reports and the read queue.
+static bool dev_layout(BhDev* d) {
+    const int n = H->gatt_table(d->link, s_tab, BLE_GATT_ENTRIES);
+    d->nunits = 0;
+    d->nrep = 0;
+    d->nops = d->op = 0;
+    uint16_t name_h = 0, pnp_h = 0;
+    for (int i = 0; i < n; i++) {
+        const BleGattEntry* e = &s_tab[i];
+        if (e->kind == BLE_GATT_SVC) {
+            if (uuid16(e) == 0x1812 && d->nunits < BH_UNITS) {
+                BhUnit* u = &d->units[d->nunits++];
+                memset(u, 0, sizeof(*u));
+                u->svc_start = e->handle;
+                u->svc_end = e->end_handle;
+            }
+            continue;
+        }
+        const BleGattEntry* ps = (e->kind == BLE_GATT_CHR) ? &s_tab[e->parent]
+                                                            : &s_tab[s_tab[e->parent].parent];
+        const uint16_t su = uuid16(ps);
+        int unit = -1;
+        for (int k = 0; k < d->nunits; k++)
+            if (d->units[k].svc_start == ps->handle) unit = k;
+        if (e->kind == BLE_GATT_CHR) {
+            const uint16_t cu = uuid16(e);
+            if (su == 0x1800 && cu == 0x2A00) name_h = e->handle;
+            else if (su == 0x180A && cu == 0x2A50) pnp_h = e->handle;
+            else if (unit >= 0 && cu == 0x2A4B) d->units[unit].map_handle = e->handle;
+            else if (unit >= 0 && cu == 0x2A4E) d->units[unit].proto_mode = e->handle;
+            else if (unit >= 0 && cu == 0x2A4D && d->nrep < BH_REPORTS) {
+                BhReport* r = &d->reports[d->nrep++];
+                memset(r, 0, sizeof(*r));
+                r->handle = e->handle;
+                r->props = e->props;
+                r->unit = (uint8_t)unit;
+            }
+        } else {   // descriptor of the characteristic at e->parent
+            const BleGattEntry* c = &s_tab[e->parent];
+            if (uuid16(c) != 0x2A4D) continue;
+            for (int k = 0; k < d->nrep; k++) {
+                if (d->reports[k].handle != c->handle) continue;
+                if (uuid16(e) == 0x2908) d->reports[k].ref = e->handle;
+                if (uuid16(e) == 0x2902) d->reports[k].cccd = e->handle;
+            }
+        }
+    }
+    if (d->nunits == 0) return false;
+    // The read queue: name, PnP ID, each unit's map, each report's reference.
+    if (name_h) d->ops[d->nops++] = { OP_READ_NAME, 0, name_h };
+    if (pnp_h)  d->ops[d->nops++] = { OP_READ_PNP, 0, pnp_h };
+    for (int k = 0; k < d->nunits && d->nops < BH_OPS; k++)
+        if (d->units[k].map_handle) d->ops[d->nops++] = { OP_READ_MAP, (uint8_t)k, d->units[k].map_handle };
+    for (int k = 0; k < d->nrep && d->nops < BH_OPS; k++)
+        if (d->reports[k].ref) d->ops[d->nops++] = { OP_READ_REF, (uint8_t)k, d->reports[k].ref };
+    return true;
+}
+
+// Report maps parsed, interpreters chosen, the write queue built. False:
+// not an input device (the reason is set).
+static bool dev_setup(BhDev* d) {
+    d->kinds = 0;
+    d->kbd_unit = d->mouse_unit = d->pad_unit = -1;
+    for (int k = 0; k < d->nunits; k++) {
+        BhUnit* u = &d->units[k];
+        if (!u->parsed) continue;   // logged when it was read
+        bool kbd = false, pad = false;
+        for (int i = 0; i < u->rd.nfields; i++) {
+            const HidField* f = &u->rd.fields[i];
+            if (f->kind == HID_FK_KMOD || f->kind == HID_FK_KARRAY || f->kind == HID_FK_KBITS) kbd = true;
+            if ((f->app == HID_APP_GAMEPAD || f->app == HID_APP_JOYSTICK) && f->kind <= HID_FK_AXIS) pad = true;
+        }
+        HidMouse m;
+        const char* why = nullptr;
+        const bool mouse = hid_mouse_use_rdesc(&m, &u->rd, &why);
+        if (kbd && d->kbd_unit < 0) { d->kbd_unit = (int8_t)k; d->kinds |= BH_KBD; }
+        if (mouse && d->mouse_unit < 0) { d->mouse_unit = (int8_t)k; d->kinds |= BH_MOUSE; d->mouse = m; }
+        if (pad && d->pad_unit < 0) {
+            d->pad_unit = (int8_t)k;
+            d->kinds |= BH_PAD;
+            hid_pad_begin(&d->pad);
+            d->pad.tab = u->rd;
+            hid_pad_fields_ready(&d->pad);
+            hid_pad_load_rules(&d->pad, s_conf_ok ? s_conf : nullptr, &d->sink, "blehid pad");
+        }
+    }
+    if (!d->kinds) {
+        snprintf(d->reason, sizeof(d->reason), "not an input device");
+        return false;
+    }
+    if (d->kbd_unit >= 0) { hid_kbd_init(&d->kbd); hid_kbd_start(&d->kbd); }
+    // Writes: Protocol Mode = report (without response), then notifications
+    // on for every input report (with response, one at a time).
+    for (int k = 0; k < d->nunits; k++)
+        if (d->units[k].proto_mode) {
+            const uint8_t one = 1;
+            H->gatt_write(d->link, d->units[k].proto_mode, &one, 1, false);
+        }
+    d->nops = d->op = 0;
+    for (int k = 0; k < d->nrep && d->nops < BH_OPS; k++) {
+        const BhReport* r = &d->reports[k];
+        // Characteristic properties: 0x10 Notify, 0x20 Indicate.
+        if (r->type == 1 && r->cccd && (r->props & 0x30))
+            d->ops[d->nops++] = { OP_WRITE_CCCD, (uint8_t)k, r->cccd };
+    }
+    return true;
+}
+
+// The next queued operation, or the next state when the queue is done.
+static void dev_next(BhDev* d) {
+    while (d->op < d->nops) {
+        const BhOp* o = &d->ops[d->op];
+        if (o->kind == OP_WRITE_CCCD) {
+            static const uint8_t on[2] = { 0x01, 0x00 };
+            if (H->gatt_write(d->link, o->handle, on, 2, true)) return;
+            d->op++;   // refused: logged by the firmware; the next one
+            continue;
+        }
+        if (H->gatt_read(d->link, o->handle)) return;
+        d->op++;
+    }
+    if (d->state == BH_READING) {
+        if (!dev_setup(d)) {
+            const int link = d->link;
+            H->host.log("blehid: %s: %s", d->name, d->reason);
+            if (d->pairing) H->bond_delete(d->addr, d->addr_type);
+            dev_drop(d, d->pairing ? BH_FAILED : BH_AWAY);
+            if (link >= 0) H->link_disconnect(link);
+            return;
+        }
+        d->state = BH_CONFIG;
+        dev_next(d);
+        return;
+    }
+    if (d->state == BH_CONFIG) {
+        d->state = BH_READY;
+        d->pairing = false;
+        d->t_ready = H->host.millis32();
+        char label[33];
+        snprintf(label, sizeof(label), "%.20s (%s)", d->name[0] ? d->name : "Device",
+                 kinds_text(d->kinds));
+        H->bond_label(d->addr, d->addr_type, label);
+        H->host.log("blehid: %s ready: %s, %lu ms from first contact", d->name,
+                    kinds_text(d->kinds), (unsigned long)(d->t_ready - d->t_seen));
+    }
+}
+
+// A read finished: its value into the device.
+static void dev_read_done(BhDev* d, int32_t status) {
+    if (d->op >= d->nops) return;
+    const BhOp* o = &d->ops[d->op];
+    const int n = H->gatt_value(d->link, s_val, BLE_GATT_VALUE_MAX);
+    if (status == 0) {
+        switch (o->kind) {
+        case OP_READ_NAME: {
+            const int k = n < 32 ? n : 32;
+            memcpy(d->name, s_val, (size_t)k);
+            d->name[k] = '\0';
+            break;
+        }
+        case OP_READ_PNP:
+            if (n >= 7) {
+                d->vid = (uint16_t)(s_val[1] | (s_val[2] << 8));
+                d->pid = (uint16_t)(s_val[3] | (s_val[4] << 8));
+            }
+            break;
+        case OP_READ_MAP: {
+            BhUnit* u = &d->units[o->idx];
+            u->map_len = (uint16_t)(n < HID_RDESC_BYTES_MAX ? n : HID_RDESC_BYTES_MAX);
+            const char* err = nullptr;
+            u->parsed = u->map_len > 0 && hid_rdesc_parse(&u->rd, s_val, u->map_len, &err);
+            if (!u->parsed)
+                H->host.log("blehid: %s: report map %d (%u bytes): %s", d->name[0] ? d->name : "device",
+                            (int)o->idx, (unsigned)u->map_len, err ? err : "empty");
+            break;
+        }
+        case OP_READ_REF:
+            if (n >= 2) {
+                d->reports[o->idx].id = s_val[0];
+                d->reports[o->idx].type = s_val[1];
+            }
+            break;
+        }
+    } else {
+        H->host.log("blehid: %s: read of handle %u failed (%ld)", d->name[0] ? d->name : "device",
+                    (unsigned)o->handle, (long)status);
+    }
+    d->op++;
+    dev_next(d);
+}
+
+// ── Reports ─────────────────────────────────────────────────────────────────
+
+static void dev_report(BhDev* d, uint16_t handle, const uint8_t* p, uint32_t n, uint32_t full) {
+    if (d->state != BH_READY) return;
+    const BhReport* r = nullptr;
+    for (int k = 0; k < d->nrep; k++) if (d->reports[k].handle == handle) r = &d->reports[k];
+    if (!r || r->type != 1) return;
+    if (full > n) H->host.log("blehid: %s: report of %lu bytes cut to %lu", d->name,
+                              (unsigned long)full, (unsigned long)n);
+    if (r->unit == d->kbd_unit) {
+        uint8_t mods = 0, keys[HID_KBD_KEYS];
+        const int k = hid_rdesc_kbd_keys(&d->units[r->unit].rd, r->id, p, n, &mods, keys, HID_KBD_KEYS);
+        if (k >= 0) hid_kbd_report(&d->kbd, mods, keys, k, &d->sink);
+    }
+    if (r->unit == d->mouse_unit && r->id == d->mouse.rep_id) {
+        // hid_mouse_report takes the USB form: the ID byte first when the
+        // device uses IDs.
+        uint8_t buf[BLE_EVENT_DATA + 1];
+        uint32_t len = n;
+        if (d->mouse.has_repid) {
+            buf[0] = r->id;
+            memcpy(buf + 1, p, n);
+            len = n + 1;
+        } else {
+            memcpy(buf, p, n);
+        }
+        hid_mouse_report(&d->mouse, buf, len, &d->sink);
+    }
+    if (r->unit == d->pad_unit) {
+        hid_pad_extract(&d->pad, r->id, p, n, &d->sink);
+        hid_pad_eval(&d->pad, &d->sink);
+    }
+}
+
+// Per pass for every ready device: repeats, and a keyboard's LED byte.
+static void dev_ticks(void) {
+    for (int i = 0; i < BH_DEV_MAX; i++) {
+        BhDev* d = &s_dev[i];
+        if (d->state != BH_READY) continue;
+        if (d->pad_unit >= 0) hid_pad_tick(&d->pad, &d->sink);
+        if (d->kbd_unit >= 0) {
+            hid_kbd_tick(&d->kbd, &d->sink);
+            uint8_t leds;
+            if (hid_kbd_led_take(&d->kbd, &leds)) {
+                uint8_t id = 0, out[8];
+                const int n = hid_rdesc_led_report(&d->units[d->kbd_unit].rd, leds, &id, out, 8);
+                for (int k = 0; n > 0 && k < d->nrep; k++) {
+                    const BhReport* r = &d->reports[k];
+                    if (r->unit == d->kbd_unit && r->type == 2 && r->id == id) {
+                        H->gatt_write(d->link, r->handle, out, n, false);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Events ──────────────────────────────────────────────────────────────────
+
+static void reload_bonds(void);
+
+static void on_event(const BleEvent* e) {
+    BhDev* d = dev_by_link(e->link);
+    switch (e->kind) {
+    case BLE_EV_CONNECT:
+        s_connecting = false;
+        if (!d) return;
+        if (e->status != 0) {
+            snprintf(d->reason, sizeof(d->reason), "did not connect (%ld)", (long)e->status);
+            dev_drop(d, d->pairing ? BH_FAILED : BH_AWAY);
+            return;
+        }
+        d->state = BH_SECURING;
+        if (!H->link_secure(d->link)) dev_fail(d, "security refused", 0);
+        return;
+    case BLE_EV_PASSKEY:
+        if (d) d->passkey = e->value;
+        return;
+    case BLE_EV_ENC: {
+        if (!d) return;
+        if (e->status != 0) { dev_fail(d, "pairing failed", e->status); return; }
+        d->passkey = 0;
+        static const uint16_t kSvcs[3] = { 0x1812, 0x180A, 0x1800 };
+        d->state = BH_DISCOVERING;
+        if (!H->gatt_discover(d->link, kSvcs, 3)) dev_fail(d, "discovery refused", 0);
+        return;
+    }
+    case BLE_EV_DISCOVERED:
+        if (!d) return;
+        if (e->status != 0) { dev_fail(d, "discovery failed", e->status); return; }
+        if (!dev_layout(d)) {
+            snprintf(d->reason, sizeof(d->reason), "no HID service");
+            const int link = d->link;
+            H->host.log("blehid: %s", d->reason);
+            if (d->pairing) H->bond_delete(d->addr, d->addr_type);
+            dev_drop(d, d->pairing ? BH_FAILED : BH_AWAY);
+            if (link >= 0) H->link_disconnect(link);
+            return;
+        }
+        d->state = BH_READING;
+        dev_next(d);
+        return;
+    case BLE_EV_READ:
+        if (d && d->state == BH_READING) dev_read_done(d, e->status);
+        return;
+    case BLE_EV_WRITE:
+        if (d && d->state == BH_CONFIG) {
+            if (e->status != 0)
+                H->host.log("blehid: %s: notifications on handle %u refused (%ld)", d->name,
+                            (unsigned)e->handle, (long)e->status);
+            d->op++;
+            dev_next(d);
+        }
+        return;
+    case BLE_EV_NOTIFY:
+        if (d) dev_report(d, e->handle, e->data, e->len, e->value);
+        return;
+    case BLE_EV_DISCONNECT:
+        if (!d) return;
+        H->host.log("blehid: %s disconnected (%ld)", d->name[0] ? d->name : "device", (long)e->status);
+        dev_drop(d, d->pairing ? BH_FAILED : BH_AWAY);
+        return;
+    case BLE_EV_BONDS:
+        reload_bonds();
+        return;
+    case BLE_EV_OVERFLOW:
+        H->host.log("blehid: %lu Bluetooth events lost", (unsigned long)e->value);
+        return;
+    }
+}
+
+// The module's paired devices from the bond store: a new bond of ours
+// becomes AWAY; a device whose bond is gone is dropped.
+static void reload_bonds(void) {
+    const int n = H->bond_list(s_bonds, 16);
+    if (n < 0) return;
+    for (int i = 0; i < BH_DEV_MAX; i++) {
+        BhDev* d = &s_dev[i];
+        if (d->state == BH_FREE || d->pairing) continue;
+        bool kept = false;
+        for (int k = 0; k < n && !kept; k++)
+            kept = memcmp(s_bonds[k].addr, d->addr, 6) == 0;
+        if (!kept) {
+            const int link = d->link;
+            dev_drop(d, BH_FREE);
+            if (link >= 0) H->link_disconnect(link);
+        }
+    }
+    for (int k = 0; k < n; k++) {
+        if (strcmp(s_bonds[k].owner, BH_ID) != 0 || dev_by_addr(s_bonds[k].addr)) continue;
+        BhDev* d = dev_free();
+        if (!d) break;
+        memset(d, 0, sizeof(*d));
+        d->link = -1;
+        memcpy(d->addr, s_bonds[k].addr, 6);
+        d->addr_type = s_bonds[k].addr_type;
+        // The label is "<name> (<kinds>)": the name is what precedes " (".
+        const char* lb = s_bonds[k].label;
+        const char* cut = strstr(lb, " (");
+        const size_t ln = cut ? (size_t)(cut - lb) : strlen(lb);
+        const size_t k2 = ln < 32 ? ln : 32;
+        memcpy(d->name, lb, k2);
+        d->name[k2] = '\0';
+        dev_sink_init(d);
+        d->state = BH_AWAY;
+    }
+}
+
+// ── Scans ───────────────────────────────────────────────────────────────────
+
+static bool any_away(void) {
+    for (int i = 0; i < BH_DEV_MAX; i++) if (s_dev[i].state == BH_AWAY) return true;
+    return false;
+}
+
+// The scan the module wants now: the pairing scan (active, 60 / 30 ms) while
+// the app asks for it, else the reconnect scan (passive, 300 / 30 ms) while a
+// paired device is away and no connection attempt runs, else none.
+static void scans_update(void) {
+    if (s_pair_scan) return;   // the app's scan runs; it also finds the away devices
+    const bool want_bg = !s_connecting && any_away();
+    if (want_bg && !s_bg_scan) {
+        s_bg_scan = H->scan_start(false, 300, 30);
+    } else if (!want_bg && s_bg_scan) {
+        H->scan_stop();
+        s_bg_scan = false;
+    }
+}
+
+// An AD structure of type t in data (n bytes): its value and length.
+static const uint8_t* ad_find(const uint8_t* data, int n, uint8_t t, int* len) {
+    int i = 0;
+    while (i + 1 < n) {
+        const int l = data[i];
+        if (l == 0 || i + 1 + l > n) break;
+        if (data[i + 1] == t) { *len = l - 1; return data + i + 2; }
+        i += 1 + l;
+    }
+    return nullptr;
+}
+
+static void scans_take(void) {
+    const int n = H->scan_read(s_adv, (int)(sizeof(s_adv) / sizeof(s_adv[0])));
+    for (int i = 0; i < n; i++) {
+        const BleAdvReport* r = &s_adv[i];
+        // A paired device that is away: connect to it.
+        BhDev* d = dev_by_addr(r->addr);
+        if (d && d->state == BH_AWAY && !s_connecting) {
+            if (s_bg_scan) { H->scan_stop(); s_bg_scan = false; }
+            dev_connect(d);
+            continue;
+        }
+        if (!s_pair_scan) continue;
+        // The pairing scan lists what offers the HID service or a HID
+        // appearance (0x03C0-0x03C7: HID category).
+        bool hid = false;
+        int l = 0;
+        const uint8_t* u;
+        if ((u = ad_find(r->data, r->data_len, 0x03, &l)) || (u = ad_find(r->data, r->data_len, 0x02, &l)))
+            for (int k = 0; k + 1 < l; k += 2) if (u[k] == 0x12 && u[k + 1] == 0x18) hid = true;
+        if ((u = ad_find(r->data, r->data_len, 0x19, &l)) && l >= 2) {
+            const uint16_t app = (uint16_t)(u[0] | (u[1] << 8));
+            if ((app >> 6) == 0x0F) hid = true;
+        }
+        int fi = -1;
+        for (int k = 0; k < s_nfound; k++)
+            if (memcmp(s_found[k].addr, r->addr, 6) == 0) fi = k;
+        if (fi < 0 && !hid) continue;
+        if (fi < 0) {
+            if (s_nfound < BH_FOUND) fi = s_nfound++;
+            else continue;
+            memset(&s_found[fi], 0, sizeof(s_found[fi]));
+            memcpy(s_found[fi].addr, r->addr, 6);
+        }
+        BhFound* f = &s_found[fi];
+        f->type = r->addr_type;
+        f->rssi = r->rssi;
+        f->ms = r->ms;
+        if ((u = ad_find(r->data, r->data_len, 0x09, &l)) || (u = ad_find(r->data, r->data_len, 0x08, &l))) {
+            const int k = l < 32 ? l : 32;
+            memcpy(f->name, u, (size_t)k);
+            f->name[k] = '\0';
+        }
+    }
+}
+
+// ── The conf file (the gamepad mapping) ─────────────────────────────────────
+
+static void conf_read(void) {
+    s_conf_ok = false;
+    if (!s_dir[0]) return;
+    char path[128];
+    snprintf(path, sizeof(path), "%s/conf", s_dir);
+    FILE* f = fopen(path, "r");
+    if (!f) return;
+    size_t n = 0;
+    char line[128];
+    s_conf[0] = '\0';
+    while (fgets(line, sizeof(line), f)) {
+        const size_t l = strlen(line);
+        if (n + l + 1 >= sizeof(s_conf)) break;
+        memcpy(s_conf + n, line, l);
+        n += l;
+        s_conf[n] = '\0';
+    }
+    fclose(f);
+    s_conf_ok = n > 0;
+}
+
+// ── Lua surface ─────────────────────────────────────────────────────────────
+
+static void set_int(lua_State* L, const char* k, lua_Integer v) { lua_pushinteger(L, v); lua_setfield(L, -2, k); }
+static void set_str(lua_State* L, const char* k, const char* v) { lua_pushstring(L, v); lua_setfield(L, -2, k); }
+static void set_bool(lua_State* L, const char* k, bool v) { lua_pushboolean(L, v ? 1 : 0); lua_setfield(L, -2, k); }
+static int fail(lua_State* L, const char* why) { lua_pushnil(L); lua_pushstring(L, why); return 2; }
+
+static int l_info(void* Lv) {
+    lua_State* L = (lua_State*)Lv;
+    const int nb = H->bond_list(s_bonds, 16);
+    lua_createtable(L, 0, 7);
+    set_str(L, "id", BH_ID);
+    set_int(L, "abi", BLE_PROTO_ABI_VERSION);
+    set_int(L, "max_devices", s_max_devices);
+    set_str(L, "dir", s_dir);
+    set_bool(L, "scanning", s_pair_scan);
+    set_int(L, "bonds", nb < 0 ? 0 : nb);
+    set_int(L, "bond_capacity", H->bond_capacity());
+    return 1;
+}
+
+static int l_scan(void* Lv) {
+    lua_State* L = (lua_State*)Lv;
+    const bool on = lua_toboolean(L, 1) != 0;
+    if (on) {
+        if (s_bg_scan) { H->scan_stop(); s_bg_scan = false; }
+        s_nfound = 0;
+        if (!H->scan_start(true, 60, 30)) return fail(L, "the scan did not start");
+        s_pair_scan = true;
+    } else if (s_pair_scan) {
+        H->scan_stop();
+        s_pair_scan = false;
+    }
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+static int l_found(void* Lv) {
+    lua_State* L = (lua_State*)Lv;
+    const uint32_t now = H->host.millis32();
+    lua_createtable(L, s_nfound, 0);
+    for (int i = 0; i < s_nfound; i++) {
+        char a[18];
+        addr_text(s_found[i].addr, a);
+        lua_createtable(L, 0, 5);
+        set_str(L, "addr", a);
+        set_int(L, "type", s_found[i].type);
+        set_str(L, "name", s_found[i].name);
+        set_int(L, "rssi", s_found[i].rssi);
+        set_int(L, "age", (lua_Integer)(now - s_found[i].ms));
+        lua_rawseti(L, -2, i + 1);
+    }
+    return 1;
+}
+
+static int l_pair(void* Lv) {
+    lua_State* L = (lua_State*)Lv;
+    uint8_t a[6];
+    if (!addr_parse(luaL_checklstring(L, 1, nullptr), a)) return fail(L, "not a Bluetooth address");
+    const lua_Integer type = luaL_checkinteger(L, 2);
+    if (type < 0 || type > 3) return fail(L, "address type 0 to 3");
+    for (int i = 0; i < BH_DEV_MAX; i++)
+        if (s_dev[i].pairing && s_dev[i].state >= BH_CONNECTING && s_dev[i].state < BH_READY)
+            return fail(L, "another pairing runs");
+    BhDev* d = dev_by_addr(a);
+    if (d && d->state != BH_FAILED && d->state != BH_AWAY) return fail(L, "that device is connected");
+    if (d && d->state == BH_FAILED) {
+        dev_drop(d, BH_FREE);
+        d = nullptr;
+    }
+    if (!d) {
+        const int nb = H->bond_list(s_bonds, 16);
+        if (nb >= H->bond_capacity()) return fail(L, "the bond store is full: remove a device in Settings > Ble");
+        d = dev_free();
+        if (!d) return fail(L, "no free device slot");
+        memset(d, 0, sizeof(*d));
+        d->link = -1;
+        memcpy(d->addr, a, 6);
+        d->addr_type = (uint8_t)type;
+        dev_sink_init(d);
+        for (int i = 0; i < s_nfound; i++)
+            if (memcmp(s_found[i].addr, a, 6) == 0) memcpy(d->name, s_found[i].name, sizeof(d->name));
+    }
+    if (s_pair_scan) { H->scan_stop(); s_pair_scan = false; }
+    if (s_bg_scan)   { H->scan_stop(); s_bg_scan = false; }
+    d->pairing = d->state != BH_AWAY;
+    d->state = BH_FREE;   // dev_connect sets CONNECTING
+    if (!dev_connect(d)) {
+        d->state = BH_FAILED;
+        snprintf(d->reason, sizeof(d->reason), "the connection did not start");
+        return fail(L, d->reason);
+    }
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+static int l_devices(void* Lv) {
+    lua_State* L = (lua_State*)Lv;
+    int n = 0;
+    lua_createtable(L, BH_DEV_MAX, 0);
+    for (int i = 0; i < BH_DEV_MAX; i++) {
+        const BhDev* d = &s_dev[i];
+        if (d->state == BH_FREE) continue;
+        char a[18];
+        addr_text(d->addr, a);
+        lua_createtable(L, 0, 10);
+        set_str(L, "addr", a);
+        set_int(L, "type", d->addr_type);
+        set_str(L, "name", d->name);
+        set_str(L, "kinds", kinds_text(d->kinds));
+        set_str(L, "state", kStateName[d->state]);
+        set_str(L, "reason", d->reason);
+        set_int(L, "passkey", (lua_Integer)d->passkey);
+        set_int(L, "vid", d->vid);
+        set_int(L, "pid", d->pid);
+        set_int(L, "ready_ms", (lua_Integer)(d->state == BH_READY ? d->t_ready - d->t_seen : 0));
+        lua_rawseti(L, -2, ++n);
+    }
+    return 1;
+}
+
+static int l_pad_read(void* Lv) {
+    lua_State* L = (lua_State*)Lv;
+    char blob[BH_FEED * 4];
+    int n = 0;
+    while (s_feed_count > 0) {
+        const int at = (s_feed_head - s_feed_count + BH_FEED) % BH_FEED;
+        memcpy(blob + 4 * n, s_feed[at], 4);
+        n++;
+        s_feed_count--;
+    }
+    lua_pushlstring(L, blob, (size_t)(4 * n));
+    lua_pushinteger(L, (lua_Integer)s_feed_seq);
+    return 2;
+}
+
+static int l_reload(void* Lv) {
+    lua_State* L = (lua_State*)Lv;
+    conf_read();
+    for (int i = 0; i < BH_DEV_MAX; i++) {
+        BhDev* d = &s_dev[i];
+        if (d->state != BH_READY || d->pad_unit < 0) continue;
+        hid_pad_all_up(&d->pad, &d->sink);
+        hid_pad_load_rules(&d->pad, s_conf_ok ? s_conf : nullptr, &d->sink, "blehid pad");
+    }
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+// ── The protocol ────────────────────────────────────────────────────────────
+
+static bool bh_init(const void* host, const char* dir) {
+    (void)dir;
+    const BleHostApi* h = (const BleHostApi*)host;
+    if (!h || h->host.abi < BLE_PROTO_ABI_VERSION) return false;
+    H = h;
+    return true;
+}
+
+static void tables_free(void) {
+    if (s_dev) H->host.mem_free(s_dev);
+    if (s_tab) H->host.mem_free(s_tab);
+    s_dev = nullptr;
+    s_tab = nullptr;
+}
+
+static bool bh_start(void) {
+    s_dev = (BhDev*)H->host.mem_alloc(sizeof(BhDev) * BH_DEV_MAX);
+    s_tab = (BleGattEntry*)H->host.mem_alloc(sizeof(BleGattEntry) * BLE_GATT_ENTRIES);
+    if (!s_dev || !s_tab) {
+        H->host.log("blehid: no room in the protocol pool for its tables (%u bytes)",
+                    (unsigned)(sizeof(BhDev) * BH_DEV_MAX + sizeof(BleGattEntry) * BLE_GATT_ENTRIES));
+        tables_free();
+        return false;
+    }
+    memset(s_dev, 0, sizeof(BhDev) * BH_DEV_MAX);
+    for (int i = 0; i < BH_DEV_MAX; i++) s_dev[i].link = -1;
+    s_nfound = 0;
+    s_pair_scan = s_bg_scan = s_connecting = false;
+    s_feed_head = s_feed_count = 0;
+    const char* dir = H->host.data_dir();
+    snprintf(s_dir, sizeof(s_dir), "%s", dir ? dir : "");
+    conf_read();
+    if (!H->central_open()) {
+        H->host.log("blehid: the central did not open");
+        tables_free();
+        return false;
+    }
+    s_central = true;
+    if (!H->own_task(true)) H->host.log("blehid: own_task refused: loop() stays on the mesh task");
+    reload_bonds();
+    s_started = true;
+    int n = 0;
+    for (int i = 0; i < BH_DEV_MAX; i++) if (s_dev[i].state == BH_AWAY) n++;
+    H->host.log("blehid: started, %d paired device(s)", n);
+    return true;
+}
+
+static void bh_loop(void) {
+    if (!s_started) return;
+    for (;;) {
+        const int n = H->event_read(s_ev, BH_EV_BATCH);
+        for (int i = 0; i < n; i++) on_event(&s_ev[i]);
+        if (n < BH_EV_BATCH) break;
+    }
+    scans_take();
+    dev_ticks();
+    scans_update();
+}
+
+// Everything held is released; the central closes (the stack goes down).
+static void bh_stop(void) {
+    s_started = false;
+    if (s_dev) for (int i = 0; i < BH_DEV_MAX; i++) dev_release(&s_dev[i]);
+    static const bool none[128] = {};
+    if (H && H->input) { H->input->set_held(none, 0); H->input->mods(0); H->input->pointer(0, 0, 0, 0); }
+    if (s_central) H->central_close();
+    s_central = false;
+    s_pair_scan = s_bg_scan = s_connecting = false;
+    tables_free();
+}
+
+static void bh_lua_open(void* L) {
+    H->host.lua_bind(L, "_blehid_info", l_info);
+    H->host.lua_bind(L, "_blehid_scan", l_scan);
+    H->host.lua_bind(L, "_blehid_found", l_found);
+    H->host.lua_bind(L, "_blehid_pair", l_pair);
+    H->host.lua_bind(L, "_blehid_devices", l_devices);
+    H->host.lua_bind(L, "_blehid_pad_read", l_pad_read);
+    H->host.lua_bind(L, "_blehid_reload", l_reload);
+}
+
+extern "C" const BleProtoOps bleproto_ops = {
+    BLE_PROTO_ABI_VERSION,
+    BH_ID,
+    BH_NAME,
+    nullptr,            // needs: none (runs beside any LoRa protocol)
+    bh_init,
+    bh_start,
+    bh_loop,
+    bh_stop,
+    nullptr,            // flush: nothing to write
+    bh_lua_open,
+    nullptr,            // lua_close: no reference to a Lua state is kept
+    nullptr,            // lua_tick
+};

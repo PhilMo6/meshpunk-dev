@@ -190,6 +190,15 @@ Addresses are `"AA:BB:CC:DD:EE:FF"`, links 0-3.
   `"in_kbd_nav" [, up, down, left, right]`; `"in_pointer" [, dx, dy,
   wheel, buttons]`; `"in_mods", levels` -> `true`; `"in_active"` ->
   `module_active()`.
+- The shared report map parser (`src/hid/hid_rdesc.h`), on the device's own
+  CPU: `"rdesc", hex` -> `{ fields = { { kind, rep, off, size, id, count,
+  umin, lmin, lmax, app, rel }, ... }, out = { { id, bits }, ... }, repid }`
+  (kind: 0 button, 1 hat, 2 axis, 3 wheel, 4 modifier bit, 5 key bitmap,
+  6 key array, 7 LED), or `nil` and the parser's reason; `"kbd_keys",
+  rep_id, hex payload` -> through the last map parsed: the modifier byte
+  and `{ usage, ... }` (-1 and `{}` without a keyboard field);
+  `"led_report", leds` -> the LED output report's ID and its payload as hex
+  (0, `""` without LED fields).
 
 ### `_slottest_wifi`
 `start()`: `up()`; `stop()`: `down()`.
