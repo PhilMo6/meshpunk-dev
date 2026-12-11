@@ -853,6 +853,18 @@
 //                  abi USB_DRIVER_ABI_POINTER (2); the core loads drivers of
 //                  abi 1 and 2, and a core that takes abi 1 only refuses
 //                  them.
+//                  ALSO this level, a keyboard's arrows in a text field:
+//                  the driver ABI's `input_kbd_nav(up, down, left, right)`
+//                  at the end of UsbHostApi (abi 2, USB_DRIVER_ABI_POINTER,
+//                  with input_pointer) carries a keyboard's arrow steps,
+//                  which the built-in USB keyboard sends (input_nav stays a
+//                  pad's). While a text field has focus a keyboard's arrows
+//                  move its text cursor (Up / Down only in a multi-line
+//                  field; in a one-line field they step the focus); the
+//                  T-Display P4 keyboard's arrows do the same. Inside a nav
+//                  scope Tab and Shift+Tab move the focus to the next and
+//                  previous item (wrapping when the scope's arrows wrap); a
+//                  USB keyboard sends Shift+Tab to the UI as LV_KEY_PREV.
 #define MESHPUNK_FW_API 17
 
 // BLE companion protocol identity (reported in the DEVICE_INFO frame — see

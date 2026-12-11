@@ -150,9 +150,8 @@ extern volatile int trackball_right;
 extern volatile int trackball_click;
 
 // ── Nav step counters (device-NEUTRAL, defined in input_ui.cpp) ────────────
-// Discrete steps from keys and pads, one per press or repeat. Producers: the
-// USB nav socket (usb_core.cpp: USB keyboard arrows, gamepad d-pads and
-// buttons) and the T-Display P4 keyboard's arrow keys. Consumers: the UI's
+// Discrete steps from pads, one per press or repeat. Producer: the USB nav
+// socket (usb_core.cpp: gamepad d-pads and buttons). Consumers: the UI's
 // focus steps (input_ui.cpp, in both trackball modes, in the direction they
 // name) and the ELF host, which moves them into the trackball counters.
 extern volatile int nav_step_up;
@@ -160,6 +159,17 @@ extern volatile int nav_step_down;
 extern volatile int nav_step_left;
 extern volatile int nav_step_right;
 extern volatile int nav_step_click;
+
+// ── Keyboard step counters (device-NEUTRAL, defined in input_ui.cpp) ───────
+// A keyboard's arrow keys, one step per press or repeat. Producers: the USB
+// keyboard socket (usb_core.cpp sock_input_kbd_nav) and the T-Display P4
+// keyboard's arrow keys. Consumers: the UI (input_ui.cpp: in a text field
+// they move its text cursor, elsewhere they step the focus as nav steps do)
+// and the ELF host, which moves them into the trackball counters.
+extern volatile int kbd_step_up;
+extern volatile int kbd_step_down;
+extern volatile int kbd_step_left;
+extern volatile int kbd_step_right;
 
 // Live level of the nav click line (true while physically held). The click
 // ISR counts press EDGES only; LVGL release detection and module mouse

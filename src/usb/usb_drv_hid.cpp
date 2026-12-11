@@ -46,8 +46,9 @@ static UsbPipe*          s_pipe  = NULL;   // interrupt-IN report pipe
 static volatile bool     s_hid_on = false; // interface claimed + pipe armed
 static uint8_t           s_hid_prev[8];    // last boot report (edge diffs)
 
-// UI arrow-nav repeat: held USB arrows re-fire the trackball nav counters
-// through the input_nav socket (rate-limited by keyboard_read_cb).
+// UI arrow repeat: held USB arrows re-fire the keyboard step counters
+// through the input_kbd_nav socket (in a text field they move its text
+// cursor, elsewhere they step the focus, rate-limited by keyboard_read_cb).
 static uint8_t  s_arrow_state = 0;          // bit0..3 = up/down/left/right held
 static uint32_t s_arrow_t0 = 0, s_arrow_last = 0;
 #define HID_ARROW_DELAY_MS  400
@@ -63,7 +64,8 @@ static bool          s_num_lock    = true;
 static volatile bool s_led_pending = false;
 
 // HID usage → ASCII, US QWERTY boot layout (usages 0x04-0x38). Enter/Backspace
-// use the matrix pipeline's 0x0D/0x08 codes; Esc 0x1B, Tab 0x09. Usage 0x32
+// use the matrix pipeline's 0x0D/0x08 codes; Esc 0x1B, Tab 0x09 (LV_KEY_NEXT),
+// Shift+Tab 0x0B (LV_KEY_PREV; the shifted table only reaches the UI). Usage 0x32
 // (non-US #~) unmapped. F-keys and arrows are handled outside the tables.
 static const uint8_t kUsage2Char[0x39] = {
     0, 0, 0, 0,
@@ -78,7 +80,7 @@ static const uint8_t kUsage2CharShift[0x39] = {
     'A','B','C','D','E','F','G','H','I','J','K','L','M',
     'N','O','P','Q','R','S','T','U','V','W','X','Y','Z',
     '!','@','#','$','%','^','&','*','(',')',
-    0x0D, 0x1B, 0x08, 0x09, ' ',
+    0x0D, 0x1B, 0x08, 0x0B, ' ',
     '_','+','{','}','|', 0, ':','"','~','<','>','?',
 };
 
@@ -133,7 +135,7 @@ static uint8_t usage_to_game(uint8_t u) {
 // usage_to_ui: chars for the 128-slot UI held image. Shift picks the shifted
 // table; Caps flips letter case only (shift XOR caps); NumLock picks the
 // keypad layer. Home/End/Delete land on LV_KEY_HOME/END/DEL (2/3/0x7F).
-// Arrows are NOT chars — they ride the nav socket.
+// Arrows are NOT chars — they ride the keyboard arrow socket (input_kbd_nav).
 static uint8_t usage_to_ui(uint8_t u, bool shift) {
     if (u >= 0x04 && u <= 0x1D)                           // letters
         return (shift ^ s_caps_lock) ? kUsage2CharShift[u] : kUsage2Char[u];
@@ -253,8 +255,8 @@ static void hid_parse_report(const uint8_t* r) {
     }
     if (!game) {
         uint8_t newly = arrows & (uint8_t)~s_arrow_state;
-        s_hapi->input_nav((newly & 1) ? 1 : 0, (newly & 2) ? 1 : 0,
-                          (newly & 4) ? 1 : 0, (newly & 8) ? 1 : 0, 0);
+        s_hapi->input_kbd_nav((newly & 1) ? 1 : 0, (newly & 2) ? 1 : 0,
+                              (newly & 4) ? 1 : 0, (newly & 8) ? 1 : 0);
         if (newly) { s_arrow_t0 = s_hapi->ticks_ms(); s_arrow_last = s_arrow_t0; }
         s_arrow_state = arrows;
     } else {
@@ -430,8 +432,8 @@ static void kbd_tick(const UsbHostApi* api) {
         if (now - s_arrow_t0 >= HID_ARROW_DELAY_MS &&
             now - s_arrow_last >= HID_ARROW_REPEAT_MS) {
             s_arrow_last = now;
-            api->input_nav((s_arrow_state & 1) ? 1 : 0, (s_arrow_state & 2) ? 1 : 0,
-                           (s_arrow_state & 4) ? 1 : 0, (s_arrow_state & 8) ? 1 : 0, 0);
+            api->input_kbd_nav((s_arrow_state & 1) ? 1 : 0, (s_arrow_state & 2) ? 1 : 0,
+                               (s_arrow_state & 4) ? 1 : 0, (s_arrow_state & 8) ? 1 : 0);
         }
     }
     // Push the lock-key LED state (boot output report: bit0 Num, bit1 Caps).
@@ -456,7 +458,7 @@ extern "C" const UsbDriverDesc usbdrv_ops =
 static const UsbDriverDesc s_kbd_desc =
 #endif
 {
-    USB_DRIVER_ABI_VERSION,
+    USB_DRIVER_ABI_POINTER,   // abi 2: calls input_kbd_nav
     "kbd",
     &kbd_probe,
     &kbd_want,

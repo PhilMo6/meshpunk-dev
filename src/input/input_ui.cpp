@@ -24,7 +24,7 @@ extern "C" {
 #include "../usb_manager.h"     // usb_kbd_snapshot + UsbFlashGuard
 #include "../emoji_font.h"      // emoji_preload
 
-// ── Trackball counters and nav step counters (declared in input_dev.h) ──────
+// ── Trackball, nav step and keyboard step counters (declared in input_dev.h) ─
 volatile int trackball_up = 0;
 volatile int trackball_down = 0;
 volatile int trackball_left = 0;
@@ -35,6 +35,10 @@ volatile int nav_step_down = 0;
 volatile int nav_step_left = 0;
 volatile int nav_step_right = 0;
 volatile int nav_step_click = 0;
+volatile int kbd_step_up = 0;
+volatile int kbd_step_down = 0;
+volatile int kbd_step_left = 0;
+volatile int kbd_step_right = 0;
 
 // ── Prefs-save callback (stored by input_ui_init) ──────────────────────────
 static void (*s_prefs_save)(void) = nullptr;
@@ -584,20 +588,20 @@ static void keyboard_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
 
   // ── Input capture (Gamepad app mapping wizard; _input_capture_*) ──
   // While armed, the FIRST input this reader resolves is recorded as a
-  // module/driver code (chars as themselves incl. 0x0D/0x08; trackball and
-  // nav steps → 0x81-0x84, their clicks → 0x85) and ALL input is swallowed —
-  // the captured press must not also navigate the UI. Matrix and USB keys
-  // both land in kb_key_state, so both are capturable.
+  // module/driver code (chars as themselves incl. 0x0D/0x08; trackball, nav
+  // and keyboard steps → 0x81-0x84, their clicks → 0x85) and ALL input is
+  // swallowed — the captured press must not also navigate the UI. Matrix and
+  // USB keys both land in kb_key_state, so both are capturable.
   if (s_input_capture_armed) {
     uint32_t got = 0;
     for (int ch = 1; ch < 128 && !got; ch++)
       if (kb_key_state[ch] && !kb_key_prev[ch]) got = ch;
     if (!got) {
       if      ((trackball_click > 0 && !click_hold) || nav_step_click > 0) got = 0x85;
-      else if (trackball_up > 0    || nav_step_up > 0)    got = 0x81;
-      else if (trackball_down > 0  || nav_step_down > 0)  got = 0x82;
-      else if (trackball_left > 0  || nav_step_left > 0)  got = 0x83;
-      else if (trackball_right > 0 || nav_step_right > 0) got = 0x84;
+      else if (trackball_up > 0    || nav_step_up > 0    || kbd_step_up > 0)    got = 0x81;
+      else if (trackball_down > 0  || nav_step_down > 0  || kbd_step_down > 0)  got = 0x82;
+      else if (trackball_left > 0  || nav_step_left > 0  || kbd_step_left > 0)  got = 0x83;
+      else if (trackball_right > 0 || nav_step_right > 0 || kbd_step_right > 0) got = 0x84;
     }
     if (got) {
       s_input_captured     = got;
@@ -610,6 +614,10 @@ static void keyboard_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
     nav_step_down  = 0;
     nav_step_left  = 0;
     nav_step_right = 0;
+    kbd_step_up    = 0;
+    kbd_step_down  = 0;
+    kbd_step_left  = 0;
+    kbd_step_right = 0;
     resolved_key = 0;
     kb_active = false;
   }
@@ -653,6 +661,32 @@ static void keyboard_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
     if (wasd_dir) kb_active = false;
   }
 
+  // ── Tab / Shift+Tab inside a nav scope: the next / previous item ──
+  // LVGL's keypad turns LV_KEY_NEXT / LV_KEY_PREV into lv_group_focus_next /
+  // _prev, and the group holds a scope's container, not its items (main.cpp
+  // nav_install), so inside a scope those keys would do nothing. There they
+  // step through the scope's items (lv_gridnav_focus_step), one step per
+  // press, and are not reported to LVGL; elsewhere they stay LVGL's. Tab is
+  // 0x09 = LV_KEY_NEXT; Shift+Tab arrives as LV_KEY_PREV (the USB keyboard)
+  // or as Tab with the physical Shift held (the T-Display P4 keyboard).
+  {
+    static uint32_t s_tab_key    = 0;       // the Tab key held at the previous read
+    static bool     s_tab_scoped = false;   // that press stepped a nav scope
+    uint32_t tab = (resolved_key == LV_KEY_NEXT || resolved_key == LV_KEY_PREV)
+                   ? resolved_key : 0;
+    if (tab && tab != s_tab_key) {          // press
+      bool forward = (tab == LV_KEY_NEXT) && !kb_shift_active;
+      lv_obj_t *scope = lv_group_get_focused(lv_group_get_default());
+      s_tab_scoped = scope && lv_obj_is_valid(scope) && lv_gridnav_focus_step(scope, forward);
+      if (s_tab_scoped) {
+        firmware_note_activity();
+        firmware_wake_restore();
+      }
+    }
+    if (tab && s_tab_scoped) kb_active = false;
+    s_tab_key = tab;
+  }
+
   // ── LVGL state tracking (single-key for LVGL reporting) ──
   if (kb_active) {
     if (resolved_key != last_key_code) {
@@ -665,13 +699,16 @@ static void keyboard_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
     if (last_key_code != 0) last_key_code = 0;
   }
 
-  // ── Direction navigation — WASD, nav steps + trackball, shared sensitivity ──
-  // A step comes from w/a/s/d, else a nav step counter (in the direction it
-  // names), else, in TRACKBALL_FOCUS mode, a trackball counter (turned to the
-  // display orientation). In TRACKBALL_CURSOR mode the trackball's pulses and
-  // click belong to the pointer device (touchpad_read_cb). A nav step's click
-  // is Enter for one read.
+  // ── Direction navigation — WASD, keyboard + nav steps + trackball, shared sensitivity ──
+  // A step comes from w/a/s/d, else a keyboard step counter, else a nav step
+  // counter (in the direction they name), else, in TRACKBALL_FOCUS mode, a
+  // trackball counter (turned to the display orientation). In
+  // TRACKBALL_CURSOR mode the trackball's pulses and click belong to the
+  // pointer device (touchpad_read_cb). A nav step's click is Enter for one
+  // read. While a text field has focus, keyboard steps move its text cursor
+  // instead (below), except Up / Down in a one-line field.
   bool ball_cursor = ball_is_cursor();
+  bool caret_moved = false;
   if (!kb_active) {
     if (nav_step_click > 0) {
       ball_take(&nav_step_click);
@@ -685,14 +722,33 @@ static void keyboard_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
       key_from_trackball = true;
       trackball_btn_pressed = true;
     } else {
-      // The counter the step is taken from: none for w/a/s/d; a nav step
-      // counter is taken whole; a trackball counter is drained one pulse a
-      // step with the roll setting on, else taken whole.
+      // A text field's cursor: every keyboard step taken, one character
+      // (Left / Right) or one line (Up / Down) a step; a one-line field
+      // leaves Up / Down to the focus steps below.
+      if (typing) {
+        bool one_line = lv_textarea_get_one_line(focused);
+        int l = ball_take(&kbd_step_left);
+        int r = ball_take(&kbd_step_right);
+        int u = one_line ? 0 : ball_take(&kbd_step_up);
+        int d = one_line ? 0 : ball_take(&kbd_step_down);
+        for (int i = 0; i < l; i++) lv_textarea_cursor_left(focused);
+        for (int i = 0; i < r; i++) lv_textarea_cursor_right(focused);
+        for (int i = 0; i < u; i++) lv_textarea_cursor_up(focused);
+        for (int i = 0; i < d; i++) lv_textarea_cursor_down(focused);
+        caret_moved = (l || r || u || d);
+      }
+      // The counter the step is taken from: none for w/a/s/d; a keyboard or
+      // nav step counter is taken whole; a trackball counter is drained one
+      // pulse a step with the roll setting on, else taken whole.
       volatile int* src = nullptr;
       bool from_ball = false;
       uint32_t nav_dir = wasd_dir;
       if (!nav_dir) {
-        if      (nav_step_up > 0)    { nav_dir = LV_KEY_UP;    src = &nav_step_up; }
+        if      (kbd_step_up > 0)    { nav_dir = LV_KEY_UP;    src = &kbd_step_up; }
+        else if (kbd_step_down > 0)  { nav_dir = LV_KEY_DOWN;  src = &kbd_step_down; }
+        else if (kbd_step_left > 0)  { nav_dir = LV_KEY_LEFT;  src = &kbd_step_left; }
+        else if (kbd_step_right > 0) { nav_dir = LV_KEY_RIGHT; src = &kbd_step_right; }
+        else if (nav_step_up > 0)    { nav_dir = LV_KEY_UP;    src = &nav_step_up; }
         else if (nav_step_down > 0)  { nav_dir = LV_KEY_DOWN;  src = &nav_step_down; }
         else if (nav_step_left > 0)  { nav_dir = LV_KEY_LEFT;  src = &nav_step_left; }
         else if (nav_step_right > 0) { nav_dir = LV_KEY_RIGHT; src = &nav_step_right; }
@@ -724,14 +780,14 @@ static void keyboard_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
         }
       }
     }
-    if (key_from_trackball) firmware_note_activity();
+    if (key_from_trackball || caret_moved) firmware_note_activity();
   }
 
   // ── Re-enable gridnav on trackball input (top scope only) ──
   if (key_from_trackball) nav_rearm_on_trackball();
 
   // ── Wake from timeout ──
-  if (any_new) firmware_wake_restore();
+  if (any_new || caret_moved) firmware_wake_restore();
 
   // ── Report to LVGL ──
   if (kb_active) {

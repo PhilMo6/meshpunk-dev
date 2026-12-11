@@ -410,10 +410,10 @@ static uint32_t s_legacy_release_at = 0;
 static uint8_t s_legacy_hist[3]  = {0, 0, 0};
 static bool    s_legacy_flip_req = false;
 
-// Nav steps (USB keyboard arrows, gamepad d-pads and buttons, the T-Display
-// P4 keyboard's arrow keys; input_dev.h) reach a module as trackball pulses
-// and clicks: before each read of the trackball counters they are moved
-// into them.
+// Nav steps (gamepad d-pads and buttons) and keyboard steps (USB keyboard
+// arrows in the UI, the T-Display P4 keyboard's arrow keys; input_dev.h)
+// reach a module as trackball pulses and clicks: before each read of the
+// trackball counters they are moved into them.
 static void nav_steps_to_trackball(void) {
     int v;
     v = nav_step_up;    nav_step_up    -= v; trackball_up    += v;
@@ -421,6 +421,10 @@ static void nav_steps_to_trackball(void) {
     v = nav_step_left;  nav_step_left  -= v; trackball_left  += v;
     v = nav_step_right; nav_step_right -= v; trackball_right += v;
     v = nav_step_click; nav_step_click -= v; trackball_click += v;
+    v = kbd_step_up;    kbd_step_up    -= v; trackball_up    += v;
+    v = kbd_step_down;  kbd_step_down  -= v; trackball_down  += v;
+    v = kbd_step_left;  kbd_step_left  -= v; trackball_left  += v;
+    v = kbd_step_right; kbd_step_right -= v; trackball_right += v;
 }
 
 // Enter or leave the two mouse modes. In them the trackball sends no arrow

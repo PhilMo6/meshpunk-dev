@@ -45,7 +45,7 @@
 #include "meshpunk_sync.h"          // sd_spi_take — SD-base driver-dir scans
 #include "tdeck_link.h"             // peer-link bridge (link socket backend)
 #include "power/power_dev.h"        // USB host port power (board)
-#include "input/input_dev.h"        // the nav step counters (HID nav keys)
+#include "input/input_dev.h"        // the nav and keyboard step counters
 #include "input/input_pointer.h"    // the pointer socket's sources
 #include <dirent.h>                 // POSIX dir walk over the driver bases
 #include <sys/stat.h>               // .disabled marker probe
@@ -1249,7 +1249,7 @@ static void core_pipe_reset(UsbPipe* p) {
 
 // ── Input sockets ────────────────────────────────────────────────────────────
 // UI held-image (consumed by keyboard_read_cb via usb_kbd_snapshot), module
-// key edges (elf_input_inject) and nav step counters (input_dev.h).
+// key edges (elf_input_inject) and nav and keyboard step counters (input_dev.h).
 
 // The held image is each driver's own (DrvSlot.held), so a keyboard and a
 // gamepad behind a hub do not clear each other's keys; the snapshot merges
@@ -1277,6 +1277,14 @@ static void sock_input_nav(int up, int down, int left, int right, int click) {
     if (left  > 0) nav_step_left  += left;
     if (right > 0) nav_step_right += right;
     if (click > 0) nav_step_click += click;
+}
+
+// A keyboard's arrow steps: the keyboard step counters (input_dev.h).
+static void sock_input_kbd_nav(int up, int down, int left, int right) {
+    if (up    > 0) kbd_step_up    += up;
+    if (down  > 0) kbd_step_down  += down;
+    if (left  > 0) kbd_step_left  += left;
+    if (right > 0) kbd_step_right += right;
 }
 
 static bool sock_input_module_active(void) {
@@ -2155,6 +2163,7 @@ static const UsbHostApi s_api = {
     &sock_mic_gap,
     &sock_mic_lost,
     &sock_input_pointer,
+    &sock_input_kbd_nav,
 };
 
 const UsbHostApi* usbcore_api(void) { return &s_api; }

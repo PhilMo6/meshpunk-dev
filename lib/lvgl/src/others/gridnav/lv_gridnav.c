@@ -147,6 +147,54 @@ void lv_gridnav_set_focused(lv_obj_t * cont, lv_obj_t * to_focus, lv_anim_enable
 
 }
 
+/* MESHPUNK: see the header. The focus moves as the arrow keys move it in
+ * gridnav_event_cb (the states, DEFOCUSED / FOCUSED, scroll into view). */
+bool lv_gridnav_focus_step(lv_obj_t * cont, bool forward)
+{
+    if(cont == NULL) return false;
+
+    lv_gridnav_dsc_t * dsc = NULL;
+    uint32_t event_cnt = lv_obj_get_event_count(cont);
+    for(uint32_t i = 0; i < event_cnt; i++) {
+        lv_event_dsc_t * event_dsc = lv_obj_get_event_dsc(cont, i);
+        if(lv_event_dsc_get_cb(event_dsc) == gridnav_event_cb) {
+            dsc = lv_event_dsc_get_user_data(event_dsc);
+            break;
+        }
+    }
+    if(dsc == NULL) return false;
+
+    if(dsc->focused_obj == NULL) dsc->focused_obj = find_first_focusable(cont);
+    if(dsc->focused_obj == NULL) return true;
+    int32_t idx = lv_obj_get_index(dsc->focused_obj);
+    if(idx < 0) return true;
+
+    int32_t cnt = (int32_t)lv_obj_get_child_count(cont);
+    lv_obj_t * guess = NULL;
+    for(int32_t n = 1; n < cnt; n++) {
+        int32_t j = forward ? idx + n : idx - n;
+        if(j < 0 || j >= cnt) {
+            if(!(dsc->ctrl & LV_GRIDNAV_CTRL_ROLLOVER)) break;
+            j = (j + cnt) % cnt;
+        }
+        lv_obj_t * child = lv_obj_get_child(cont, j);
+        if(obj_is_focusable(child)) {
+            guess = child;
+            break;
+        }
+    }
+
+    if(guess && guess != dsc->focused_obj) {
+        lv_obj_remove_state(dsc->focused_obj, LV_STATE_FOCUSED | LV_STATE_FOCUS_KEY);
+        lv_obj_send_event(dsc->focused_obj, LV_EVENT_DEFOCUSED, lv_indev_active());
+        lv_obj_add_state(guess, LV_STATE_FOCUSED | LV_STATE_FOCUS_KEY);
+        lv_obj_send_event(guess, LV_EVENT_FOCUSED, lv_indev_active());
+        lv_obj_scroll_to_view(guess, LV_ANIM_ON);
+        dsc->focused_obj = guess;
+    }
+    return true;
+}
+
 /**********************
  *   STATIC FUNCTIONS
  **********************/

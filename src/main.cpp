@@ -7794,6 +7794,10 @@ static void standby_run() {
   nav_step_left = 0;
   nav_step_right = 0;
   nav_step_click = 0;
+  kbd_step_up = 0;
+  kbd_step_down = 0;
+  kbd_step_left = 0;
+  kbd_step_right = 0;
   input_pointer_take(nullptr, nullptr, nullptr, nullptr);   // mice: motion + clicks
 
 
@@ -7950,6 +7954,10 @@ static void standby_run() {
   nav_step_left = 0;
   nav_step_right = 0;
   nav_step_click = 0;
+  kbd_step_up = 0;
+  kbd_step_down = 0;
+  kbd_step_left = 0;
+  kbd_step_right = 0;
   input_pointer_take(nullptr, nullptr, nullptr, nullptr);   // mice: motion + clicks
   // The wake press must not click whatever was focused: the click ISR
   // re-attached above is live while that press can still be held

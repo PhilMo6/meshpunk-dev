@@ -94,6 +94,18 @@ void lv_gridnav_set_focused(lv_obj_t * cont, lv_obj_t * to_focus, lv_anim_enable
  */
 lv_obj_t * lv_gridnav_get_focused(lv_obj_t * cont);
 
+/**
+ * MESHPUNK: Tab and Shift+Tab inside a gridnav container. Moves the focus to
+ * the next (forward) or previous child of `cont` that gridnav can focus, in
+ * child order; at either end it wraps when `cont` was added with
+ * LV_GRIDNAV_CTRL_ROLLOVER, else the focus stays. The focus moves as the
+ * arrow keys move it.
+ * @param cont     a gridnav container
+ * @param forward  true: the next child; false: the previous one
+ * @return         false if `cont` is not a gridnav container
+ */
+bool lv_gridnav_focus_step(lv_obj_t * cont, bool forward);
+
 /**********************
  *      MACROS
  **********************/

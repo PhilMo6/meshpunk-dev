@@ -8,8 +8,10 @@
 //
 // VERSIONING: after the first dynamic driver ships, both structs are
 // APPEND-ONLY. A driver's `abi` names the host API it needs:
-// USB_DRIVER_ABI_VERSION (1) = UsbHostApi up to mic_lost,
-// USB_DRIVER_ABI_POINTER (2) = also input_pointer. The core loads drivers of
+// USB_DRIVER_ABI_VERSION (1) = UsbHostApi up to mic_lost (v0.6.0-dev3),
+// USB_DRIVER_ABI_POINTER (2) = also input_pointer and input_kbd_nav. One
+// number per release, counted against what has shipped: every entry added
+// in the same release shares it. The core loads drivers of
 // versions 1..USB_DRIVER_ABI_MAX and refuses any other (logged, non-fatal),
 // so a core that predates a version refuses the drivers that need it.
 //
@@ -327,6 +329,16 @@ typedef struct UsbHostApi {
     // that stops sends (0, 0, 0, 0) first. A driver that calls it declares
     // abi USB_DRIVER_ABI_POINTER, which an older core refuses.
     void     (*input_pointer)(int dx, int dy, int wheel, uint32_t buttons);
+
+    // ── Keyboard arrow socket (USB_DRIVER_ABI_POINTER) ──────────────────────
+    // A keyboard's arrow keys in the UI, one step per press or repeat (the
+    // driver repeats them): while a text field has focus they move its text
+    // cursor, elsewhere they step the focus as input_nav's steps do; a
+    // module gets them as trackball pulses (src/input/input_dev.h, the
+    // keyboard step counters). usb_task. A pad's d-pad keeps input_nav. A
+    // driver that calls it declares abi USB_DRIVER_ABI_POINTER, which an
+    // older core refuses.
+    void     (*input_kbd_nav)(int up, int down, int left, int right);
 } UsbHostApi;
 
 // A class driver. Built-ins register this via the core; modules export it
