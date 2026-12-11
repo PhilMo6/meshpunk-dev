@@ -199,7 +199,6 @@ static const ProtoSlotDesc s_cc1101_desc = {
     "none",                     // default_id
     true,                       // live
     kbd_cc1101_present,         // present
-    false,                      // on_card
     cc_selected,                // selected
     false,                      // runs_unstarted
     false,                      // unlocked_startstop
@@ -224,7 +223,6 @@ static const ProtoSlotDesc s_nrf24_desc = {
     "none",                     // default_id
     true,                       // live
     kbd_nrf24_present,          // present
-    false,                      // on_card
     nrf_selected,               // selected
     false,                      // runs_unstarted
     false,                      // unlocked_startstop
@@ -249,7 +247,6 @@ static const ProtoSlotDesc s_nfc_desc = {
     "none",                     // default_id
     true,                       // live
     kbd_nfc_present,            // present
-    false,                      // on_card
     nfc_selected,               // selected
     false,                      // runs_unstarted
     false,                      // unlocked_startstop

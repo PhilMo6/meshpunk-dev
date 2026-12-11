@@ -241,7 +241,10 @@ typedef struct BleHostApi {
     // it is not discovering; the protocol starts it again when it wants it.
     // Returns the link (0 to BLE_LINKS_MAX - 1); the outcome is a
     // BLE_EV_CONNECT. Refused when the central is not open, while another
-    // attempt runs, when no link is free, or when the address is linked.
+    // attempt runs, when no link is free, or when the address is linked. A
+    // link that ended is free again only once event_read has delivered the
+    // event that ended it, so a link number never carries an old
+    // connection's events into a new one.
     int  (*link_connect)(const uint8_t* addr, uint8_t addr_type, uint32_t timeout_ms);
     // link_disconnect: ends the link, or cancels its attempt; a
     // BLE_EV_DISCONNECT (or a failed BLE_EV_CONNECT) follows.

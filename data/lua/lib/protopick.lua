@@ -14,7 +14,8 @@
   the off row), else "[next boot]" when it is the saved choice of a slot
   that is not live and holds another protocol now, else "[selected]" when it
   is the saved choice. A tap calls _proto_set(name, id), which saves the
-  choice; the status line then shows the refusal reason, or
+  choice; the status line then shows the refusal reason (with "<label> off"
+  when the refusal left a live slot without a protocol), or
   opts.on_changed(id)'s text when given, or "Reboot to apply" for a slot that
   is not live, or what the slot holds now for a live slot ("<label>: <id>" /
   "<label> off").
@@ -97,7 +98,12 @@ function M.section(parent, name, opts)
         btn:onClicked(function()
             local ok, reason = _proto_set(name, id)
             if not ok then
+                -- A live switch stops the protocol it replaces first: a
+                -- refusal found after that leaves the radio off.
+                local now = M.slot(name)
+                local off = now and now.live and now.active == "none"
                 status.text = id .. " refused: " .. (reason or "?")
+                    .. (off and (" - " .. label .. " off") or "")
             elseif opts.on_changed then
                 status.text = opts.on_changed(id) or ""
             elseif not M.slot(name).live then

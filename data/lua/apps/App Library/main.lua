@@ -20,8 +20,9 @@
     * A .version file inside the installed app marks it store-managed
       (built-in apps never get one) and is invisible to discovery, which
       only looks for main.lua.
-    * LoRa protocol packages (the catalog's protocols list) are first-class
-      here: a pinned "LoRa Protocols" category lists them like apps. NOTHING
+    * Protocol packages (the catalog's protocols list: LoRa protocols, and
+      packages of other slots' protocols such as Bluetooth Input) are
+      first-class here: a pinned "Protocols" category lists them like apps. NOTHING
       about protocols installs silently — installing a protocol OFFERS its
       apps, and installing an app whose protocol is missing ASKS to download
       the protocol first. Activation stays in Settings > Lora.
@@ -127,11 +128,26 @@ local function device_facts()
     return f, caps
 end
 
+-- The newest module ABI the named protocol slot loads (_proto_slots()[i].abi,
+-- from BLE ABI 3 on); 0 when the slot is missing or not reported. The token
+-- "<slot>_abi>=N" (e.g. ble_abi>=3) holds when it is at least N.
+local function slot_abi(slot)
+    if type(_proto_slots) ~= "function" then return 0 end
+    local ok, list = pcall(_proto_slots)
+    if not ok or type(list) ~= "table" then return 0 end
+    for _, s in ipairs(list) do
+        if s.slot == slot then return tonumber(s.abi) or 0 end
+    end
+    return 0
+end
+
 local function token_holds(tok, f, caps)
     local n = tok:match("^psram>=(%d+)$")
     if n then
         return type(caps.psram_mb) == "number" and caps.psram_mb >= tonumber(n)
     end
+    local slot, abi = tok:match("^([%a%d]+)_abi>=(%d+)$")
+    if slot then return slot_abi(slot) >= tonumber(abi) end
     return f[tok] == true
 end
 
@@ -140,6 +156,7 @@ local function token_reason(tok)
     if b then return (BOARD_LABEL[b] or b) .. " only" end
     local n = tok:match("^psram>=(%d+)$")
     if n then return "needs " .. n .. " MB PSRAM" end
+    if tok:match("^[%a%d]+_abi>=%d+$") then return "needs newer firmware" end
     local R = {
         xtensa = "ESP32-S3 devices only", rv32 = "T-Display P4 only",
         esp32s3 = "ESP32-S3 devices only", esp32p4 = "T-Display P4 only",
@@ -212,20 +229,19 @@ local function device_files(entry)
     return out
 end
 
--- ── LoRa protocol packages ───────────────────────────────────────────────────
--- Protocols install to internal flash (recommended: it loads even without
--- the SD card) or to the card — the user's choice, like apps. The boot loader
--- searches internal first, then the mounted card; a card-hosted package with
--- no card at boot is "not installed" = the radio-off floor with a notice.
--- Truth for "installed" = the package dir on either drive (what
--- _proto_list("lora") enumerates), rechecked per render so an install in the
--- same session updates every row. The protocols a package carries for other
--- slots (the BLE companion) ALWAYS land on internal flash, in
--- L:/meshpunk/<slot>_protos/<id>/: those slots load from the internal drive
--- only.
-local PROTO_BASES    = { internal = "L:/meshpunk/lora_protos", sd = "S:/meshpunk/lora_protos" }
-local SLOT_PROTO_TOP = "L:/meshpunk"
-local PROTO_CAT      = "LoRa Protocols"   -- the pinned browse category
+-- ── Protocol packages ────────────────────────────────────────────────────────
+-- Protocol packages install to internal flash (recommended: it loads even
+-- without the SD card) or to the card — the user's choice, like apps — and
+-- every file of a package stays on that drive. Every slot loads from both
+-- drives, internal first; a protocol on the card with no card mounted is
+-- "not installed" (that radio off, with a notice). Truth for "installed" =
+-- the package dir on either drive, rechecked per render so an install in
+-- the same session updates every row. The protocols a package carries for
+-- other slots (the BLE companion) go to <slot>_protos/<id>/ on the
+-- package's drive.
+local PROTO_BASES      = { internal = "L:/meshpunk/lora_protos", sd = "S:/meshpunk/lora_protos" }
+local SLOT_PROTO_TOPS  = { internal = "L:/meshpunk", sd = "S:/meshpunk" }
+local PROTO_CAT      = "Protocols"        -- the pinned browse category
 
 -- ── Themes ───────────────────────────────────────────────────────────────────
 -- Folder themes live under these two bases (lib/theme discovers both on every
@@ -782,11 +798,13 @@ local function show_info()
                 .. "ELF loader. They have full hardware access\n"
                 .. "and take over the whole device while running\n"
                 .. "(Lua and other apps are shut down).\n\n"
-                .. "[Protocol] packages are LoRa radio protocols\n"
-                .. "(MeshCore, MTLite). They install to internal\n"
+                .. "[Protocol] packages are radio protocols. LoRa\n"
+                .. "ones (MeshCore, MTLite) install to internal\n"
                 .. "storage, load at boot, and are chosen in\n"
-                .. "Settings > Lora. Installing one offers its\n"
-                .. "apps; nothing about them installs silently.\n\n"
+                .. "Settings > Lora. Bluetooth ones (Bluetooth\n"
+                .. "Input) are chosen in Settings > Ble and start\n"
+                .. "at once. Installing one offers its apps;\n"
+                .. "nothing about them installs silently.\n\n"
                 .. "[Theme] packages recolor the whole UI and may\n"
                 .. "bring a wallpaper and font. Apply one here or\n"
                 .. "switch between installed themes in\n"
@@ -986,8 +1004,8 @@ end
 -- A protocol package may carry protocols for other slots alongside its LoRa
 -- protocol (the meshcore package carries the BLE companion: both versioned
 -- together). Those load from their slot's own folder, so after a package
--- install or update each one moves to L:/meshpunk/<slot>_protos/<id>/ and
--- gets a .version marker there, stamped with the PACKAGE version it came
+-- install or update each one moves to <slot>_protos/<id>/ on the package's
+-- drive and gets a .version marker there, stamped with the PACKAGE version it came
 -- from: that marker is what lets the Updates page notice one that is behind
 -- its package (see pending_slot_proto_issues).
 --
@@ -1006,13 +1024,36 @@ local function package_slot_protos(pe)
     return out
 end
 
--- The folder a slot protocol lives in, and the folder that holds it.
-local function slot_proto_base(sp)
-    return SLOT_PROTO_TOP .. "/" .. sp.slot .. "_protos"
+-- The package carries a LoRa protocol of its own (its id) for this device's
+-- build. A package without one (Bluetooth Input: a BLE protocol only) is
+-- picked in its slot's Settings page and starts at once: its activation
+-- text names that page, and its update needs no reboot.
+local function package_has_lora(pe)
+    for _, f in ipairs(device_files(pe)) do
+        local slot, id = proto_file(f)
+        if slot == "lora" and id == pe.id then return true end
+    end
+    return false
 end
 
-local function slot_proto_dir(sp)
-    return slot_proto_base(sp) .. "/" .. sp.id
+-- The folder of a slot protocol on drive loc ("internal"|"sd"), and the
+-- folder that holds it.
+local function slot_proto_base(sp, loc)
+    return SLOT_PROTO_TOPS[loc] .. "/" .. sp.slot .. "_protos"
+end
+
+local function slot_proto_dir(sp, loc)
+    return slot_proto_base(sp, loc) .. "/" .. sp.id
+end
+
+-- Where a slot protocol is: its dir and loc, internal first (the loader's
+-- order), or nil when its file is on neither drive.
+local function slot_proto_where(sp)
+    for _, loc in ipairs({ "internal", "sd" }) do
+        local d = slot_proto_dir(sp, loc)
+        if fileman.exists(d .. "/" .. sp.file) then return d, loc end
+    end
+    return nil
 end
 
 -- "BLE meshcore_companion": how texts name one slot protocol.
@@ -1020,25 +1061,46 @@ local function slot_proto_name(sp)
     return slot_label(sp.slot) .. " " .. sp.id
 end
 
+-- Remove a slot protocol's folder (its files, then the folder). nil, or
+-- the reason it failed.
+local function remove_slot_proto_dir(d)
+    for _, e in ipairs(fileman.list(d, { sizes = false }) or {}) do
+        local ok, err = fileman.remove(d .. "/" .. e.name)
+        if not ok then return tostring(err) end
+    end
+    local ok, err = fileman.remove(d)
+    if not ok then return tostring(err) end
+    return nil
+end
+
 -- Move the package's slot protocols out of its folder (just installed or
--- updated there) into their slot folders, each with its marker. A step that
--- fails is shown with its reason.
+-- updated there) into their slot folders on the same drive (a rename), each
+-- with its marker. A copy of one on the other drive is the same package's
+-- older file (the App Library once put them all on the internal drive,
+-- which the slots look at first): it is removed, so the new one loads. A
+-- step that fails is shown with its reason.
 local function place_slot_protos(pe)
-    local dir = proto_where(pe.id)
+    local dir, loc = proto_where(pe.id)
     if not dir then return end
+    local other = (loc == "sd") and "internal" or "sd"
     for _, sp in ipairs(package_slot_protos(pe)) do
-        local pdir = slot_proto_dir(sp)
+        local pdir = slot_proto_dir(sp, loc)
+        fileman.mkdir(slot_proto_base(sp, loc))
         if not fileman.mkdir(pdir) then
             failed(slot_proto_name(sp), "Cannot create " .. pdir)
         else
-            -- fileman.move: same-drive rename, or copy + delete from a
-            -- card-hosted package (slot protocols always live on L:).
             local ok, err = fileman.move(dir .. "/" .. sp.file, pdir .. "/" .. sp.file)
             if not ok then
                 failed(slot_proto_name(sp), "Move failed: " .. tostring(err))
             elseif not fileman.write(pdir .. "/.version",
-                    tostring(pe.version or "?") .. "\ninternal\n\nid=" .. sp.id) then
+                    tostring(pe.version or "?") .. "\n" .. loc .. "\n\nid=" .. sp.id) then
                 failed(slot_proto_name(sp), "Marker write failed")
+            else
+                local odir = slot_proto_dir(sp, other)
+                if fileman.exists(odir) then
+                    local rerr = remove_slot_proto_dir(odir)
+                    if rerr then failed(slot_proto_name(sp), "Old copy not removed: " .. rerr) end
+                end
             end
         end
     end
@@ -1047,8 +1109,8 @@ end
 -- State of one slot protocol on the device relative to its package: the
 -- installed marker version (nil when the elf is missing, "?" when unmarked).
 local function slot_proto_state(sp)
-    local pdir = slot_proto_dir(sp)
-    if not fileman.exists(pdir .. "/" .. sp.file) then return nil end
+    local pdir = slot_proto_where(sp)
+    if not pdir then return nil end
     local v = dl.read_version(pdir)
     return (v and v.version) or "?"
 end
@@ -1125,8 +1187,15 @@ local function pending_theme_updates()
     return out
 end
 
-local function proto_updated_prompt()
-    -- The running protocol is the boot-loaded copy.
+-- After a package update. A LoRa protocol: the running one is the
+-- boot-loaded copy, so the reboot prompt. A package of other slots'
+-- protocols (pe given, no LoRa protocol): they load the next time they start
+-- (a switch in their Settings page, a standby, a reboot), so a note.
+local function proto_updated_prompt(pe)
+    if pe and not package_has_lora(pe) then
+        toast("Updated " .. pe.name .. ": loads the next time it starts")
+        return
+    end
     local okrp, rp = pcall(require, "lib/reboot_prompt")
     if okrp and rp then
         rp.show("Updated LoRa protocol loads at reboot")
@@ -1252,8 +1321,22 @@ end
 
 -- ── Protocol flows ───────────────────────────────────────────────────────────
 
+-- The Settings page of each protocol slot that switches without a reboot.
+local SLOT_SETTINGS = { ble = "Ble", wifi = "Wifi" }
+
 local function activation_hint(pe)
-    return "Pick " .. pe.name .. " in Settings > Lora and reboot to run it."
+    if package_has_lora(pe) then
+        return "Pick " .. pe.name .. " in Settings > Lora and reboot to run it."
+    end
+    -- A package of other slots' protocols: each is picked in its slot's
+    -- Settings page and runs at once.
+    local where = {}
+    for _, sp in ipairs(package_slot_protos(pe)) do
+        local page = SLOT_SETTINGS[sp.slot]
+        if page then where[#where + 1] = "Settings > " .. page .. " (" .. sp.id .. ")" end
+    end
+    if #where == 0 then return pe.name .. " is installed." end
+    return "Pick it in " .. table.concat(where, ", ") .. " to run it; it starts at once."
 end
 
 -- Protocol-first: right after a protocol package installs, offer its primary
@@ -1355,8 +1438,10 @@ local function do_remove_slot_proto(sp)
             .. "Its package stays installed; reinstalling the package brings it back.",
         warn,
         function()
-            dl.run_remove(root, sp.id, slot_proto_dir(sp), {
-                parent_base = slot_proto_base(sp),
+            local pdir, loc = slot_proto_where(sp)
+            if not pdir then toast("Not installed") refresh_view() return end
+            dl.run_remove(root, sp.id, pdir, {
+                parent_base = slot_proto_base(sp, loc),
                 on_done = function(err)
                     refresh_view()
                     if err then failed(slot_proto_name(sp), err)
@@ -1431,7 +1516,7 @@ local function proto_menu(pe)
                     return
                 end
                 refresh_view()
-                proto_updated_prompt()
+                proto_updated_prompt(pe)
             end)
         end
 
@@ -1448,7 +1533,7 @@ local function proto_menu(pe)
                         text_color = "#ff5555", w = lvgl.PCT(100) }
         elseif not inst then
             item("Install", function()
-                pick_location(function(loc)
+                local function install_at(loc)
                     run_proto_install(pe, loc, function(err)
                         if err then
                             refresh_view()
@@ -1458,8 +1543,9 @@ local function proto_menu(pe)
                         refresh_view()
                         offer_proto_apps(pe)
                     end)
-                end, { recommend = "internal",
-                       note = "Internal loads even without the SD card; a card-hosted protocol needs the card at boot (radio off without it)." })
+                end
+                pick_location(install_at, { recommend = "internal",
+                       note = "Internal loads even without the SD card; a protocol on the card needs the card (that radio stays off without it)." })
             end)
         elseif update_offered(pe, inst) then
             item(version_newer(pe.version, inst.version)
@@ -1504,7 +1590,7 @@ local function proto_menu(pe)
     end)
 end
 
--- One row on the LoRa Protocols page (same shape as an app row).
+-- One row on the Protocols page (same shape as an app row).
 local function proto_row(content, pe)
     local inst = proto_inst(pe)
     local state
@@ -1543,7 +1629,8 @@ local function proto_update_row(content, su)
             .. " > v" .. tostring(pe.version) .. "  [Protocol]",
         align = lvgl.ALIGN.TOP_LEFT,
     }
-    row:Label { text = "LoRa protocol package", align = lvgl.ALIGN.BOTTOM_LEFT }
+    row:Label { text = package_has_lora(pe) and "LoRa protocol package" or "Protocol package",
+                align = lvgl.ALIGN.BOTTOM_LEFT }
     row:Label { text = "Update", align = lvgl.ALIGN.RIGHT_MID }
     nav.tap(row, function()
         run_proto_install(pe, nil, function(err)
@@ -1551,7 +1638,7 @@ local function proto_update_row(content, su)
                 failed(pe.name, err)
                 return
             end
-            proto_updated_prompt()
+            proto_updated_prompt(pe)
             refresh_view()
         end)
     end)
@@ -1604,7 +1691,7 @@ local function slot_proto_issue_row(content, bi)
                 failed(pe.name, err)
                 return
             end
-            proto_updated_prompt()
+            proto_updated_prompt(pe)
             refresh_view()
         end)
     end)
@@ -2074,7 +2161,7 @@ local function catalog_row(content, e)
     nav.tap(row, function() app_menu(entry, inst) end)
 end
 
--- The pinned LoRa Protocols page: every protocol package, rendered like an
+-- The pinned Protocols page: every protocol package, rendered like an
 -- app row (name, version, [Protocol] badge, description, state).
 show_protocols = function()
     cur_cat, cur_updates, cur_others = PROTO_CAT, false, false
@@ -2285,7 +2372,7 @@ local function update_all()
     local function add_package(pe)
         if packages[pe.id] then return end
         packages[pe.id] = true
-        jobs[#jobs + 1] = { name = pe.name, proto = true, run = function(done)
+        jobs[#jobs + 1] = { name = pe.name, proto = package_has_lora(pe), run = function(done)
             run_proto_install(pe, nil, done)
         end }
     end
@@ -2410,7 +2497,7 @@ show_updates = function()
 end
 
 -- Category root: an "Updates (N)" button when updates are pending, the pinned
--- LoRa Protocols and Themes buttons (whenever the catalog carries those),
+-- Protocols and Themes buttons (whenever the catalog carries those),
 -- then one button per app category.
 show_browse = function()
     cur_cat, cur_updates, cur_others = nil, false, false

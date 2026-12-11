@@ -145,7 +145,7 @@ The LoRa protocol is not baked into the firmware — it runs as an installable p
 - "None" is a real choice: the device boots with the LoRa radio parked and everything else works.
 - If the selected protocol is not installed, the device boots with the radio off and says so with a notification — nothing is substituted silently.
 
-Bluetooth is its own slot (**Settings > Ble**): the MeshCore phone-app link is a BLE protocol that requires the MeshCore LoRa protocol running. There is no Meshtastic BLE protocol yet, so phone apps only pair while MeshCore is active.
+Bluetooth is its own slot (**Settings > Ble**), one protocol at a time: the MeshCore phone-app link is a BLE protocol that requires the MeshCore LoRa protocol running (there is no Meshtastic BLE protocol yet, so phone apps only pair while MeshCore is active), and **Bluetooth Input** (a download, in the App Library's Protocols) connects Bluetooth LE keyboards, mice and gamepads: pair them in Tools > Bluetooth Devices, map a gamepad in the Gamepad app. Settings > Ble lists every paired device, phones included, and removes one when the store is full.
 
 Protocols update through the App Library like apps do; a protocol update takes effect at the next reboot. Nothing about protocols installs in the background: picking a protocol app whose protocol is missing asks first, and installing a protocol asks before downloading its apps.
 

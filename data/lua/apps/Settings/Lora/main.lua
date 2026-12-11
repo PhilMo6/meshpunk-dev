@@ -1,6 +1,6 @@
 -- Settings/Lora — choose which LoRa protocol runs the radio.
 -- Protocols are installable packages (MeshCore ships preinstalled; others
--- come from the App Library's LoRa Protocols category) living in
+-- come from the App Library's Protocols category) living in
 -- L:/meshpunk/lora_protos/<id>/ and loaded at boot; "none" boots with the
 -- LoRa chip parked (no protocol at all). The choice is the firmware
 -- lora_protocol pref; switching takes effect on reboot. The selection is
@@ -131,7 +131,7 @@ if caps.antenna_switch and _radio_antenna then
 end
 
 content:Label {
-    text = "Protocols install from the App Library (LoRa Protocols). Your selection is honored on every boot; a selected protocol that is not installed boots with the radio off. Bluetooth is a separate slot - see Settings > Ble.",
+    text = "Protocols install from the App Library (Protocols). Your selection is honored on every boot; a selected protocol that is not installed boots with the radio off. Bluetooth is a separate slot - see Settings > Ble.",
     w = lvgl.PCT(100),
 }
 

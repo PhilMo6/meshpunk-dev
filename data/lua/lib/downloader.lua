@@ -341,6 +341,20 @@ end
 --   mic | camera             the chip is there           _device_caps().mic / .camera (a name)
 --   psram>=N                 at least N MB PSRAM         _device_caps().psram_mb
 --   slots                    the protocol-slot bindings  _proto_slots is a function
+--   <slot>_abi>=N            the slot loads modules of   _proto_slots()[i].abi of the
+--                            ABI N (e.g. ble_abi>=3)     slot named <slot>
+
+-- The newest module ABI the named slot loads; 0 when the firmware has no
+-- such slot or does not report it (_proto_slots gained `abi` with BLE ABI 3).
+local function slot_abi(slot)
+    if type(_proto_slots) ~= "function" then return 0 end
+    local ok, list = pcall(_proto_slots)
+    if not ok or type(list) ~= "table" then return 0 end
+    for _, s in ipairs(list) do
+        if s.slot == slot then return tonumber(s.abi) or 0 end
+    end
+    return 0
+end
 
 -- The build target of this device's ELF modules.
 function M.target()
@@ -383,6 +397,8 @@ local function token_holds(tok, f, caps)
     if n then
         return type(caps.psram_mb) == "number" and caps.psram_mb >= tonumber(n)
     end
+    local slot, abi = tok:match("^([%a%d]+)_abi>=(%d+)$")
+    if slot then return slot_abi(slot) >= tonumber(abi) end
     return f[tok] == true
 end
 
@@ -392,6 +408,7 @@ local function token_reason(tok)
     if b then return (BOARD_LABEL[b] or b) .. " only" end
     local n = tok:match("^psram>=(%d+)$")
     if n then return "needs " .. n .. " MB PSRAM" end
+    if tok:match("^[%a%d]+_abi>=%d+$") then return "needs newer firmware" end
     local R = {
         xtensa = "ESP32-S3 devices only", rv32 = "T-Display P4 only",
         esp32s3 = "ESP32-S3 devices only", esp32p4 = "T-Display P4 only",

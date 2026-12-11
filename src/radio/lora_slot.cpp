@@ -218,7 +218,6 @@ static const ProtoSlotDesc s_desc = {
     "meshcore",                 // default_id
     false,                      // live
     nullptr,                    // present
-    true,                       // on_card
     lora_selected,              // selected
     true,                       // runs_unstarted
     false,                      // unlocked_startstop

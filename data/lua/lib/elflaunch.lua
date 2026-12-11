@@ -107,10 +107,19 @@ function M.launch(name, args, stack_kb, on_cancel)
     if fits then return go() end
     local title = name .. ": not enough memory"
     if ble then
+        -- Bluetooth Input running: its keyboards, mice and pads stop too.
+        local input_note = ""
+        if type(_proto_slots) == "function" then
+            for _, s in ipairs(_proto_slots()) do
+                if s.slot == "ble" and s.active == "blehid" then
+                    input_note = " Bluetooth keyboards, mice and gamepads stop until then."
+                end
+            end
+        end
         prompt(title,
             string.format("%s needs %d KB of internal memory and the largest free block "
-                .. "is %d KB. Turn Bluetooth off until the game exits?",
-                name, need, largest),
+                .. "is %d KB. Turn Bluetooth off until the game exits?%s",
+                name, need, largest, input_note),
             "Turn off, play",
             function()
                 paused = _proto_launch_pause("ble", true)

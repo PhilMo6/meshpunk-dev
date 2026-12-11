@@ -133,7 +133,11 @@ static const BleHostApi* H = nullptr;
 static BhDev*   s_dev = nullptr;          // BH_DEV_MAX entries while started
 static bool     s_started = false;
 static bool     s_central = false;
-static bool     s_pair_scan = false;       // the app's pairing scan
+static bool     s_pair_scan = false;       // the app wants the pairing scan
+static bool     s_pair_running = false;    // the pairing scan runs (a connect attempt stops it;
+                                           // scans_update starts it again after)
+static uint32_t s_pair_seen = 0;           // ms: the app last asked for its results
+#define BH_PAIR_IDLE_MS 15000              // unread that long: the app is gone, the scan stops
 static bool     s_bg_scan = false;         // the reconnect scan
 static bool     s_connecting = false;      // a link_connect runs (one at a time)
 static int      s_max_devices = BH_DEV_MAX;
@@ -210,11 +214,16 @@ static BhDev* dev_by_addr(const uint8_t* a) {
     return nullptr;
 }
 
+// A slot for a device: a free one, else the slot of a failed attempt (its
+// failure has been shown; a failed device that keeps its bond comes back
+// from the bond list at the next start).
 static BhDev* dev_free(void) {
     int used = 0;
-    for (int i = 0; i < BH_DEV_MAX; i++) if (s_dev[i].state != BH_FREE) used++;
+    for (int i = 0; i < BH_DEV_MAX; i++)
+        if (s_dev[i].state != BH_FREE && s_dev[i].state != BH_FAILED) used++;
     if (used >= s_max_devices) return nullptr;
     for (int i = 0; i < BH_DEV_MAX; i++) if (s_dev[i].state == BH_FREE) return &s_dev[i];
+    for (int i = 0; i < BH_DEV_MAX; i++) if (s_dev[i].state == BH_FAILED) return &s_dev[i];
     return nullptr;
 }
 
@@ -353,6 +362,7 @@ static bool dev_connect(BhDev* d) {
     const int link = H->link_connect(d->addr, d->addr_type, 10000);
     // link_connect stops a running discovery (ble_proto_abi.h).
     s_bg_scan = false;
+    s_pair_running = false;
     if (link < 0) return false;
     s_connecting = true;
     d->link = (int8_t)link;
@@ -616,6 +626,29 @@ static void dev_ticks(void) {
 
 static void reload_bonds(void);
 
+// After lost events: every device's state is set again from its link as
+// the central reports it now. A connection whose CONNECT or DISCONNECT went
+// missing is found by its link state; one in the middle of its setup (a
+// lost READ, WRITE or DISCOVERED would leave it waiting for ever) is ended,
+// and reconnects by itself like any paired device.
+static void resync(void) {
+    s_connecting = false;
+    for (int i = 0; i < BH_DEV_MAX; i++) {
+        BhDev* d = &s_dev[i];
+        if (d->state < BH_CONNECTING || d->state > BH_READY) continue;
+        BleLinkInfo li;
+        if (!H->link_info(d->link, &li) || li.state == BLE_LINK_FREE) {
+            dev_drop(d, d->pairing ? BH_FAILED : BH_AWAY);
+            continue;
+        }
+        if (li.state == BLE_LINK_CONNECTING) {
+            s_connecting = true;
+            continue;
+        }
+        if (d->state != BH_READY) dev_fail(d, "events were lost during the setup", 0);
+    }
+}
+
 static void on_event(const BleEvent* e) {
     BhDev* d = dev_by_link(e->link);
     switch (e->kind) {
@@ -635,8 +668,33 @@ static void on_event(const BleEvent* e) {
         return;
     case BLE_EV_ENC: {
         if (!d) return;
-        if (e->status != 0) { dev_fail(d, "pairing failed", e->status); return; }
+        // Only the encryption this sequence waits for moves it on; a later
+        // one (a key refresh, a second encryption of the same link) changes
+        // nothing.
+        if (d->state != BH_SECURING) return;
+        if (e->status != 0) {
+            if (d->pairing) {
+                dev_fail(d, "pairing failed", e->status);
+            } else {
+                // A paired device that no longer has the keys: it is not
+                // reconnected again by itself (that would repeat forever).
+                const int link = d->link;
+                dev_drop(d, BH_FAILED);
+                snprintf(d->reason, sizeof(d->reason), "lost its pairing: remove it in Settings > Ble");
+                H->host.log("blehid: %s: encryption failed (%ld): %s", d->name, (long)e->status,
+                            d->reason);
+                if (link >= 0) H->link_disconnect(link);
+            }
+            return;
+        }
         d->passkey = 0;
+        // From here the device is known by its identity address (a device
+        // that advertises with a private address is bonded under it).
+        BleLinkInfo li;
+        if (H->link_info(d->link, &li) && li.state == BLE_LINK_UP) {
+            memcpy(d->addr, li.id_addr, 6);
+            d->addr_type = li.id_addr_type;
+        }
         static const uint16_t kSvcs[3] = { 0x1812, 0x180A, 0x1800 };
         d->state = BH_DISCOVERING;
         if (!H->gatt_discover(d->link, kSvcs, 3)) dev_fail(d, "discovery refused", 0);
@@ -681,7 +739,9 @@ static void on_event(const BleEvent* e) {
         reload_bonds();
         return;
     case BLE_EV_OVERFLOW:
-        H->host.log("blehid: %lu Bluetooth events lost", (unsigned long)e->value);
+        H->host.log("blehid: %lu Bluetooth events lost: devices resynchronised",
+                    (unsigned long)e->value);
+        resync();
         return;
     }
 }
@@ -693,7 +753,11 @@ static void reload_bonds(void) {
     if (n < 0) return;
     for (int i = 0; i < BH_DEV_MAX; i++) {
         BhDev* d = &s_dev[i];
+        // A connection being set up is left alone: a device that pairs again
+        // after losing its keys has its old bond deleted on the way (the
+        // stack retries the pairing), and the new bond comes at its end.
         if (d->state == BH_FREE || d->pairing) continue;
+        if (d->state >= BH_CONNECTING && d->state <= BH_CONFIG) continue;
         bool kept = false;
         for (int k = 0; k < n && !kept; k++)
             kept = memcmp(s_bonds[k].addr, d->addr, 6) == 0;
@@ -734,7 +798,18 @@ static bool any_away(void) {
 // the app asks for it, else the reconnect scan (passive, 300 / 30 ms) while a
 // paired device is away and no connection attempt runs, else none.
 static void scans_update(void) {
-    if (s_pair_scan) return;   // the app's scan runs; it also finds the away devices
+    if (s_pair_scan && H->host.millis32() - s_pair_seen > BH_PAIR_IDLE_MS) {
+        // Nobody reads the results (the app was left without stopping it).
+        if (s_pair_running) H->scan_stop();
+        s_pair_scan = s_pair_running = false;
+        H->host.log("blehid: pairing scan stopped: its results went unread");
+    }
+    if (s_pair_scan) {
+        // The app's scan (it also finds the away devices); started again
+        // once a connection attempt that stopped it is over.
+        if (!s_pair_running && !s_connecting) s_pair_running = H->scan_start(true, 60, 30);
+        return;
+    }
     const bool want_bg = !s_connecting && any_away();
     if (want_bg && !s_bg_scan) {
         s_bg_scan = H->scan_start(false, 300, 30);
@@ -851,11 +926,17 @@ static int l_scan(void* Lv) {
     if (on) {
         if (s_bg_scan) { H->scan_stop(); s_bg_scan = false; }
         s_nfound = 0;
-        if (!H->scan_start(true, 60, 30)) return fail(L, "the scan did not start");
+        s_pair_seen = H->host.millis32();
+        // During a connection attempt the stack cannot discover: the scan
+        // starts when the attempt is over (scans_update).
+        if (!s_connecting && !s_pair_running) {
+            s_pair_running = H->scan_start(true, 60, 30);
+            if (!s_pair_running) return fail(L, "the scan did not start");
+        }
         s_pair_scan = true;
     } else if (s_pair_scan) {
-        H->scan_stop();
-        s_pair_scan = false;
+        if (s_pair_running) H->scan_stop();
+        s_pair_scan = s_pair_running = false;
     }
     lua_pushboolean(L, 1);
     return 1;
@@ -864,6 +945,7 @@ static int l_scan(void* Lv) {
 static int l_found(void* Lv) {
     lua_State* L = (lua_State*)Lv;
     const uint32_t now = H->host.millis32();
+    s_pair_seen = now;
     lua_createtable(L, s_nfound, 0);
     for (int i = 0; i < s_nfound; i++) {
         char a[18];
@@ -888,6 +970,8 @@ static int l_pair(void* Lv) {
     for (int i = 0; i < BH_DEV_MAX; i++)
         if (s_dev[i].pairing && s_dev[i].state >= BH_CONNECTING && s_dev[i].state < BH_READY)
             return fail(L, "another pairing runs");
+    // One connection attempt at a time (a paired device may be reconnecting).
+    if (s_connecting) return fail(L, "a device is connecting: try again in a moment");
     BhDev* d = dev_by_addr(a);
     if (d && d->state != BH_FAILED && d->state != BH_AWAY) return fail(L, "that device is connected");
     if (d && d->state == BH_FAILED) {
@@ -907,7 +991,10 @@ static int l_pair(void* Lv) {
         for (int i = 0; i < s_nfound; i++)
             if (memcmp(s_found[i].addr, a, 6) == 0) memcpy(d->name, s_found[i].name, sizeof(d->name));
     }
-    if (s_pair_scan) { H->scan_stop(); s_pair_scan = false; }
+    if (s_pair_scan) {
+        if (s_pair_running) H->scan_stop();
+        s_pair_scan = s_pair_running = false;
+    }
     if (s_bg_scan)   { H->scan_stop(); s_bg_scan = false; }
     d->pairing = d->state != BH_AWAY;
     d->state = BH_FREE;   // dev_connect sets CONNECTING
@@ -1002,7 +1089,7 @@ static bool bh_start(void) {
     memset(s_dev, 0, sizeof(BhDev) * BH_DEV_MAX);
     for (int i = 0; i < BH_DEV_MAX; i++) s_dev[i].link = -1;
     s_nfound = 0;
-    s_pair_scan = s_bg_scan = s_connecting = false;
+    s_pair_scan = s_pair_running = s_bg_scan = s_connecting = false;
     s_feed_head = s_feed_count = 0;
     const char* dir = H->host.data_dir();
     snprintf(s_dir, sizeof(s_dir), "%s", dir ? dir : "");
@@ -1042,7 +1129,7 @@ static void bh_stop(void) {
     if (H && H->input) { H->input->set_held(none, 0); H->input->mods(0); H->input->pointer(0, 0, 0, 0); }
     if (s_central) H->central_close();
     s_central = false;
-    s_pair_scan = s_bg_scan = s_connecting = false;
+    s_pair_scan = s_pair_running = s_bg_scan = s_connecting = false;
     tables_free();
 }
 

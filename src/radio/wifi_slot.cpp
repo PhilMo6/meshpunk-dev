@@ -187,7 +187,6 @@ static const ProtoSlotDesc s_desc = {
     "station",                  // default_id
     true,                       // live
     nullptr,                    // present
-    false,                      // on_card
     nullptr,                    // selected
     false,                      // runs_unstarted
     true,                       // unlocked_startstop

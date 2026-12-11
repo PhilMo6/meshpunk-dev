@@ -153,7 +153,6 @@ static const ProtoSlotDesc s_desc = {
     BLE_SLOT_DEFAULT,           // default_id
     true,                       // live
     nullptr,                    // present
-    false,                      // on_card
     nullptr,                    // selected
     false,                      // runs_unstarted
     false,                      // unlocked_startstop

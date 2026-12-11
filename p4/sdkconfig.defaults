@@ -94,6 +94,11 @@ CONFIG_BT_NIMBLE_SM_LEGACY=y
 CONFIG_BT_NIMBLE_SM_SC=y
 CONFIG_BT_NIMBLE_NVS_PERSIST=y
 CONFIG_BT_NIMBLE_MAX_BONDS=8
+# No silent connection re-attempt: with it, a central link that drops with
+# reason 0x3E is reconnected by the host itself and the drop never reaches
+# the link's callback (ble_hs_hci_evt.c), so the central would hold a dead
+# link; the protocol reconnects on its own terms.
+CONFIG_BT_NIMBLE_ENABLE_CONN_REATTEMPT=n
 CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
 CONFIG_BT_NIMBLE_50_FEATURE_SUPPORT=n
 CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y

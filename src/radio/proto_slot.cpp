@@ -200,7 +200,9 @@ static void call_unlock(ProtoSlot* s, bool own) {
 #define SLOT_TASK_STACK 4096
 #define SLOT_TASK_PRIO  3
 #define SLOT_TASK_CORE  1
-#define SLOT_TASK_WAIT_MS 1000   // the longest wait for the task to end at a stop
+// The longest wait for the task to end at a stop: one loop() pass, which can
+// hold a Bluetooth host call waiting up to 2 s on an unresponsive controller.
+#define SLOT_TASK_WAIT_MS 5000
 
 static void slot_task_body(void* arg) {
     ProtoSlot* s = (ProtoSlot*)arg;
@@ -247,18 +249,18 @@ static bool start_protocol(ProtoSlot* s) {
 
 // Ends the slot task, if there is one: told to quit, then waited for (one
 // pass of loop() at most). Called after running was set false and before
-// the protocol's stop(). A task that does not end in time is left (it holds
-// no lock between passes and its pass sees running false), logged and
-// posted to the bell.
+// the protocol's stop(). A task that does not end in time is a protocol
+// stuck inside loop(): going on would run its stop() and unload its code
+// under it, so the firmware stops there, loudly (logged, then abort: the
+// panic record names it at the next boot).
 static void task_end(ProtoSlot* s) {
     if (!s->own_task) return;
     s->task_quit = true;
     if (xSemaphoreTake(s->task_done, pdMS_TO_TICKS(SLOT_TASK_WAIT_MS)) != pdTRUE) {
-        SLog.printf("[%s] '%s': the slot task did not end within %u ms\n", s->desc->tag,
-                    s->active, (unsigned)SLOT_TASK_WAIT_MS);
-        char nbuf[96];
-        snprintf(nbuf, sizeof(nbuf), "%s protocol '%s' did not stop", s->desc->label, s->active);
-        notify_post(nbuf);
+        // Written straight to the console (SLog is queued; abort follows).
+        esp_rom_printf("[%s] '%s': the slot task did not end within %u ms: its loop() is stuck\n",
+                       s->desc->tag, s->active, (unsigned)SLOT_TASK_WAIT_MS);
+        abort();
     }
     s->task = nullptr;
     s->own_task = false;
@@ -559,9 +561,8 @@ static bool find_in_folder(fs::FS& fs, const char* folder, const char* ending,
 }
 
 // The module file (<elf_suffix><ELF_ARCH_EXT>) of <id> for row d, in
-// LittleFS:<dir>/<id>, then, for a row with on_card when the card mounted at
-// boot, in the card's <dir>/<id>. *card: it was found on the card. False when
-// there is none.
+// LittleFS:<dir>/<id>, then, when the card mounted at boot, in the card's
+// <dir>/<id>. *card: it was found on the card. False when there is none.
 static bool find_module_file(const ProtoSlotDesc* d, const char* id, char* out, size_t out_sz,
                              bool* card) {
     char folder[96];
@@ -570,7 +571,7 @@ static bool find_module_file(const ProtoSlotDesc* d, const char* id, char* out, 
     snprintf(ending, sizeof(ending), "%s%s", d->elf_suffix, ELF_ARCH_EXT);
     *card = false;
     if (find_in_folder(LittleFS, folder, ending, out, out_sz)) return true;
-    if (!d->on_card || !sd_mounted) return false;
+    if (!sd_mounted) return false;
     sd_spi_take();
     const bool found = find_in_folder(sd_dev_fs(), folder, ending, out, out_sz);
     sd_spi_release();
@@ -723,14 +724,9 @@ static AcqResult acquire(ProtoSlot* s, const char* id, Acquired* a) {
     char file[64];
     bool card = false;
     if (!find_module_file(d, id, file, sizeof(file), &card)) {
-        if (d->on_card) {
-            SLog.printf("[%s] '%s' requested but no %s%s in L:%s/%s or S:%s/%s — %s\n",
-                        d->tag, id, d->elf_suffix, ELF_ARCH_EXT, d->dir, id, d->dir, id,
-                        d->off_text);
-        } else {
-            SLog.printf("[%s] '%s' requested but no %s%s in L:%s/%s\n",
-                        d->tag, id, d->elf_suffix, ELF_ARCH_EXT, d->dir, id);
-        }
+        SLog.printf("[%s] '%s' requested but no %s%s in L:%s/%s or S:%s/%s — %s\n",
+                    d->tag, id, d->elf_suffix, ELF_ARCH_EXT, d->dir, id, d->dir, id,
+                    d->off_text);
         return ACQ_NOT_INSTALLED;
     }
     snprintf(a->path, sizeof(a->path), "%s:%s/%s/%s", card ? "S" : "L", d->dir, id, file);
@@ -1037,6 +1033,31 @@ void proto_slot_flush_all(void) {
 
 // ── Switching ───────────────────────────────────────────────────────────────
 
+// The reason proto_slot_apply returns for an acquire refusal r (a text in
+// s->reason when it names something).
+static const char* acquire_reason(ProtoSlot* s, AcqResult r, const Acquired* a) {
+    switch (r) {
+    case ACQ_NOT_INSTALLED:
+        snprintf(s->reason, sizeof(s->reason), "unknown %s protocol", s->desc->label);
+        return s->reason;
+    case ACQ_NEEDS:
+        snprintf(s->reason, sizeof(s->reason), "needs a different %s protocol running",
+                 a->dep_label);
+        return s->reason;
+    case ACQ_PAIR:
+        snprintf(s->reason, sizeof(s->reason), "does not match the installed %s protocol",
+                 a->dep_id);
+        return s->reason;
+    case ACQ_LOAD:    return "elf load failed";
+    case ACQ_TOO_NEW: return "needs newer firmware";
+    case ACQ_TOO_OLD: return "built for an older firmware";
+    case ACQ_ID:      return "package id mismatch";
+    case ACQ_CHIP:    return "chip not found";
+    case ACQ_OK:      break;
+    }
+    return nullptr;
+}
+
 bool proto_slot_apply(ProtoSlot* s, const char* id, bool persist, const char** reason) {
     if (reason) *reason = nullptr;
     const ProtoSlotDesc* d = s->desc;
@@ -1092,37 +1113,11 @@ bool proto_slot_apply(ProtoSlot* s, const char* id, bool persist, const char** r
         }
     }
 
-    // The target is loaded and checked while the current protocol runs.
-    Acquired a;
-    AcqResult r = acquire(s, want, &a);
-    if (r != ACQ_OK) {
-        if (reason) {
-            switch (r) {
-            case ACQ_NOT_INSTALLED:
-                snprintf(s->reason, sizeof(s->reason), "unknown %s protocol", d->label);
-                *reason = s->reason;
-                break;
-            case ACQ_NEEDS:
-                snprintf(s->reason, sizeof(s->reason), "needs a different %s protocol running",
-                         a.dep_label);
-                *reason = s->reason;
-                break;
-            case ACQ_PAIR:
-                snprintf(s->reason, sizeof(s->reason), "does not match the installed %s protocol",
-                         a.dep_id);
-                *reason = s->reason;
-                break;
-            case ACQ_LOAD:    *reason = "elf load failed"; break;
-            case ACQ_TOO_NEW: *reason = "needs newer firmware"; break;
-            case ACQ_TOO_OLD: *reason = "built for an older firmware"; break;
-            case ACQ_ID:      *reason = "package id mismatch"; break;
-            case ACQ_CHIP:    *reason = "chip not found"; break;
-            case ACQ_OK:      break;
-            }
-        }
-        return false;
-    }
-
+    // The current protocol is stopped and unloaded first, then the target is
+    // loaded and checked: the pool holds one protocol module of the slot at
+    // a time. A target refused there leaves the slot without a protocol (the
+    // row's built-in "none", not started) and returns the reason; the saved
+    // choice is not changed.
     bool ok = true;
     bool started = false;
     lua_surface_close(s);
@@ -1145,7 +1140,18 @@ bool proto_slot_apply(ProtoSlot* s, const char* id, bool persist, const char** r
         s->mod = nullptr;
     }
     MESH_UNLOCK();
-    if (!a.ops) {
+    // Loaded and checked outside the row lock, as at boot: the slot is empty
+    // (no ops, not running), so the mesh task does not wait for the file
+    // read and the link.
+    row_unlock(s);
+    Acquired a;
+    const AcqResult r = acquire(s, want, &a);
+    row_lock(s);
+    if (r != ACQ_OK) {
+        if (reason) *reason = acquire_reason(s, r, &a);
+        ok = false;
+        hold_none(s);
+    } else if (!a.ops) {
         // "none" in a row without a built-in "none": the slot stays empty.
         hold_none(s);
     } else if (!init_acquired(s, &a, want)) {
@@ -1280,9 +1286,9 @@ int proto_slot_list(const ProtoSlot* s, void (*cb)(const char* id, bool builtin,
     char ending[48];
     snprintf(ending, sizeof(ending), "%s%s", d->elf_suffix, ELF_ARCH_EXT);
     n += list_module_folders(LittleFS, d->dir, ending, false, cb, ctx);
-    // The card is a second module folder of an on_card row, looked at after
-    // the internal drive.
-    if (d->on_card && sd_mounted) {
+    // The card is the second module folder, looked at after the internal
+    // drive.
+    if (sd_mounted) {
         sd_spi_take();
         n += list_module_folders(sd_dev_fs(), d->dir, ending, true, cb, ctx);
         sd_spi_release();

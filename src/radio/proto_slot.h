@@ -43,7 +43,9 @@ struct ProtoSlotDesc {
     const char* off_text;      // what a notice says the radio is without a protocol: "BLE off"
     const char* resume_fail_text;  // bell text when the slot does not come back after a module run
     const char* pref_key;      // key of the saved choice in the settings file: "ble_protocol"
-    const char* dir;           // folder of the slot's modules on the internal drive: "/meshpunk/ble_protos"
+    const char* dir;           // folder of the slot's modules on each drive: "/meshpunk/ble_protos"
+                               // (a module is installed on the internal drive or on the SD
+                               // card, the user's choice; the internal drive is looked at first)
     const char* elf_suffix;    // module file name ending before ELF_ARCH_EXT: ".bleproto"
     const char* export_sym;    // the module's exported table: "bleproto_ops"
     uint32_t    abi_min;       // module ABI versions this firmware loads, both ends included
@@ -58,8 +60,6 @@ struct ProtoSlotDesc {
     const char* default_id;    // the choice when the settings file has none or an invalid one
     bool        live;          // true: a new choice runs at once; false: after a restart
     bool        (*present)(void);      // the slot's chip answered at boot; NULL = always there
-    bool        on_card;       // true: a module may also be installed in `dir` on the SD
-                               // card; the internal drive is looked at first
     void        (*selected)(const char* id);   // called with the id the slot is about to hold,
                                // before that protocol's init() (also a built-in, also
                                // "none"); NULL = nothing to do
@@ -122,7 +122,10 @@ void proto_slot_loop_all(void);
 // functions run under that lock in place of the mesh lock; flush() takes
 // both, the mesh lock first. The task ends at every stop (a stop, a switch,
 // a standby, a module run's pause) before the protocol's stop() is called,
-// and the next start() asks again. Refused (false, logged) outside start()
+// and the next start() asks again; a task that has not ended 5 s after it
+// was told to (a loop() stuck) stops the firmware with abort(), since
+// stop() and the unload would otherwise run under it. Refused (false,
+// logged) outside start()
 // and for a protocol whose ProtoOps.needs names another protocol. A task
 // that cannot be created fails the start: the protocol's stop() is called
 // and the start is logged and posted as failed.
@@ -152,14 +155,17 @@ void proto_slot_flush_all(void);
 
 // Change a live slot's protocol now. An id that is not 1 to 23 characters of
 // [a-z0-9_] is refused with the reason "invalid id", on a live slot and on
-// one that is not. The target is loaded and checked while the current
-// protocol still runs; a refusal (unknown id, ABI out of range, id mismatch,
-// dependency not active, chip absent) changes nothing, returns false and
-// sets *reason. Then the current protocol is stopped and unloaded
-// and the target is initialised and started; if that fails the slot is left
-// empty or not running, false is returned and *reason says which step
-// failed. persist true also makes `id` the saved choice (the caller writes
-// the settings file); persist false leaves the saved choice untouched.
+// one that is not. A refusal found without the target's file (chip absent,
+// another slot's protocol needs the current one) changes nothing, returns
+// false and sets *reason. Then the current protocol is stopped and
+// unloaded, and only then is the target loaded, checked, initialised and
+// started (one module of the slot in the pool at a time); a refusal or
+// failure there (unknown id, load failed, ABI out of range, id mismatch,
+// dependency not active, init or start failed) leaves the slot empty or
+// not running, returns false and sets *reason. Only an apply that
+// succeeds changes the saved choice: persist true makes `id` the saved
+// choice (the caller writes the settings file); persist false leaves it
+// untouched.
 // An apply reached from inside the slot's own protocol (one of its Lua
 // bindings or its lua_tick is on the stack) is refused. Launch-pause and
 // standby marks of the slot are dropped by a switch.

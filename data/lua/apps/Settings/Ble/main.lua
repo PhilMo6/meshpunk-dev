@@ -37,6 +37,100 @@ local status = content:Label { text = "", w = lvgl.PCT(100), h = 16 }
 local picker = protopick.section(content, "ble", { status = status })
 local refresh_rows = picker.refresh
 
+-- ── Paired devices ──────────────────────────────────────────────────────────
+-- Every bond of the Bluetooth stack, whoever made it (the phone link,
+-- Bluetooth Input): _ble_bonds() / _ble_bond_forget(). The store holds a
+-- fixed number of bonds; here they are seen and removed. A fixed pool of
+-- blocks (one per bond the store can hold) is made once and shown or hidden,
+-- so no focused button is ever deleted under the nav scope. The list is
+-- only readable while a protocol has Bluetooth up.
+local OWNER_NAMES = {
+    meshcore_companion = "Phone link",
+    blehid = "Bluetooth Input",
+}
+local bonds_avail = type(_ble_bonds) == "function"
+local refresh_bonds = function() end
+
+if bonds_avail then
+    local head = content:Label { text = "-- Paired devices --", w = lvgl.PCT(100), h = 16 }
+    local off_lbl = content:Label { text = "", w = lvgl.PCT(100) }
+    local blocks = {}
+    local POOL = 8
+    for i = 1, POOL do
+        local b = {}
+        b.lbl = content:Label { text = "", w = lvgl.PCT(100) }
+        b.btn = content:Button { w = lvgl.PCT(100), h = lvgl.SIZE_CONTENT }
+        b.btn_lbl = b.btn:Label { text = "Remove", w = lvgl.PCT(100) }
+        b.lbl:add_flag(lvgl.FLAG.HIDDEN)
+        b.btn:add_flag(lvgl.FLAG.HIDDEN)
+        -- Refresh ticks (2 s each) the "Tap again to remove" stays armed.
+        b.armed = 0
+        b.btn:onClicked(function()
+            if not b.bond then return end
+            if b.armed > 0 then
+                local ok, why = _ble_bond_forget(b.bond.addr, b.bond.type)
+                status.text = ok and ("Removed " .. b.name) or ("Not removed: " .. tostring(why))
+                b.armed = 0
+                b.btn_lbl.text = "Remove"
+                refresh_bonds()
+            else
+                b.armed = 3
+                b.btn_lbl.text = "Tap again to remove"
+            end
+        end)
+        blocks[i] = b
+    end
+
+    refresh_bonds = function()
+        local r, why = _ble_bonds()
+        if not r then
+            head.text = "-- Paired devices --"
+            off_lbl.text = "Bluetooth is off: select a protocol to see and remove paired devices"
+            off_lbl:clear_flag(lvgl.FLAG.HIDDEN)
+            for _, b in ipairs(blocks) do
+                b.bond = nil
+                b.lbl:add_flag(lvgl.FLAG.HIDDEN)
+                b.btn:add_flag(lvgl.FLAG.HIDDEN)
+            end
+            return
+        end
+        head.text = string.format("-- Paired devices (%d of %d) --", #r.list, r.capacity)
+        if #r.list == 0 then
+            off_lbl.text = "No paired devices"
+            off_lbl:clear_flag(lvgl.FLAG.HIDDEN)
+        else
+            off_lbl:add_flag(lvgl.FLAG.HIDDEN)
+        end
+        for i, b in ipairs(blocks) do
+            local d = r.list[i]
+            if d then
+                local name = (d.label ~= "" and d.label) or ("Paired device " .. d.addr)
+                local who = OWNER_NAMES[d.owner] or d.owner
+                local line2 = (who ~= "" and (who .. ", ") or "")
+                              .. (d.connected and "connected" or "not connected")
+                -- A different bond in this block: the pending confirm is dropped.
+                if not b.bond or b.bond.addr ~= d.addr then
+                    b.armed = 0
+                    b.btn_lbl.text = "Remove"
+                elseif b.armed > 0 then
+                    b.armed = b.armed - 1
+                    if b.armed == 0 then b.btn_lbl.text = "Remove" end
+                end
+                b.bond, b.name = d, name
+                b.lbl.text = name .. "\n" .. line2
+                b.lbl:clear_flag(lvgl.FLAG.HIDDEN)
+                b.btn:clear_flag(lvgl.FLAG.HIDDEN)
+            else
+                b.bond = nil
+                b.armed = 0
+                b.lbl:add_flag(lvgl.FLAG.HIDDEN)
+                b.btn:add_flag(lvgl.FLAG.HIDDEN)
+            end
+        end
+    end
+    refresh_bonds()
+end
+
 -- ── MeshCore app link (companion) ───────────────────────────────────────────
 -- The companion bindings are compiled out on builds without it; the protocol
 -- slot above always exists.
@@ -123,14 +217,18 @@ end
 apps.add_timer { period = 2000, cb = function()
     refresh_conn()
     refresh_rows()
+    refresh_bonds()
 end }
 
 else
-    apps.add_timer { period = 2000, cb = refresh_rows }
+    apps.add_timer { period = 2000, cb = function()
+        refresh_rows()
+        refresh_bonds()
+    end }
 end -- companion_avail
 
 content:Label {
-    text = "BLE and LoRa are separate radios and run at the same time. The MeshCore app link carries the MeshCore mesh to the phone app, so it needs the MeshCore protocol running (Settings > Lora).",
+    text = "BLE and LoRa are separate radios and run at the same time. The MeshCore app link carries the MeshCore mesh to the phone app, so it needs the MeshCore protocol running (Settings > Lora). Bluetooth Input connects Bluetooth keyboards, mice and gamepads; pair them in the Bluetooth Devices app. Paired devices share one store: remove one here when it is full.",
     w = lvgl.PCT(100),
 }
 

@@ -419,6 +419,11 @@ struct CenLink {
     int           count;        // entries in the table
     int           value_len;    // bytes of the last read
     uint16_t      op_handle;    // the attribute of the read or write that runs
+    // FREE again, but the event that freed it (a DISCONNECT, a failed
+    // CONNECT) has not been read yet: the link is not handed out again until
+    // event_read delivers that event, so the protocol never sees an old
+    // link's events land on a new connection with the same number.
+    bool          held;
 };
 
 // The central's memory: one PSRAM block, from central_open to central_close.
@@ -441,6 +446,13 @@ static void cen_post(const BleEvent& e) {
     portENTER_CRITICAL(&s_cen_mux);
     if (s_cen) {
         if (s_cen->ev_count == BLE_CEN_RING) {
+            // The oldest event is replaced. When it is the one that freed a
+            // link, the link is released here (its reader never sees it).
+            const int oldest = (s_cen->ev_head - s_cen->ev_count + BLE_CEN_RING) % BLE_CEN_RING;
+            const BleEvent& old = s_cen->ring[oldest];
+            if ((old.kind == BLE_EV_DISCONNECT || (old.kind == BLE_EV_CONNECT && old.status != 0)) &&
+                old.link >= 0 && old.link < BLE_LINKS_MAX)
+                s_cen->links[old.link].held = false;
             s_cen->ev_count--;
             first_loss = s_cen->ev_lost == 0;
             s_cen->ev_lost++;
@@ -505,6 +517,7 @@ static int cen_gap_event(struct ble_gap_event* ev, void* arg) {
             L->conn = ev->connect.conn_handle;
         } else {
             L->state = BLE_LINK_FREE;
+            L->held = true;
         }
         portEXIT_CRITICAL(&s_cen_mux);
         cen_event(BLE_EV_CONNECT, li, ev->connect.status, 0, 0);
@@ -514,6 +527,7 @@ static int cen_gap_event(struct ble_gap_event* ev, void* arg) {
         // (ble_gap_conn_broken fails the procedures before this event).
         portENTER_CRITICAL(&s_cen_mux);
         L->state = BLE_LINK_FREE;
+        L->held = true;
         L->busy = false;
         L->disc = DISC_IDLE;
         L->count = 0;
@@ -703,7 +717,7 @@ int ble_transport_link_connect(const uint8_t* addr, uint8_t addr_type, uint32_t 
             if (L.state != BLE_LINK_FREE && ble_addr_cmp(&L.addr, &peer) == 0) refused_dup = true;
         }
         for (int i = 0; i < BLE_LINKS_MAX && li < 0 && !refused_dup; i++)
-            if (s_cen->links[i].state == BLE_LINK_FREE) li = i;
+            if (s_cen->links[i].state == BLE_LINK_FREE && !s_cen->links[i].held) li = i;
         if (li >= 0) {
             CenLink& L = s_cen->links[li];
             memset(&L, 0, sizeof(L));
@@ -1148,6 +1162,12 @@ int ble_transport_event_read(BleEvent* out, int max) {
             out[n] = s_cen->ring[oldest];
             s_cen->ev_count--;
             got = true;
+            // The event that freed a link is read: the link may be handed
+            // out again.
+            const BleEvent& e = out[n];
+            if ((e.kind == BLE_EV_DISCONNECT || (e.kind == BLE_EV_CONNECT && e.status != 0)) &&
+                e.link >= 0 && e.link < BLE_LINKS_MAX)
+                s_cen->links[e.link].held = false;
         }
         portEXIT_CRITICAL(&s_cen_mux);
         if (!got) break;
