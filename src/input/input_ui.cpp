@@ -21,7 +21,8 @@ extern "C" {
 #include "../display/display_dev.h"   // display_dev_orientation (trackball remap)
 #include "input_zones.h"        // controller-mode touch zones
 #include "../meshpunk_sync.h"   // SLog
-#include "../usb_manager.h"     // usb_kbd_snapshot + UsbFlashGuard
+#include "../usb_manager.h"     // UsbFlashGuard
+#include "input_ext.h"          // input_ext_snapshot: outside sources' held keys
 #include "../emoji_font.h"      // emoji_preload
 
 // ── Trackball, nav step and keyboard step counters (declared in input_dev.h) ─
@@ -310,13 +311,13 @@ static bool click_hold_update(void) {
 }
 
 // ── Alt + trackball click: the trackball's mode ────────────────────────────
-// A click edge while the physical Alt is held flips TRACKBALL_FOCUS <->
-// TRACKBALL_CURSOR in place of the click: its edges are dropped and the rest
-// of the press is ignored until release (the wake-press hold above), the Alt
-// hold counts as used (its release does not toggle the Alt latch), and
-// loop() saves the setting and shows the new mode
+// A click edge while an Alt is held (the board's or an outside keyboard's)
+// flips TRACKBALL_FOCUS <-> TRACKBALL_CURSOR in place of the click: its
+// edges are dropped and the rest of the press is ignored until release (the
+// wake-press hold above), the Alt hold counts as used (its release does not
+// toggle the Alt latch), and loop() saves the setting and shows the new mode
 // (input_ui_take_trackball_toggle). Both readers call it before they take a
-// click; kb_alt_active is the physical Alt as of the last keyboard read. Not
+// click; kb_alt_active is the held Alt as of the last keyboard read. Not
 // while the wake-press hold is armed or the Gamepad wizard captures.
 static volatile bool s_trackball_toggle_pending = false;
 
@@ -362,7 +363,13 @@ static void keyboard_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
   // ── Decode modifier key states ──
   bool sym_phys = false, alt_phys = false;
   input_dev_kbd_mods(&kb_lshift_active, &kb_rshift_active, &sym_phys, &alt_phys);
-  kb_shift_active = kb_lshift_active || kb_rshift_active;
+  // Outside keyboards' levels (input_ext.h: USB and Bluetooth keyboards).
+  // They count as held board modifiers for everything below except the tap
+  // latches, which see only the board's own Alt and Sym (merged in after
+  // the latch blocks): a latch toggled from a source that then goes away
+  // would stay set.
+  const uint32_t ext_mods = input_ext_mods_all();
+  kb_shift_active = kb_lshift_active || kb_rshift_active || (ext_mods & INPUT_EXT_MOD_SHIFT);
 
   // alt: same tap-toggle latch as sym below, behind its own pref. The emoji
   // layer it drives only substitutes while typing in a textarea (see the
@@ -397,6 +404,19 @@ static void keyboard_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
     kb_sym_latched = false;
   }
   kb_sym_phys_prev = sym_phys;
+
+  // The outside levels join the held modifiers (not the latches, above):
+  // the Alt and Shift chords, the Alt emoji layer while held, the symbol
+  // layer, and _kb_alt() / _kb_shift() / _kb_sym() see them.
+  if (ext_mods & INPUT_EXT_MOD_ALT) {
+    alt_phys = true;
+    kb_alt_active = true;
+    kb_alt_layer_active = true;
+  }
+  if (ext_mods & INPUT_EXT_MOD_SYM) {
+    sym_phys = true;
+    kb_sym_active = true;
+  }
 
   // ── Alt + trackball click flips the trackball's mode ──
   trackball_chord_update();
@@ -496,14 +516,15 @@ static void keyboard_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
     else                          resolved_key = legacy_byte;
   }
 
-  // ── Merge USB HID keyboard held keys (usb_task, Core 1 → here, Core 0) ──
-  // Shift/layout already resolved at parse time (usb_manager.cpp); chars OR
-  // into the same level-based state as matrix keys, so LVGL, nav, and the
-  // Lua _kb_* bindings see USB keys identically. Arrows arrive separately
-  // via the nav step counters. Matrix keys win the resolved_key slot.
+  // ── Merge the outside sources' held keys (input_ext.h: USB input
+  // drivers on usb_task, protocol slots; read here, Core 0) ──
+  // Shift/layout already resolved at the source; chars OR into the same
+  // level-based state as matrix keys, so LVGL, nav, and the Lua _kb_*
+  // bindings see outside keys identically. Arrows arrive separately via the
+  // step counters. Matrix keys win the resolved_key slot.
   {
     bool usb_held[128];
-    if (usb_kbd_snapshot(usb_held)) {
+    if (input_ext_snapshot(usb_held)) {
       for (int ch = 1; ch < 128; ch++) {
         if (!usb_held[ch]) continue;
         kb_key_state[ch] = true;
@@ -1075,9 +1096,12 @@ static void touchpad_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
   bool ball_cursor = ball_is_cursor();
 
   // All points, so controller mode can hold a direction and a button at
-  // once; LVGL's pointer only ever uses point 0 (it is single-point).
+  // once; LVGL's pointer only ever uses point 0 (it is single-point). The
+  // outside sources' points (input_ext.h) come after the panel's own and
+  // get everything a finger gets, the cursor rule included.
   int16_t xs[INPUT_DEV_TOUCH_MAX], ys[INPUT_DEV_TOUCH_MAX];
   int n = input_dev_touch_read_multi(xs, ys, INPUT_DEV_TOUCH_MAX);
+  n = input_ext_touch_merge(xs, ys, n, INPUT_DEV_TOUCH_MAX);
   if (n > 0) {
     cursor_drop_input(ball_cursor);
     cursor_show(false);

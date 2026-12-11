@@ -36,13 +36,6 @@ void usb_manager_register_lua(lua_State* L);      // also runs the PHY boot self
 bool usb_audio_active();
 bool usb_audio_push(const int16_t* pcm, int frames, int src_rate, int channels);
 
-// ── HID boot keyboard (read by keyboard_read_cb in main.cpp) ─────────────────
-// Copies the USB-held key set (ASCII-indexed, shift already applied) into
-// out[128]: the keys every USB input driver holds (keyboard, gamepad, ...,
-// several devices behind a hub), merged. Returns false (and touches nothing)
-// when no driver holds a key — callers can skip their merge loop.
-bool usb_kbd_snapshot(bool out[128]);
-
 // ── MSC thumb drive: sector API (consumed by usb_fs.cpp's diskio) ───────────
 // Callable from ANY task; transactions are serialized internally and
 // completions are pumped by usb_task. All return false once the device is

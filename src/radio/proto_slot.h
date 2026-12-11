@@ -30,7 +30,9 @@
 // lock before stop(), sets it true under the lock only after start()
 // returned true, and unloads a module under the lock, so those calls still
 // never overlap the protocol's loop(). It calls lua_open, lua_close and
-// lua_tick on the Lua task without that lock (proto_abi.h says why).
+// lua_tick on the Lua task without that lock (proto_abi.h says why). A
+// protocol on its slot's own task (proto_slot_own_task) has its loop() and
+// bound Lua functions run under the slot's lock instead of the mesh lock.
 
 struct ProtoSlot;   // one registered slot; owned by the engine
 
@@ -110,8 +112,21 @@ void proto_slot_start(ProtoSlot* s);
 const char* proto_slot_boot_notice(ProtoSlot* s);
 
 // Mesh task, every pass, with the mesh lock held: loop() of every running
-// protocol, in registration order.
+// protocol, in registration order, except a protocol on its slot's own task.
 void proto_slot_loop_all(void);
+
+// What a slot's host API offers as own_task (proto_abi.h). Valid only while
+// the slot's protocol runs its start(): with on true, once start() returned
+// true the protocol's loop() runs on the slot's own task (Core 1, priority
+// 3, a 2 ms wait between passes) under the slot's lock, and its bound Lua
+// functions run under that lock in place of the mesh lock; flush() takes
+// both, the mesh lock first. The task ends at every stop (a stop, a switch,
+// a standby, a module run's pause) before the protocol's stop() is called,
+// and the next start() asks again. Refused (false, logged) outside start()
+// and for a protocol whose ProtoOps.needs names another protocol. A task
+// that cannot be created fails the start: the protocol's stop() is called
+// and the start is logged and posted as failed.
+bool proto_slot_own_task(ProtoSlot* s, bool on);
 
 // Runtime of the current choice. stop: the protocol's stop(), its module
 // stays loaded. resume: init() + start() again; true once it runs.

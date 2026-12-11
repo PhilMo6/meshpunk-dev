@@ -18,9 +18,12 @@
 extern "C" {
 #endif
 
-// Version 2: the first version with the proto_abi.h layout. The firmware
-// loads version 2 and refuses version 1 modules.
-#define BLE_PROTO_ABI_VERSION 2
+// Version 2: the first version with the proto_abi.h layout, ending at
+// scan_read. Version 3 appends the central (links to Bluetooth devices, a
+// GATT client, bonds, events) and own_task. The firmware loads versions 2
+// and 3 and refuses version 1 modules; a version 2 module reads nothing
+// after scan_read.
+#define BLE_PROTO_ABI_VERSION 3
 
 // One report of the scan (BleHostApi.scan_read): one advertising PDU or scan
 // response, as the Bluetooth stack (NimBLE) delivers it in a discovery event
@@ -41,13 +44,96 @@ typedef struct BleAdvReport {
     uint32_t ms;           // host millis32() when the report arrived
 } BleAdvReport;
 
+// ── The central's records (version 3) ──
+#define BLE_LINKS_MAX      4     // links the central holds at once
+#define BLE_GATT_ENTRIES   160   // entries of one link's GATT table
+#define BLE_EVENT_DATA     64    // notification bytes an event carries
+#define BLE_GATT_VALUE_MAX 512   // the longest attribute value (ATT)
+
+#define BLE_LINK_FREE       0
+#define BLE_LINK_CONNECTING 1
+#define BLE_LINK_UP         2
+
+// A link (BleHostApi.link_info). Addresses as in BleAdvReport: addr[0] is
+// the least significant byte.
+typedef struct BleLinkInfo {
+    uint8_t  state;          // BLE_LINK_*
+    uint8_t  addr[6];        // the address connected to
+    uint8_t  addr_type;
+    uint8_t  id_addr[6];     // the identity address (after pairing; else addr)
+    uint8_t  id_addr_type;
+    bool     encrypted;
+    bool     authenticated;  // pairing with a passkey (MITM)
+    bool     bonded;
+    uint16_t interval;       // connection interval, 1.25 ms units
+    uint16_t latency;        // connection events the peer may skip
+    uint16_t timeout;        // supervision timeout, 10 ms units
+    uint16_t mtu;            // ATT MTU
+} BleLinkInfo;
+
+// A bond of the Bluetooth stack (BleHostApi.bond_list): every owner's, the
+// phone link's too.
+typedef struct BleBond {
+    uint8_t  addr[6];        // identity address
+    uint8_t  addr_type;
+    bool     connected;      // a link of the central or the phone link holds it now
+    char     owner[24];      // the id of the protocol that made it; "" unknown
+    char     label[33];      // its label; "" none
+} BleBond;
+
+#define BLE_GATT_SVC 1
+#define BLE_GATT_CHR 2
+#define BLE_GATT_DSC 3
+
+// One entry of a link's GATT table (BleHostApi.gatt_table), in discovery
+// order: every service first, then the characteristics service by service,
+// then the descriptors characteristic by characteristic; parent ties an
+// entry to its service or characteristic.
+typedef struct BleGattEntry {
+    uint8_t  kind;           // BLE_GATT_*
+    uint8_t  parent;         // index of the entry's service (CHR) or characteristic (DSC); 0xFF for a service
+    uint8_t  props;          // CHR: the characteristic properties (BLE_GATT_CHR_PROP_*); else 0
+    uint8_t  uuid_len;       // 2 or 16
+    uint8_t  uuid[16];       // little-endian, as on the air; uuid_len bytes used
+    uint16_t handle;         // SVC: first handle; CHR: value handle; DSC: handle
+    uint16_t end_handle;     // SVC: last handle; CHR: definition handle; DSC: 0
+} BleGattEntry;
+
+#define BLE_EV_CONNECT    1   // status: 0, or why the connection failed
+#define BLE_EV_DISCONNECT 2   // status: the reason; the link is free again
+#define BLE_EV_PASSKEY    3   // value: the 6 digits for the user to type on the device
+#define BLE_EV_ENC        4   // status: 0 = the link is encrypted, else why not
+#define BLE_EV_DISCOVERED 5   // status: 0, or the first error (BLE_HS_ENOMEM: the table is full)
+#define BLE_EV_READ       6   // handle, status; the value with gatt_value
+#define BLE_EV_WRITE      7   // handle, status (a write with response)
+#define BLE_EV_NOTIFY     8   // handle, value = full length, data = the first BLE_EVENT_DATA bytes
+#define BLE_EV_BONDS      9   // link -1: the bond store changed
+#define BLE_EV_OVERFLOW   10  // link -1: value events were lost (the ring was full)
+
+// One event of the central (BleHostApi.event_read), posted from the
+// Bluetooth stack's host task.
+typedef struct BleEvent {
+    uint8_t  kind;           // BLE_EV_*
+    int8_t   link;           // the link, -1 when none
+    uint16_t handle;         // the attribute (READ, WRITE, NOTIFY)
+    int32_t  status;         // 0 = success; else NimBLE's code (DISCONNECT: the reason)
+    uint32_t value;          // PASSKEY: the digits; NOTIFY: the full length
+    uint32_t ms;             // host millis32() when the stack delivered it
+    uint8_t  len;            // bytes of data used
+    uint8_t  data[BLE_EVENT_DATA];
+} BleEvent;
+
 // The BLE slot's host API. The Bluetooth stack (NimBLE) is part of the
-// firmware; a protocol drives it through the serial transport or through
-// the scan below, which never own the stack together: transport_open is
-// refused while the scan is open, and scan_open while the transport is. The
-// serial transport is polled and frame-based, one call per method of
-// MeshCore's BaseSerialInterface. A frame is at most 172 bytes
-// (BaseSerialInterface MAX_FRAME_SIZE).
+// firmware; a protocol drives it through the serial transport, the scan or
+// the central below. The transport and the central never own the stack
+// together with each other or with the scan: transport_open is refused
+// while the scan or the central is open, scan_open while the transport or
+// the central is, and central_open while the transport or the scan is. The
+// scan calls scan_start / scan_stop / scan_read also work while the central
+// is open (it owns the stack and lends its discovery to them). The serial
+// transport is polled and frame-based, one call per method of MeshCore's
+// BaseSerialInterface. A frame is at most 172 bytes (BaseSerialInterface
+// MAX_FRAME_SIZE).
 typedef struct BleHostApi {
     ProtoHost host;                  // shared services (proto_abi.h)
 
@@ -128,6 +214,100 @@ typedef struct BleHostApi {
     // and scan_stop overlaps another. scan_read is called from those
     // functions and also from lua_tick(). The stack fills the ring from its
     // host task; each report's copy into or out of the ring holds a critical
+    // section. A protocol on its slot's own task (own_task below) holds the
+    // slot's lock in place of the mesh lock for all of these.
+
+    // ── Version 3: the central ──
+    // Bluetooth devices (keyboards, mice, gamepads) through a GATT client.
+    // A call that is refused returns false (or -1) and logs one line.
+    //
+    // central_open: the stack up (controller and host) with no GATT service
+    // and no advertising, its security set for this owner (passkeys shown on
+    // the board, bonding, secure connections, MITM asked for), and the
+    // central's memory in PSRAM (an event ring of 256, the link table, the
+    // GATT tables). Tasks as scan_open. Refused while the transport or the
+    // scan is open, when the stack has no public address (the central always
+    // connects with it, so a bonded device knows the board after a restart),
+    // or when the stack or the memory did not come. A call while the central
+    // is open returns true.
+    bool (*central_open)(void);
+    // central_close: links ended, the stack down and its RAM freed, the
+    // central's memory freed. Tasks as scan_close. A protocol that opened the
+    // central closes it in stop().
+    void (*central_close)(void);
+    // link_connect: one connection attempt to addr / addr_type with the
+    // board's public address, ending after timeout_ms (0 = 10 s). A running
+    // discovery (scan_start) is stopped first: the stack connects only while
+    // it is not discovering; the protocol starts it again when it wants it.
+    // Returns the link (0 to BLE_LINKS_MAX - 1); the outcome is a
+    // BLE_EV_CONNECT. Refused when the central is not open, while another
+    // attempt runs, when no link is free, or when the address is linked.
+    int  (*link_connect)(const uint8_t* addr, uint8_t addr_type, uint32_t timeout_ms);
+    // link_disconnect: ends the link, or cancels its attempt; a
+    // BLE_EV_DISCONNECT (or a failed BLE_EV_CONNECT) follows.
+    void (*link_disconnect)(int link);
+    // link_info: false for a link number out of range; a free link reads
+    // state BLE_LINK_FREE.
+    bool (*link_info)(int link, BleLinkInfo* out);
+    // link_secure: encryption with the stored key when the peer is bonded,
+    // else pairing, refused while the bond store is full (a bond is never
+    // evicted to make room). A BLE_EV_PASSKEY comes when the device wants
+    // digits typed on it; a BLE_EV_ENC ends it. A device that asks for
+    // security itself as it connects is paired (or encrypted) by the stack
+    // without this call; link_secure then returns true and the same
+    // BLE_EV_ENC ends it. Refused when the link is not up.
+    bool (*link_secure)(int link);
+    // bond_list: the stack's bonds with their owner, label and whether a
+    // link holds them now; returns the count. Refused while no owner has the
+    // stack up.
+    int  (*bond_list)(BleBond* out, int max);
+    // bond_label: the label of a bond that exists, at most 32 characters
+    // (control characters dropped); the protocol that holds the slot becomes
+    // its owner. The firmware keeps labels in a file of its own.
+    bool (*bond_label)(const uint8_t* addr, uint8_t addr_type, const char* text);
+    // bond_delete: the bond's keys deleted, a link to it ended, its label
+    // gone; a BLE_EV_BONDS follows. Refused while the stack is down.
+    bool (*bond_delete)(const uint8_t* addr, uint8_t addr_type);
+    // bond_capacity: the most bonds the store holds.
+    int  (*bond_capacity)(void);
+    // gatt_discover: the link's GATT table: every service (n = 0) or the
+    // services with the listed 16-bit UUIDs, their characteristics and
+    // descriptors; a BLE_EV_DISCOVERED ends it. One GATT procedure at a time
+    // per link: refused while one runs, or when the link is not up.
+    bool (*gatt_discover)(int link, const uint16_t* svc_uuid16s, int n);
+    // gatt_table: the link's table (complete after BLE_EV_DISCOVERED);
+    // returns the count copied.
+    int  (*gatt_table)(int link, BleGattEntry* out, int max);
+    // gatt_read: a read of the whole value (long read); BLE_EV_READ ends it,
+    // and gatt_value then gives the value (at most BLE_GATT_VALUE_MAX
+    // bytes; returns the length).
+    bool (*gatt_read)(int link, uint16_t handle);
+    int  (*gatt_value)(int link, uint8_t* buf, int max);
+    // gatt_write: with_response: a BLE_EV_WRITE ends it, and it is the link's
+    // GATT procedure while it runs; without: no event. Refused when longer
+    // than the link's MTU - 3.
+    bool (*gatt_write)(int link, uint16_t handle, const uint8_t* data, int len, bool with_response);
+    // event_read: up to max events, oldest first; returns the count. A ring
+    // of 256 in PSRAM; when it is full the oldest is replaced, and the next
+    // event_read starts with a BLE_EV_OVERFLOW whose value is the count
+    // replaced.
+    int  (*event_read)(BleEvent* out, int max);
+    // own_task(true), called in start() only: the protocol's loop() runs on
+    // its slot's own task instead of the mesh task, and its loop(), its Lua
+    // functions, stop() and flush() run under the slot's lock instead of the
+    // mesh lock (proto_abi.h). Its loop() and Lua functions then touch
+    // neither the LoRa radio nor another protocol's state, and its loop()
+    // opens no file. Refused outside start() and for a protocol whose
+    // ProtoOps.needs names another protocol.
+    bool (*own_task)(bool on);
+    // input: the slot's input sockets (proto_abi.h ProtoInput); never NULL
+    // in version 3.
+    const ProtoInput* input;
+    // Tasks (version 3): central_open and central_close as scan_open and
+    // scan_close; every other call from init(), start(), stop(), loop() or a
+    // function bound with lua_bind (the engine holds one lock around all of
+    // those), event_read also from lua_tick(). The stack's host task posts
+    // the events; each event's copy into or out of the ring holds a critical
     // section.
 } BleHostApi;
 

@@ -8,6 +8,7 @@ extern bool ble_bond_clear_pref;
 // the C6's over esp-hosted): the Meshpunk serial-BLE class, NimBLE
 // connection descriptors and bond store.
 #include "radio/punk_serial_ble.h"
+#include "radio/ble_transport.h"   // ble_transport_bond_note
 #include <host/ble_store.h>
 
 class PunkBLEInterface : public PunkSerialBLE {
@@ -20,6 +21,9 @@ protected:
     if (status == 0) {
       _peer_addr = desc->peer_id_addr;
       _has_peer = true;
+      // The bond's line in the labels file (Settings > Ble lists it).
+      if (desc->sec_state.bonded)
+        ble_transport_bond_note(desc->peer_id_addr.val, desc->peer_id_addr.type);
 
       // 30-50 ms interval, latency 4, 6 s timeout (units 1.25 ms / 10 ms).
       pServer->requestConnParams(desc->conn_handle, 24, 40, 4, 600);

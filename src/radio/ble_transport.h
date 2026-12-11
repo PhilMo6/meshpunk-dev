@@ -11,7 +11,8 @@
 // calls; nothing else in the firmware reaches the stack but the queries
 // below.
 
-// The Bluetooth stack is up (the serial transport or the scan is open); a
+// The Bluetooth stack is up (the serial transport, the scan or the central
+// is open); a
 // query that starts nothing: BLEDevice is initialized (controller and host
 // come up together).
 bool ble_transport_stack_running(void);
@@ -52,8 +53,50 @@ int  ble_transport_read(uint8_t* buf);
 // stack has no own address or when it did not stop, and none runs when
 // ble_gap_disc refuses the new one after the cancel. read: up to max
 // reports, oldest first.
+// The scan calls start, stop and read also work while the central is open.
 bool ble_transport_scan_open(void);
 void ble_transport_scan_close(void);
 bool ble_transport_scan_start(bool active, uint16_t interval_ms, uint16_t window_ms);
 void ble_transport_scan_stop(void);
 int  ble_transport_scan_read(BleAdvReport* out, int max);
+
+// The central (the central role and the GATT client): one call per
+// BleHostApi member of version 3; ble_proto_abi.h has the contract. open
+// and close run only on the loop task, as the scan's. open: the stack up
+// with no service and no advertising, the central's security settings, its
+// tables and an event ring of 256 in PSRAM, and the scan's report ring
+// (the central lends its discovery to the scan calls); refused while the
+// transport or the scan is open, or when the controller has no public
+// address. close: links ended, full teardown, the memory freed.
+bool ble_transport_central_open(void);
+void ble_transport_central_close(void);
+int  ble_transport_link_connect(const uint8_t* addr, uint8_t addr_type, uint32_t timeout_ms);
+void ble_transport_link_disconnect(int link);
+bool ble_transport_link_info(int link, BleLinkInfo* out);
+bool ble_transport_link_secure(int link);
+bool ble_transport_gatt_discover(int link, const uint16_t* svc_uuid16s, int n);
+int  ble_transport_gatt_table(int link, BleGattEntry* out, int max);
+bool ble_transport_gatt_read(int link, uint16_t handle);
+int  ble_transport_gatt_value(int link, uint8_t* buf, int max);
+bool ble_transport_gatt_write(int link, uint16_t handle, const uint8_t* data, int len,
+                              bool with_response);
+int  ble_transport_event_read(BleEvent* out, int max);
+
+// Bonds: every owner's (the transport's phone bonds, the central's device
+// bonds). list, label and delete work while any owner has the stack up and
+// refuse while it is down; the store answers nothing then. Each bond has a
+// line in the labels file (L:/meshpunk/ble_bonds): the id of the protocol
+// that held the slot when it was made, and a label. note: a bond was made
+// (the phone link calls it at the end of a pairing; the central notes its
+// own); any task. tick: on the loop task, every pass of loop(): reads the
+// labels file the first time, and writes it when a line changed, inside the
+// USB flash-write guard.
+int  ble_transport_bond_list(BleBond* out, int max);
+bool ble_transport_bond_label(const uint8_t* addr, uint8_t addr_type, const char* text);
+bool ble_transport_bond_delete(const uint8_t* addr, uint8_t addr_type);
+int  ble_transport_bond_capacity(void);
+void ble_transport_bond_note(const uint8_t* addr, uint8_t addr_type);
+void ble_transport_tick(void);
+// "AA:BB:CC:DD:EE:FF" (the most significant byte first) to addr[6] (addr[0]
+// the least significant byte). false for any other text.
+bool ble_transport_addr_parse(const char* text, uint8_t* out);

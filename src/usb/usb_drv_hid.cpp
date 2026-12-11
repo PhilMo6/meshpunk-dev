@@ -213,6 +213,11 @@ static void hid_parse_report(const uint8_t* r) {
     }
     s_hapi->input_set_held(held, nheld);
 
+    // The modifier levels for the UI's chords (Shift L/R 0x22, Ctrl L/R
+    // 0x11, Alt L/R 0x44; the keyboard has no Sym).
+    s_hapi->input_mods(((r[0] & 0x22) ? 1u : 0u) | ((r[0] & 0x11) ? 2u : 0u) |
+                       ((r[0] & 0x44) ? 4u : 0u));
+
     // Module edges: usage-set diff vs the previous report, unshifted codes.
     if (game) {
         for (int i = 2; i < 8; i++) {           // releases: in prev, gone now
@@ -272,6 +277,7 @@ static void hid_parse_report(const uint8_t* r) {
 static void hid_all_keys_up() {
     static const bool none[128] = {};
     s_hapi->input_set_held(none, 0);
+    s_hapi->input_mods(0);
     if (s_hapi->input_module_active()) {
         for (int i = 2; i < 8; i++) {
             uint8_t c = usage_to_game(s_hid_prev[i]);
@@ -458,7 +464,7 @@ extern "C" const UsbDriverDesc usbdrv_ops =
 static const UsbDriverDesc s_kbd_desc =
 #endif
 {
-    USB_DRIVER_ABI_POINTER,   // abi 2: calls input_kbd_nav
+    USB_DRIVER_ABI_POINTER,   // abi 2: calls input_kbd_nav and input_mods
     "kbd",
     &kbd_probe,
     &kbd_want,

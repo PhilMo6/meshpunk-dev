@@ -10,6 +10,7 @@
 #include "../meshpunk_sync.h"   // SLog
 #include "../meshpunk_main.h"   // meshpunk_persist_and_quiesce
 #include "../notify.h"
+#include "../input/input_ext.h"   // the slot's input source and sockets
 
 // ── The BLE protocol slot ───────────────────────────────────────────────────
 // The slot's description and the host API its protocols are handed. The
@@ -42,6 +43,36 @@ static const char* bh_data_dir(void) {
 
 static void bh_lua_bind(void* L, const char* name, ProtoLuaFn fn) {
     proto_slot_lua_bind(s_slot, L, name, fn);
+}
+
+static bool bh_own_task(bool on) {
+    return proto_slot_own_task(s_slot, on);
+}
+
+// ── The slot's input source (input_ext.h) ──
+// Opened at registration and kept; cleared whenever the slot's protocol
+// stops (the row's stopped hook): with no protocol nobody holds anything.
+// -1 when the table was full (logged); the input then goes nowhere.
+static int s_src = -1;
+
+static void bi_set_held(const bool held[128], int n) { input_ext_set_held(s_src, held, n); }
+static void bi_pointer(int dx, int dy, int wheel, uint32_t buttons) {
+    input_ext_pointer(s_src, dx, dy, wheel, buttons);
+}
+static void bi_mods(uint32_t levels) { input_ext_mods(s_src, levels); }
+
+static const ProtoInput s_input = {
+    input_ext_key,
+    bi_set_held,
+    input_ext_nav,
+    input_ext_kbd_nav,
+    bi_pointer,
+    bi_mods,
+    input_ext_module_active,
+};
+
+static void bh_stopped(void) {
+    input_ext_clear(s_src);
 }
 
 // A restart the user asked for through the protocol (phone app command).
@@ -82,6 +113,26 @@ static BleHostApi s_host_api = {
     ble_transport_scan_start,
     ble_transport_scan_stop,
     ble_transport_scan_read,
+    // Version 3: the central (ble_transport.cpp: the central role, the GATT
+    // client, the bonds), and the slot's own task (proto_slot.cpp).
+    ble_transport_central_open,
+    ble_transport_central_close,
+    ble_transport_link_connect,
+    ble_transport_link_disconnect,
+    ble_transport_link_info,
+    ble_transport_link_secure,
+    ble_transport_bond_list,
+    ble_transport_bond_label,
+    ble_transport_bond_delete,
+    ble_transport_bond_capacity,
+    ble_transport_gatt_discover,
+    ble_transport_gatt_table,
+    ble_transport_gatt_read,
+    ble_transport_gatt_value,
+    ble_transport_gatt_write,
+    ble_transport_event_read,
+    bh_own_task,
+    &s_input,
 };
 
 static const ProtoSlotDesc s_desc = {
@@ -106,11 +157,15 @@ static const ProtoSlotDesc s_desc = {
     nullptr,                    // selected
     false,                      // runs_unstarted
     false,                      // unlocked_startstop
-    nullptr,                    // stopped
+    bh_stopped,                 // stopped: the slot's input source cleared
 };
 
 ProtoSlot* ble_slot_register(void) {
     s_slot = proto_slot_register(&s_desc);
+    if (s_slot) {
+        s_src = input_ext_open();
+        if (s_src < 0) SLog.println("[BLEPROTO] no free input source: the slot's input goes nowhere");
+    }
     return s_slot;
 }
 

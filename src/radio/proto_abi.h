@@ -24,6 +24,16 @@
 //    lock held, so none of them overlaps another. loop() runs on the mesh
 //    task (Core 1) with bounded work per call. Protocols create no tasks and
 //    install no interrupt handlers.
+//  - A protocol on its slot's own task (a slot whose host API offers
+//    own_task, called from start()): its loop() runs on that task (Core 1)
+//    instead of the mesh task, and its loop() and bound Lua functions run
+//    under the slot's lock instead of the mesh lock; flush() holds both.
+//    Such a protocol shares no state with another protocol, does not touch
+//    the LoRa radio and never calls mesh_lock() (the engine's lock order is
+//    the mesh lock, then the slot lock), so the mesh task and it never wait
+//    for each other; its loop() opens no file (a file opened from a Lua
+//    function or from init, start or stop is fine). The task ends before
+//    stop() and is asked for again by the next start().
 //  - In a slot whose row sets unlocked_startstop (proto_slot.h), init(),
 //    start() and stop() are called on the Lua task WITHOUT the mesh lock;
 //    they still never overlap the protocol's loop() or flush(), which are
@@ -100,6 +110,35 @@ typedef struct ProtoHost {
     // lua.h defines that as a macro.)
     void     (*lua_bind)(void* L, const char* name, ProtoLuaFn fn);
 } ProtoHost;
+
+// Input sockets a slot's host API may offer (the BLE slot from its version
+// 3): the protocol's devices (keyboards, mice, pads) feed the input path
+// the USB input drivers feed. The firmware gives each such slot one input
+// source of its own (src/input/input_ext.h): its held keys, its pointer and
+// its modifier levels, cleared whenever the slot's protocol stops. Every
+// call from any of the protocol's calls (its loop() included), on any task.
+//  - key: a key edge for the module that runs (only while module_active()):
+//    the codes and edges of a game's input (as UsbHostApi.input_key).
+//  - set_held: the keys held now for the UI, character codes 1-127, n =
+//    how many (as UsbHostApi.input_set_held); replaces the previous set.
+//  - nav: focus steps (a pad's d-pad, its select button as click).
+//  - kbd_nav: a keyboard's arrow steps (they move a text field's cursor).
+//  - pointer: a mouse's state report: dx right, dy down, wheel notches
+//    (positive = away from the user), buttons held now (bit 0 left, 1
+//    right, 2 middle).
+//  - mods: modifier levels held now: bit 0 Shift, 1 Ctrl, 2 Alt, 3 Sym.
+//  - module_active: a module runs and owns the input.
+// The protocol releases what it holds in stop() (as a USB driver in its
+// stop): key-up edges in a game, an empty held set, buttons up.
+typedef struct ProtoInput {
+    void (*key)(uint8_t code, bool pressed);
+    void (*set_held)(const bool held[128], int n);
+    void (*nav)(int up, int down, int left, int right, int click);
+    void (*kbd_nav)(int up, int down, int left, int right);
+    void (*pointer)(int dx, int dy, int wheel, uint32_t buttons);
+    void (*mods)(uint32_t levels);
+    bool (*module_active)(void);
+} ProtoInput;
 
 // The function table. First member of every slot's table struct; a slot
 // whose protocols need nothing more uses it as its whole table. A module

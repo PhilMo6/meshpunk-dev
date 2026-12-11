@@ -8,6 +8,7 @@
 // takes it.
 #define SUM_LIMIT 30000
 
+// open: the source is a mouse (input_pointer.h).
 struct PointerSource {
     bool     open;
     uint32_t buttons;
@@ -24,21 +25,7 @@ static int sum_add(int sum, int v) {
     return sum;
 }
 
-int input_pointer_open(void) {
-    int got = -1;
-    portENTER_CRITICAL(&s_mux);
-    for (int i = 0; i < INPUT_POINTER_SOURCES; i++) {
-        if (s_src[i].open) continue;
-        s_src[i].open    = true;
-        s_src[i].buttons = 0;
-        got = i;
-        break;
-    }
-    portEXIT_CRITICAL(&s_mux);
-    return got;
-}
-
-void input_pointer_close(int src) {
+void input_pointer_drop(int src) {
     if (src < 0 || src >= INPUT_POINTER_SOURCES) return;
     portENTER_CRITICAL(&s_mux);
     s_src[src].open    = false;
@@ -49,6 +36,11 @@ void input_pointer_close(int src) {
 void input_pointer_feed(int src, int dx, int dy, int wheel, uint32_t buttons) {
     if (src < 0 || src >= INPUT_POINTER_SOURCES) return;
     portENTER_CRITICAL(&s_mux);
+    // A source becomes a mouse at its first report of anything.
+    if (!s_src[src].open && (dx || dy || wheel || buttons)) {
+        s_src[src].open    = true;
+        s_src[src].buttons = 0;
+    }
     if (s_src[src].open) {
         s_dx    = sum_add(s_dx, dx);
         s_dy    = sum_add(s_dy, dy);

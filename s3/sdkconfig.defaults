@@ -160,21 +160,24 @@ CONFIG_LWIP_DHCP_RESTORE_LAST_IP=y
 # libraries/BLE/README.md: NimBLE on every chip but the original ESP32), the
 # firmware's class for it src/radio/punk_serial_ble.cpp — the P4 project's
 # Bluetooth block with the S3's controller in place of the P4's esp-hosted
-# link. Peripheral, broadcaster and observer, no central: the companion is an
-# advertising GATT server, and the BLE slot's scan
-# (src/radio/ble_transport.cpp) runs NimBLE's discovery procedure, which the
-# observer role provides. One connection, bonded secure-connections or legacy
-# pairing with the bonds kept in NVS, host memory in PSRAM.
+# link. All four roles: the companion is an advertising GATT server
+# (peripheral, broadcaster), the BLE slot's scan (src/radio/ble_transport.cpp)
+# runs NimBLE's discovery procedure (observer), and the slot's central (the
+# same file) connects to Bluetooth keyboards, mice and gamepads as a GATT
+# client (central; the GATT client comes with it). Up to 4 connections, which
+# with the scan and advertising fit the controller's 6 activities
+# (BT_CTRL_BLE_MAX_ACT); 8 bonds, kept in NVS and shared by every owner of the
+# stack; secure-connections or legacy pairing; host memory in PSRAM.
 CONFIG_BT_ENABLED=y
 CONFIG_BT_NIMBLE_ENABLED=y
-CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=y
 CONFIG_BT_NIMBLE_ROLE_OBSERVER=y
-CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=4
 CONFIG_BT_NIMBLE_SECURITY_ENABLE=y
 CONFIG_BT_NIMBLE_SM_LEGACY=y
 CONFIG_BT_NIMBLE_SM_SC=y
 CONFIG_BT_NIMBLE_NVS_PERSIST=y
-CONFIG_BT_NIMBLE_MAX_BONDS=3
+CONFIG_BT_NIMBLE_MAX_BONDS=8
 CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
 CONFIG_BT_NIMBLE_50_FEATURE_SUPPORT=n
 CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y

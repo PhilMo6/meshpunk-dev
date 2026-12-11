@@ -1,8 +1,9 @@
 #pragma once
 
-// USB flash guards: no-ops in the module — internal-flash write pausing is a
-// host-side stdio concern (campaign ledger tracks folding it into the proto_*
-// wrappers). Same declaration homes as the firmware header.
+// USB flash guards: no-ops in the module. The firmware's protocol stdio
+// wrappers (elf_host.cpp proto_fopen ... proto_mkdir, elf_fwrite) take the
+// guard around every write to the internal drive. Same declaration homes as
+// the firmware header.
 
 struct UsbFlashGuard   { UsbFlashGuard() {} };
 struct UsbFlashGuardIf { explicit UsbFlashGuardIf(bool) {} };

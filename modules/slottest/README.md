@@ -9,7 +9,7 @@ here goes into the firmware's `data/` tree or into the App Library catalog.
 | Source | Module file | Table | Boards |
 |---|---|---|---|
 | `slottest_lora.cpp` | `slottest.loraproto.elf` / `.rv32.elf` | `loraproto_ops` (LoRa ABI 4) | all |
-| `slottest_ble.cpp` | `slottest.bleproto.elf` / `.rv32.elf` | `bleproto_ops` (BLE ABI 2) | all |
+| `slottest_ble.cpp` | `slottest.bleproto.elf` / `.rv32.elf` | `bleproto_ops` (BLE ABI 3) | all |
 | `slottest_wifi.cpp` | `slottest.wifiproto.elf` / `.rv32.elf` | `wifiproto_ops` (WiFi ABI 1) | all |
 | `slottest_cc1101.cpp` | `slottest.cc1101proto.rv32.elf` | `cc1101proto_ops` (ABI 1) | T-Display P4 + keyboard |
 | `slottest_nrf24.cpp` | `slottest.nrf24proto.rv32.elf` | `nrf24proto_ops` (ABI 1) | T-Display P4 + keyboard |
@@ -23,7 +23,8 @@ commands and the argument checks.
 The modules call host API members that no ABI number tells apart:
 `radio_chip`, `radio_set_frequency` and `radio_standby_rx` after `batt_mv`
 (`lora_proto_abi.h`, LoRa ABI 4); the five `scan_` calls after
-`device_reboot` (`ble_proto_abi.h`, BLE ABI 2); `up`, `down` and the three
+`device_reboot` (`ble_proto_abi.h`, BLE ABI 2; the BLE module is ABI 3 and
+needs a firmware that loads 3); `up`, `down` and the three
 `scan_` calls after `host` (`wifi_proto_abi.h`, WiFi ABI 1); `xfer` and the
 line calls after `host` (`kbd_proto_abi.h`, ABI 1). A firmware built from
 headers without them loads these modules all the same, and a call then reads
@@ -66,7 +67,8 @@ What a switch does:
   `radio_standby_rx`): it stays asleep after the standby until the next
   `"tune"`, `"rssi"` or `"sweep"`, whose `radio_standby()` wakes it.
 - BLE: the slot stops what it ran (the phone link goes down); `start()`
-  opens the scan, `stop()` closes it.
+  opens nothing, the binding opens the scan or the central, `stop()` closes
+  it.
 - WiFi: the station stops and the device leaves its network, so a rig that
   talks to the device over WiFi loses it: run the WiFi commands from a timed
   script on the device. `start()` turns the radio on (about 2.5 s on the
@@ -147,12 +149,47 @@ slot keeps a protocol whose start failed).
   not cover (SX1262 150-960, LR2021 150-960, 1900-2200, 2400-2500 MHz).
 
 ### `_slottest_ble`
-`start()`: `scan_open()`; `stop()`: `scan_close()`.
+BLE ABI 3. `start()`: `own_task(true)` (its `loop()` runs on the slot's own
+task) and opens nothing; `stop()`: closes the scan or the central the
+binding opened. `loop()` takes the central's events into the module's ring
+of 64 and times each notification from the stack's delivery to the take.
+Addresses are `"AA:BB:CC:DD:EE:FF"`, links 0-3.
+- `"scan_open"`, `"central_open"` -> `true` or `false`; `"scan_close"`,
+  `"central_close"` -> `true`.
 - `"start", active [, interval_ms [, window_ms]]` -> `scan_start(...)`:
   `true` or `false` (0 = the stack's 30 ms; the host takes 3 to 10240).
+  Also while the central is open.
 - `"stop"` -> `true`, after `scan_stop()`.
 - `"read" [, max]` -> up to `max` (1-64, default 64) reports, oldest first:
-  `{ addr = "AA:BB:CC:DD:EE:FF", type, rssi, adv, data = "hex", ms }`.
+  `{ addr, type, rssi, adv, data = "hex", ms }`.
+- `"connect", addr, type [, timeout_ms]` -> the link, or -1.
+- `"disconnect", link` -> `true`.
+- `"link", link` -> `{ state, addr, type, id_addr, id_type, encrypted,
+  authenticated, bonded, interval, latency, timeout, mtu }`.
+- `"secure", link` -> `true` or `false`.
+- `"bonds"` -> `{ { addr, type, owner, label, connected }, ... }`, or `nil`
+  and a reason; `"label", addr, type, text`, `"forget", addr, type` ->
+  `true` or `false`; `"capacity"` -> the store's size.
+- `"discover", link [, uuid16, ...]` -> `true` or `false` (at most 8 UUIDs;
+  none = every service).
+- `"table", link` -> `{ { kind (1 service, 2 characteristic, 3 descriptor),
+  parent (index in this list, -1 for a service), props, uuid = "hex, most
+  significant first", handle, end }, ... }`.
+- `"gread", link, handle` -> `true` or `false`; `"value", link` -> the last
+  read's value as hex.
+- `"write", link, handle, hex [, with_response]` -> `true` or `false`
+  (with_response defaults to true).
+- `"events" [, max]` -> up to `max` (1-64) events, oldest first, removed:
+  `{ kind, link, handle, status, value, ms, delay, data = "hex" }` (delay:
+  ms from the stack's delivery to `loop()`'s take).
+- `"delay" [, reset]` -> `{ n, max, sum, over10, lost }` for notifications
+  (ms); `reset` true clears the counts after reading them.
+- Input sockets (`input`, ProtoInput): `"in_held" [, code, ...]` -> the
+  count (the slot's held set becomes these codes, 1-127; none = empty);
+  `"in_key", code, pressed`; `"in_nav" [, up, down, left, right, click]`;
+  `"in_kbd_nav" [, up, down, left, right]`; `"in_pointer" [, dx, dy,
+  wheel, buttons]`; `"in_mods", levels` -> `true`; `"in_active"` ->
+  `module_active()`.
 
 ### `_slottest_wifi`
 `start()`: `up()`; `stop()`: `down()`.

@@ -9,7 +9,8 @@
 // VERSIONING: after the first dynamic driver ships, both structs are
 // APPEND-ONLY. A driver's `abi` names the host API it needs:
 // USB_DRIVER_ABI_VERSION (1) = UsbHostApi up to mic_lost (v0.6.0-dev3),
-// USB_DRIVER_ABI_POINTER (2) = also input_pointer and input_kbd_nav. One
+// USB_DRIVER_ABI_POINTER (2) = also input_pointer, input_kbd_nav and
+// input_mods. One
 // number per release, counted against what has shipped: every entry added
 // in the same release shares it. The core loads drivers of
 // versions 1..USB_DRIVER_ABI_MAX and refuses any other (logged, non-fatal),
@@ -339,6 +340,19 @@ typedef struct UsbHostApi {
     // driver that calls it declares abi USB_DRIVER_ABI_POINTER, which an
     // older core refuses.
     void     (*input_kbd_nav)(int up, int down, int left, int right);
+
+    // ── Modifier socket (USB_DRIVER_ABI_POINTER) ────────────────────────────
+    // A keyboard's modifier levels held now: bit 0 Shift, 1 Ctrl, 2 Alt,
+    // 3 Sym (src/input/input_ext.h INPUT_EXT_MOD_*). The UI treats them as
+    // the board keyboard's own held modifiers (the Alt and Shift chords, the
+    // Alt emoji layer while held, _kb_shift() / _kb_alt()); they never
+    // toggle the board's tap latches. Characters are still shifted by the
+    // driver (input_set_held); in a module the modifier edges keep going
+    // through input_key. usb_task, at every report; a driver that stops
+    // sends 0 (the core also clears the driver's levels when it stops). A
+    // driver that calls it declares abi USB_DRIVER_ABI_POINTER, which an
+    // older core refuses.
+    void     (*input_mods)(uint32_t levels);
 } UsbHostApi;
 
 // A class driver. Built-ins register this via the core; modules export it

@@ -120,6 +120,7 @@ extern "C" {
 #include "input/zone_overlay.h"
 #include "input/host_osk.h"
 #include "input/input_ui.h"   // shared touch-input mode (TOUCH_MODE_*)
+#include "input/input_ext.h"       // outside sources' touch points (input_ext_touch_merge)
 #include "input/input_pointer.h"   // mice: motion and buttons, taken as the trackball's
 
 // Alt combo layer for ELF modules, keyed by the key's SYM-layer char (which
@@ -760,8 +761,11 @@ static void poll_input(bool kb_only = false) {
         bool zones_on = input_zones_enabled();
         int16_t xs[INPUT_DEV_TOUCH_MAX], ys[INPUT_DEV_TOUCH_MAX];
         int np = 0;
-        if (zones_on || s_mouse_mode)
+        if (zones_on || s_mouse_mode) {
             np = input_dev_touch_read_multi(xs, ys, INPUT_DEV_TOUCH_MAX);
+            // Outside sources' points after the panel's (input_ext.h).
+            np = input_ext_touch_merge(xs, ys, np, INPUT_DEV_TOUCH_MAX);
+        }
         if (zones_on) {
             input_zones_touch_multi(xs, ys, np);
 
@@ -2158,16 +2162,77 @@ FILE* elf_fopen(const char* path, const char* mode) {
 // fopen/fclose above: the tracking table feeds the game-exit leak sweep,
 // which would close a protocol's file mid-write from another core.
 // Protocols never unload, so there is nothing to sweep.
+//
+// Their writes to the internal drive run inside the USB flash-write guard
+// (usb_manager.h): a LittleFS write stalls the flash cache on both cores,
+// which an active USB audio stream does not survive. A FILE opened on
+// /littlefs/ with a mode that writes is kept in s_pff until it is closed;
+// every write call on it, and remove / rename / mkdir on /littlefs/ paths,
+// take the guard, outside the SPI lock (as the firmware's own writers).
+// elf_fwrite, shared with game modules, takes it for those FILEs only. The
+// table is changed and read inside s_pff_mux (the mesh task and the Lua
+// task both run protocol code). A write-mode open on /littlefs/ while the
+// table is full is refused (NULL, logged).
+#define PROTO_FLASH_FILES 8
+static portMUX_TYPE s_pff_mux = portMUX_INITIALIZER_UNLOCKED;
+static FILE* s_pff[PROTO_FLASH_FILES];
+
+static bool proto_on_flash(const char* path) {
+    return path && strncmp(path, "/littlefs/", 10) == 0;
+}
+
+static bool proto_mode_writes(const char* mode) {
+    return mode && (strchr(mode, 'w') || strchr(mode, 'a') || strchr(mode, '+'));
+}
+
+static bool pff_has(FILE* f) {
+    bool has = false;
+    portENTER_CRITICAL(&s_pff_mux);
+    for (int i = 0; i < PROTO_FLASH_FILES && !has; i++) has = f && s_pff[i] == f;
+    portEXIT_CRITICAL(&s_pff_mux);
+    return has;
+}
+
+static bool pff_add(FILE* f) {
+    bool added = false;
+    portENTER_CRITICAL(&s_pff_mux);
+    for (int i = 0; i < PROTO_FLASH_FILES && !added; i++) {
+        if (!s_pff[i]) { s_pff[i] = f; added = true; }
+    }
+    portEXIT_CRITICAL(&s_pff_mux);
+    return added;
+}
+
+static void pff_drop(FILE* f) {
+    portENTER_CRITICAL(&s_pff_mux);
+    for (int i = 0; i < PROTO_FLASH_FILES; i++) if (s_pff[i] == f) s_pff[i] = nullptr;
+    portEXIT_CRITICAL(&s_pff_mux);
+}
+
 static FILE* proto_fopen(const char* path, const char* mode) {
+    const bool flash_write = proto_on_flash(path) && proto_mode_writes(mode);
+    UsbFlashGuardIf _g(flash_write);   // the open itself writes (create, truncate)
     SPI_LOCK();
     FILE* f = fopen(path, mode);
     SPI_UNLOCK();
+    if (f && flash_write && !pff_add(f)) {
+        SPI_LOCK();
+        fclose(f);
+        SPI_UNLOCK();
+        printf("[elf_host] protocol fopen %s refused: %d internal-drive files open for writing\n",
+               path, PROTO_FLASH_FILES);
+        errno = ENFILE;
+        return nullptr;
+    }
     return f;
 }
 static int proto_fclose(FILE* f) {
+    const bool flash = pff_has(f);
+    UsbFlashGuardIf _g(flash);   // the close writes what is buffered
     SPI_LOCK();
     int r = fclose(f);
     SPI_UNLOCK();
+    if (flash) pff_drop(f);
     return r;
 }
 static char* proto_fgets(char* s, int n, FILE* f) {
@@ -2179,6 +2244,7 @@ static char* proto_fgets(char* s, int n, FILE* f) {
 static int proto_fprintf(FILE* f, const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
+    UsbFlashGuardIf _g(pff_has(f));
     SPI_LOCK();
     int r = vfprintf(f, fmt, ap);
     SPI_UNLOCK();
@@ -2186,30 +2252,35 @@ static int proto_fprintf(FILE* f, const char* fmt, ...) {
     return r;
 }
 static int proto_fputs(const char* s, FILE* f) {
+    UsbFlashGuardIf _g(pff_has(f));
     SPI_LOCK();
     int r = fputs(s, f);
     SPI_UNLOCK();
     return r;
 }
 static int proto_fflush(FILE* f) {
+    UsbFlashGuardIf _g(pff_has(f));
     SPI_LOCK();
     int r = fflush(f);
     SPI_UNLOCK();
     return r;
 }
 static int proto_remove(const char* path) {
+    UsbFlashGuardIf _g(proto_on_flash(path));
     SPI_LOCK();
     int r = remove(path);
     SPI_UNLOCK();
     return r;
 }
 static int proto_rename(const char* a, const char* b) {
+    UsbFlashGuardIf _g(proto_on_flash(a) || proto_on_flash(b));
     SPI_LOCK();
     int r = rename(a, b);
     SPI_UNLOCK();
     return r;
 }
 static int proto_mkdir(const char* path) {
+    UsbFlashGuardIf _g(proto_on_flash(path));
     SPI_LOCK();
     int r = mkdir(path, 0777);
     SPI_UNLOCK();
@@ -2309,6 +2380,9 @@ size_t elf_fwrite(const void* src, size_t size, size_t nmemb, FILE* f) {
     uint8_t* bb = nullptr;
     size_t bb_len = 0;
     if (total == 0) return 0;
+    // A protocol module's internal-drive file (s_pff, at the protocol
+    // wrappers above).
+    UsbFlashGuardIf _g(pff_has(f));
     if (!elf_is_psram(src) || !(bb = elf_io_bounce_get(total, &bb_len))) {
         SPI_LOCK();
         size_t r = fwrite(src, size, nmemb, f);

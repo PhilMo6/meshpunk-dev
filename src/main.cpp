@@ -4866,11 +4866,13 @@ void setupLuaVGL() {
   // Registered before the LoRa slot's Lua surface opens below, so a
   // protocol cannot bind these names (proto_slot_lua_bind skips a name that
   // is already a global).
-  // _proto_slots() -> { { slot, label, saved, active, running, live, chip }, ... }
+  // _proto_slots() -> { { slot, label, saved, active, running, live, chip, abi }, ... }
   // in registration order. slot, label, saved, active: strings ("none" for
   // an empty slot's active); running: the protocol runs; live: a new choice
   // runs at once (false: after a restart); chip: false when the slot's chip
-  // did not answer at boot (ProtoSlotDesc.present), else true.
+  // did not answer at boot (ProtoSlotDesc.present), else true; abi: the
+  // newest module ABI version the slot loads (an app checks it before it
+  // offers a protocol that needs a newer one).
   // Usage: for _, s in ipairs(_proto_slots()) do ... end
   lua_register(L, "_proto_slots", [](lua_State *L) -> int {
     const int n = proto_slot_count();
@@ -4878,7 +4880,7 @@ void setupLuaVGL() {
     for (int i = 0; i < n; i++) {
       ProtoSlot* ps = proto_slot_at(i);
       const ProtoSlotDesc* pd = proto_slot_desc(ps);
-      lua_createtable(L, 0, 7);
+      lua_createtable(L, 0, 8);
       lua_pushstring(L, pd->slot);                 lua_setfield(L, -2, "slot");
       lua_pushstring(L, pd->label);                lua_setfield(L, -2, "label");
       lua_pushstring(L, proto_slot_saved(ps));     lua_setfield(L, -2, "saved");
@@ -4886,6 +4888,7 @@ void setupLuaVGL() {
       lua_pushboolean(L, proto_slot_running(ps));  lua_setfield(L, -2, "running");
       lua_pushboolean(L, pd->live);                lua_setfield(L, -2, "live");
       lua_pushboolean(L, !pd->present || pd->present()); lua_setfield(L, -2, "chip");
+      lua_pushinteger(L, (lua_Integer)pd->abi_max); lua_setfield(L, -2, "abi");
       lua_rawseti(L, -2, i + 1);
     }
     return 1;
@@ -5751,6 +5754,67 @@ void setupLuaVGL() {
 #if BLE_COMPANION_ENABLED
   lua_register(L, "_ble_is_connected", [](lua_State* L) -> int {
     lua_pushboolean(L, ble_transport_connected());
+    return 1;
+  });
+  // The Bluetooth stack's bonds, every owner's (Settings > Ble):
+  // { capacity, running = true, list = { { addr = "AA:BB:CC:DD:EE:FF", type,
+  // owner, label, connected }, ... } }, or nil and "Bluetooth is off" while
+  // no protocol has the stack up (the store answers nothing then).
+  lua_register(L, "_ble_bonds", [](lua_State* L) -> int {
+    BleBond bonds[16];
+    const int n = ble_transport_stack_running() ? ble_transport_bond_list(bonds, 16) : -1;
+    if (n < 0) {
+      lua_pushnil(L);
+      lua_pushstring(L, "Bluetooth is off");
+      return 2;
+    }
+    lua_createtable(L, 0, 3);
+    lua_pushinteger(L, ble_transport_bond_capacity());
+    lua_setfield(L, -2, "capacity");
+    lua_pushboolean(L, true);
+    lua_setfield(L, -2, "running");
+    lua_createtable(L, n, 0);
+    for (int i = 0; i < n; i++) {
+      static const char kDigits[] = "0123456789ABCDEF";
+      char a[18];
+      for (int k = 0; k < 6; k++) {
+        const uint8_t b = bonds[i].addr[5 - k];
+        a[3 * k] = kDigits[b >> 4];
+        a[3 * k + 1] = kDigits[b & 0x0F];
+        a[3 * k + 2] = (k < 5) ? ':' : '\0';
+      }
+      lua_createtable(L, 0, 5);
+      lua_pushstring(L, a);
+      lua_setfield(L, -2, "addr");
+      lua_pushinteger(L, bonds[i].addr_type);
+      lua_setfield(L, -2, "type");
+      lua_pushstring(L, bonds[i].owner);
+      lua_setfield(L, -2, "owner");
+      lua_pushstring(L, bonds[i].label);
+      lua_setfield(L, -2, "label");
+      lua_pushboolean(L, bonds[i].connected);
+      lua_setfield(L, -2, "connected");
+      lua_rawseti(L, -2, i + 1);
+    }
+    lua_setfield(L, -2, "list");
+    return 1;
+  });
+  // _ble_bond_forget(addr, type): the bond's keys deleted, a connection to it
+  // ended, its label gone. true, or nil and the reason.
+  lua_register(L, "_ble_bond_forget", [](lua_State* L) -> int {
+    const char* text = luaL_checkstring(L, 1);
+    const lua_Integer type = luaL_checkinteger(L, 2);
+    uint8_t addr[6];
+    const char* why = nullptr;
+    if (!ble_transport_addr_parse(text, addr) || type < 0 || type > 3) why = "not a Bluetooth address";
+    else if (!ble_transport_stack_running()) why = "Bluetooth is off";
+    else if (!ble_transport_bond_delete(addr, (uint8_t)type)) why = "the bond was not removed";
+    if (why) {
+      lua_pushnil(L);
+      lua_pushstring(L, why);
+      return 2;
+    }
+    lua_pushboolean(L, true);
     return 1;
   });
   lua_register(L, "_ble_get_bond_clear", [](lua_State* L) -> int {
@@ -8039,6 +8103,10 @@ void loop() {
   // registration order. lua_State is single-threaded — always touched from
   // Core 0.
   if (L) proto_slot_lua_tick_all(L);
+
+  // The Bluetooth bond labels file: read the first time, written when a
+  // line changed (ble_transport.h).
+  ble_transport_tick();
 
   // Mic-key notifications shortcut (flag set by the keyboard reader).
   dispatch_topbar_shortcut();

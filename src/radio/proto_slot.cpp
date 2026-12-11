@@ -7,6 +7,9 @@
 #include <LittleFS.h>
 #include <esp_heap_caps.h>
 #include <esp_rom_sys.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 
 #include "proto_pool.h"         // proto_pool_free_bytes
 #include "../elf_host.h"        // elf_proto_load/unload/lookup, ELF_ARCH_EXT
@@ -64,6 +67,17 @@ extern "C" {
 // before stop() and true under MESH_LOCK only after start() returned true,
 // so loop() runs neither during those calls nor during init().
 //
+// A protocol on its slot's own task (proto_slot_own_task, from its start()):
+// its loop() runs on the slot task (Core 1, priority 3), not on the mesh
+// task, under the slot's recursive lock, with a 2 ms wait between passes.
+// Its bound Lua functions run under the slot lock in place of MESH_LOCK;
+// flush takes both, MESH_LOCK first. init, start and stop keep the row's
+// lock: the slot task is created after start() returned true and has ended
+// before stop() is called (running false first, then the task is told to
+// quit and waited for), so neither overlaps its loop(). The slot task takes
+// no other lock, so a wait for it under MESH_LOCK cannot deadlock. Lock
+// order everywhere: MESH_LOCK, then the slot lock.
+//
 // A row whose builtins include one with the id "none" never leaves its slot
 // empty: wherever a slot without it holds nothing, the slot holds that
 // built-in, which is initialised and started like any protocol.
@@ -99,6 +113,13 @@ struct ProtoSlot {
     bool            lua_failed;      // lua_open raised an error on the state that is up: the
                                      // protocol's lua_tick is not called on that state
     int             call_depth;      // engine calls into the protocol in progress on the Lua task
+    SemaphoreHandle_t lock;          // the slot lock (recursive), for a protocol on the slot task
+    bool            in_start;        // the protocol's start() is running (own_task is allowed)
+    bool            own_task_want;   // the protocol asked for the slot task in this start()
+    bool            own_task;        // the slot task exists and runs the protocol's loop()
+    TaskHandle_t    task;            // the slot task; NULL when none
+    volatile bool   task_quit;       // the slot task is told to end
+    SemaphoreHandle_t task_done;     // given by the slot task as it ends
 };
 
 static ProtoSlot* s_slots[PROTO_SLOT_MAX];
@@ -160,6 +181,104 @@ static void set_running(ProtoSlot* s, bool on) {
     MESH_UNLOCK();
 }
 
+// The lock a protocol's bound Lua functions run under: the slot lock for a
+// protocol on the slot task (own: s->own_task, read once by the caller),
+// else MESH_LOCK. own_task changes only on the Lua task, where these are
+// called.
+static void call_lock(ProtoSlot* s, bool own) {
+    if (own) xSemaphoreTakeRecursive(s->lock, portMAX_DELAY);
+    else MESH_LOCK();
+}
+
+static void call_unlock(ProtoSlot* s, bool own) {
+    if (own) xSemaphoreGiveRecursive(s->lock);
+    else MESH_UNLOCK();
+}
+
+// ── The slot task ───────────────────────────────────────────────────────────
+
+#define SLOT_TASK_STACK 4096
+#define SLOT_TASK_PRIO  3
+#define SLOT_TASK_CORE  1
+#define SLOT_TASK_WAIT_MS 1000   // the longest wait for the task to end at a stop
+
+static void slot_task_body(void* arg) {
+    ProtoSlot* s = (ProtoSlot*)arg;
+    while (!s->task_quit) {
+        xSemaphoreTakeRecursive(s->lock, portMAX_DELAY);
+        if (s->running && s->ops && s->ops->loop) s->ops->loop();
+        xSemaphoreGiveRecursive(s->lock);
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    SLog.printf("[%s] slot task ended, %u bytes of stack never used\n", s->desc->tag,
+                (unsigned)uxTaskGetStackHighWaterMark(nullptr));
+    xSemaphoreGive(s->task_done);
+    vTaskDelete(nullptr);
+}
+
+// The protocol's start(), with own_task allowed while it runs. A protocol
+// that asked for the slot task gets it when start() returned true; a task
+// that cannot be created stops the protocol again (its stop(), logged), and
+// the start counts as failed. The caller holds row_lock().
+static bool start_protocol(ProtoSlot* s) {
+    s->own_task_want = false;
+    s->in_start = true;
+    bool ok = s->ops->start();
+    s->in_start = false;
+    if (!ok || !s->own_task_want) {
+        s->own_task_want = false;
+        return ok;
+    }
+    s->task_quit = false;
+    xSemaphoreTake(s->task_done, 0);   // a give left from an earlier task's end
+    TaskHandle_t t = nullptr;
+    if (xTaskCreatePinnedToCore(slot_task_body, s->desc->tag, SLOT_TASK_STACK, s, SLOT_TASK_PRIO,
+                                &t, SLOT_TASK_CORE) != pdPASS) {
+        SLog.printf("[%s] '%s': no RAM for the slot task (%u bytes of stack)\n", s->desc->tag,
+                    s->active, (unsigned)SLOT_TASK_STACK);
+        s->own_task_want = false;
+        if (s->ops->stop) s->ops->stop();
+        return false;
+    }
+    s->task = t;
+    s->own_task = true;
+    return true;
+}
+
+// Ends the slot task, if there is one: told to quit, then waited for (one
+// pass of loop() at most). Called after running was set false and before
+// the protocol's stop(). A task that does not end in time is left (it holds
+// no lock between passes and its pass sees running false), logged and
+// posted to the bell.
+static void task_end(ProtoSlot* s) {
+    if (!s->own_task) return;
+    s->task_quit = true;
+    if (xSemaphoreTake(s->task_done, pdMS_TO_TICKS(SLOT_TASK_WAIT_MS)) != pdTRUE) {
+        SLog.printf("[%s] '%s': the slot task did not end within %u ms\n", s->desc->tag,
+                    s->active, (unsigned)SLOT_TASK_WAIT_MS);
+        char nbuf[96];
+        snprintf(nbuf, sizeof(nbuf), "%s protocol '%s' did not stop", s->desc->label, s->active);
+        notify_post(nbuf);
+    }
+    s->task = nullptr;
+    s->own_task = false;
+    s->own_task_want = false;
+}
+
+bool proto_slot_own_task(ProtoSlot* s, bool on) {
+    if (!s->in_start) {
+        SLog.printf("[%s] own_task: called outside start(), refused\n", s->desc->tag);
+        return false;
+    }
+    if (on && s->ops && s->ops->needs) {
+        SLog.printf("[%s] own_task: '%s' depends on %s, refused\n", s->desc->tag, s->active,
+                    s->ops->needs);
+        return false;
+    }
+    s->own_task_want = on;
+    return true;
+}
+
 static ProtoSlot* find_slot_n(const char* name, size_t len) {
     for (int i = 0; i < s_count; i++) {
         const char* sn = s_slots[i]->desc->slot;
@@ -181,6 +300,15 @@ ProtoSlot* proto_slot_register(const ProtoSlotDesc* desc) {
     if (!s) {
         SLog.printf("[%s] no PSRAM for slot '%s' (%u bytes), not registered\n",
                     desc->tag, desc->slot, (unsigned)sizeof(ProtoSlot));
+        return nullptr;
+    }
+    s->lock = xSemaphoreCreateRecursiveMutex();
+    s->task_done = xSemaphoreCreateBinary();
+    if (!s->lock || !s->task_done) {
+        SLog.printf("[%s] no RAM for slot '%s' locks, not registered\n", desc->tag, desc->slot);
+        if (s->lock) vSemaphoreDelete(s->lock);
+        if (s->task_done) vSemaphoreDelete(s->task_done);
+        heap_caps_free(s);
         return nullptr;
     }
     s_slots[s_count++] = s;
@@ -236,11 +364,12 @@ static int slot_trampoline(lua_State* L) {
     lua_pushcfunction(L, (lua_CFunction)fn);
     lua_insert(L, 1);
     s->call_depth++;
-    MESH_LOCK();
+    const bool own = s->own_task;
+    call_lock(s, own);
     // An error raised inside fn returns here as a status, so the lock is
     // always released before it propagates.
     int status = lua_pcall(L, nargs, LUA_MULTRET, 0);
-    MESH_UNLOCK();
+    call_unlock(s, own);
     s->call_depth--;
     if (status != LUA_OK) return lua_error(L);
     return lua_gettop(L);
@@ -800,7 +929,7 @@ const char* proto_slot_boot_notice(ProtoSlot* s) {
 void proto_slot_start(ProtoSlot* s) {
     if (!s->ops) return;
     row_lock(s);
-    const bool ok = s->ops->start();
+    const bool ok = start_protocol(s);
     // A runs_unstarted row keeps a protocol whose start() failed running:
     // its loop(), its Lua surface and its lua_tick.
     const bool runs = ok || s->desc->runs_unstarted;
@@ -822,6 +951,8 @@ void proto_slot_start(ProtoSlot* s) {
 void proto_slot_loop_all(void) {
     for (int i = 0; i < s_count; i++) {
         ProtoSlot* s = s_slots[i];
+        // A protocol on its slot task runs its loop() there.
+        if (s->own_task) continue;
         if (s->running && s->ops && s->ops->loop) s->ops->loop();
     }
 }
@@ -831,6 +962,7 @@ void proto_slot_stop(ProtoSlot* s) {
     lua_surface_close(s);
     row_lock(s);
     set_running(s, false);
+    task_end(s);
     if (s->ops->stop) s->ops->stop();
     if (s->desc->stopped) s->desc->stopped();
     row_unlock(s);
@@ -846,7 +978,7 @@ bool proto_slot_resume(ProtoSlot* s) {
     s->resuming = true;
     // A built-in with NULL init is started alone.
     bool ok = (!s->ops->init || s->ops->init(s->desc->host_api, s->mod ? s->install_dir : nullptr)) &&
-              s->ops->start();
+              start_protocol(s);
     s->resuming = false;
     if (ok) set_running(s, true);
     else if (s->desc->stopped) s->desc->stopped();
@@ -895,7 +1027,10 @@ void proto_slot_flush_all(void) {
         // lock: its protocol is flushed only while it runs (running is false
         // from before stop() until after start() returned true).
         if (s->desc->unlocked_startstop && !s->running) continue;
+        // The slot lock keeps it apart from a loop() on the slot task.
+        xSemaphoreTakeRecursive(s->lock, portMAX_DELAY);
         s->ops->flush();
+        xSemaphoreGiveRecursive(s->lock);
     }
     MESH_UNLOCK();
 }
@@ -993,6 +1128,7 @@ bool proto_slot_apply(ProtoSlot* s, const char* id, bool persist, const char** r
     lua_surface_close(s);
     row_lock(s);
     set_running(s, false);
+    task_end(s);
     if (s->ops && s->ops->stop) s->ops->stop();
     if (s->ops && d->stopped) d->stopped();
     MESH_LOCK();
@@ -1025,7 +1161,7 @@ bool proto_slot_apply(ProtoSlot* s, const char* id, bool persist, const char** r
         if (!want_none) hold_none(s);
     } else {
         hold_acquired(s, &a, want);
-        if (a.ops->start()) {
+        if (start_protocol(s)) {
             set_running(s, true);
             started = true;
         } else {
