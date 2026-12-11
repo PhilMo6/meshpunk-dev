@@ -24,6 +24,12 @@
 // transport: the four backends' framing, the Xbox modes' fabricated tables
 // and handshakes, the pipes, and the sink (hid_sink.h) that hands hid_pad's
 // output to the UsbHostApi.
+//
+// The conf: the core reads the `conf` file beside the driver on every
+// attach (api->config, taken at probe). A conf the Gamepad app writes while
+// the pad runs applies at once: the app sends "conf <path>" over the
+// command channel (_usb_drv_write -> api->command), and pad_tick re-reads
+// that file (pad_conf_check).
 
 #include <string.h>
 #include <stdio.h>
@@ -69,6 +75,14 @@ static HidPad   s_pad;
 
 static uint8_t  s_rdesc[HID_RDESC_BYTES_MAX];
 static uint16_t s_rdesc_len = 0;
+
+// The command channel's last blob (cap 256 + NUL) and the seq already
+// handled; a conf re-read for pad_conf_check (the core's own cap, 1023 + NUL).
+#define PAD_CMD_MAX  256
+#define PAD_CONF_MAX 1024
+static uint8_t  s_cmd[PAD_CMD_MAX + 1];
+static uint32_t s_cmd_seq = 0;
+static char     s_conf[PAD_CONF_MAX];
 
 // ── The sink: hid_pad's output to this driver's UsbHostApi ───────────────────
 // log is set to the api's log at probe; a pad sends no pointer state.
@@ -362,6 +376,9 @@ static bool pad_probe(const UsbHostApi* api) {
     uint32_t clen = 0;
     const uint8_t* conf = api->config(&usbdrv_ops, &clen);
     hid_pad_load_rules(&s_pad, (const char*)conf, &s_sink, "gamepad");
+    // A blob written before this attach is not a new conf: the core has
+    // just read the file.
+    api->command(&usbdrv_ops, s_cmd, PAD_CMD_MAX, &s_cmd_seq);
     return true;
 }
 
@@ -450,7 +467,41 @@ static void pad_resume(void) {
         ulog("pad: resume resubmit failed");
 }
 
-static void pad_tick(const UsbHostApi*) {
+// A new blob "conf <path>" on the command channel: the Gamepad app wrote the
+// conf at <path> (or removed it). The pad releases what it holds, reads the
+// file (none, or empty = the default mapping), reloads its rules and
+// applies them to the controls as they are now.
+static void pad_conf_check(const UsbHostApi* api) {
+    uint32_t seq = 0;
+    uint32_t n = api->command(&usbdrv_ops, s_cmd, PAD_CMD_MAX, &seq);
+    if (seq == s_cmd_seq) return;
+    s_cmd_seq = seq;
+    s_cmd[n] = 0;
+    if (n < 6 || memcmp(s_cmd, "conf ", 5) != 0) return;
+    const char* path = (const char*)s_cmd + 5;
+
+    uint32_t len = 0;
+    if (api->file_open(&usbdrv_ops, path)) {
+        while (len < PAD_CONF_MAX - 1) {
+            int32_t r = api->file_read(&usbdrv_ops, (uint8_t*)s_conf + len,
+                                       PAD_CONF_MAX - 1 - len);
+            if (r <= 0) break;
+            len += (uint32_t)r;
+        }
+        api->file_close(&usbdrv_ops);
+        ulog("gamepad: conf %s, %u bytes", path, (unsigned)len);
+    } else {
+        ulog("gamepad: no conf at %s", path);
+    }
+    s_conf[len] = 0;
+
+    hid_pad_all_up(&s_pad, &s_sink);
+    hid_pad_load_rules(&s_pad, len ? s_conf : 0, &s_sink, "gamepad");
+    hid_pad_eval(&s_pad, &s_sink);
+}
+
+static void pad_tick(const UsbHostApi* api) {
+    pad_conf_check(api);
     hid_pad_tick(&s_pad, &s_sink);
 }
 

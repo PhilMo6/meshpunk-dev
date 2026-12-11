@@ -196,8 +196,8 @@ static inline void hid_pad_parse_conf(HidPad* pd, const char* conf, int* old_lin
 // Default mapping (no conf): Phil's baseline profile — dpad -> WASD,
 // sticks -> trackball nav, buttons -> Enter/'m'/'n'/'e'/Space/Click/
 // Backspace/Enter. Only rules whose control exists on the pad are
-// generated. Mirrored by DEFAULT_RULES in
-// data/lua/apps/Games/Gamepad/main.lua — KEEP THE TWO IN SYNC.
+// generated. Mirrored by DEFAULT_RULES in the Gamepad app
+// (meshpunk-apps-dev/apps/Gamepad/main.lua) — KEEP THE TWO IN SYNC.
 static inline void hid_pad_gen_defaults(HidPad* pd) {
     bool hat_done = false, x_done = false, y_done = false;
     static const uint8_t btn_map[][2] = {
