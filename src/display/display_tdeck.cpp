@@ -18,6 +18,7 @@
 #include <SPI.h>
 
 #include "display_dev.h"
+#include "screen_out.h"        // the screen copy: every panel write feeds it
 #include "splash_logo.h"       // generated boot logo bitmap
 #include "../boards/board_pins.h"
 #include "../boards/core1_job.h"
@@ -49,7 +50,10 @@ static void apply_rotation(void) {
 
 void display_dev_set_orientation(uint8_t o) {
   s_orient = o & 3;
-  if (!s_module_video) apply_rotation();
+  if (!s_module_video) {
+    apply_rotation();
+    screen_out_reset();
+  }
 }
 
 uint8_t display_dev_orientation(void) { return eff_orient(); }
@@ -58,6 +62,7 @@ void display_dev_module_video(bool active) {
   if (active == s_module_video) return;
   s_module_video = active;
   apply_rotation();
+  screen_out_reset();
 }
 
 void display_dev_orient_point(int16_t* x, int16_t* y) {
@@ -129,6 +134,7 @@ int display_dev_height(void) { return (eff_orient() & 1) ? 320 : 240; }
 #define SCANLINE_MARGIN 8
 
 void display_dev_flush_rect(int x, int y, int w, int h, const uint16_t* px) {
+  screen_out_rect(x, y, w, h, px);
   SPI_LOCK();
 
   // Scanline tear-sync. The gate-window math below is rotation 1's mapping;
@@ -154,12 +160,14 @@ void display_dev_flush_rect(int x, int y, int w, int h, const uint16_t* px) {
 }
 
 void display_dev_blit(int x, int y, int w, int h, const uint16_t* px) {
+  screen_out_rect(x, y, w, h, px);
   SPI_LOCK();
   lcd.pushImage(x, y, w, h, (const lgfx::swap565_t*)px);
   SPI_UNLOCK();
 }
 
 void display_dev_fill_black(void) {
+  screen_out_fill_black();
   SPI_LOCK();
   lcd.fillScreen(0);
   SPI_UNLOCK();

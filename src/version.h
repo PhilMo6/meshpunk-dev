@@ -865,6 +865,59 @@
 //                  scope Tab and Shift+Tab move the focus to the next and
 //                  previous item (wrapping when the scope's arrows wrap); a
 //                  USB keyboard sends Shift+Tab to the UI as LV_KEY_PREV.
+//                  ALSO this level, the screen copy (src/display/
+//                  screen_out.h): a copy of what the panel shows, in PSRAM
+//                  while a reader is open (two at most), fed by every panel
+//                  write of the display backends; the first reader's open
+//                  repaints the UI and has a game push its border pads
+//                  again. The driver ABI's screen socket reads it:
+//                  `screen_open`, `screen_close`, `screen_info`,
+//                  `screen_take` and `screen_row` at the end of UsbHostApi
+//                  (abi 2, USB_DRIVER_ABI_POINTER, with input_pointer); one
+//                  display driver at a time, and a change wakes usb_task.
+//                  ALSO this level, plugin ABI 4 (src/plugin/plugin_abi.h):
+//                  the screen copy for plugins, `screen_open`,
+//                  `screen_close`, `screen_info`, `screen_take` and
+//                  `screen_row` at the end of the vtable, the same five as
+//                  the driver ABI's screen socket (src/display/
+//                  screen_out.h); a change wakes the worker's wait(). Then
+//                  `png_encode(w, h, row, ctx, mode, out, cap)`, the
+//                  screenshot writer's encoder (src/png565.h) in the
+//                  picture modes PLUGIN_PNG_SHARP (a screenshot's bytes),
+//                  _HALF (half width and height), _PAL (256 colours) and
+//                  _HALFPAL. Screenshots are written by the same encoder:
+//                  the same bytes as before, made about 1.5 times faster.
+//                  Then the input calls: `input_open` / `input_close` (one
+//                  source of src/input/input_ext.h per plugin), the USB
+//                  driver ABI's input sockets (`input_key`,
+//                  `input_set_held`, `input_nav`, `input_module_active`,
+//                  `input_pointer`, `input_kbd_nav`, `input_mods`: a
+//                  HidSink of them takes src/hid/hid_kbd.h), `input_touch`
+//                  and `input_place`, a spot for the UI's cursor (new
+//                  `input_ext_place`; the UI's wheel then scrolls what is
+//                  under it, a module drops it). Then the network calls:
+//                  `net_up`, `net_local_ip`, `net_listen`, `net_accept`,
+//                  `net_send`, `net_recv`, `net_close` (TCP, the game
+//                  sockets' contract, 4 per plugin); src/net_bridge.cpp
+//                  keeps one socket table per owner, so a game's exit
+//                  closes only the game's sockets. Then `hold(on)` (auto
+//                  standby waits while a plugin holds; the screen timeout
+//                  does not), `notice(text)` (notify_post: the bell's
+//                  list, sound and blink) and `random(buf, n)`
+//                  (esp_fill_random).
+//                  The descriptor gains `lifetime` at its end:
+//                  PLUGIN_LIFETIME_SESSION (an ABI 3 plugin's: unloaded
+//                  when Lua goes down for a game) or _RESIDENT (stays
+//                  through games, to `_plugin_unload` or a restart). One
+//                  session plugin and one resident plugin can be loaded at
+//                  once, each worker a task of its own; `_plugin_loaded()`
+//                  without a name gives the session plugin.
+//                  The loader takes plugins of ABI 3 and 4, and a loader
+//                  that takes 3 only refuses a 4. `_device_caps().plugin`
+//                  is 4.
+//                  ALSO this level: the Lua global `_FIRST_START`, true in
+//                  the Lua state the boot brings up and false in each one
+//                  brought up after a game (nil on older firmware).
 #define MESHPUNK_FW_API 17
 
 // BLE companion protocol identity (reported in the DEVICE_INFO frame — see

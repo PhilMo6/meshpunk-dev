@@ -926,10 +926,10 @@ static bool ball_button_update(void) {
   return s_ball_btn;
 }
 
-// While a finger is down, the mice's motion and clicks are dropped, and in
-// TRACKBALL_CURSOR mode the trackball's pulses and click edges too.
+// While a finger is down, the mice's motion, clicks and spots are dropped,
+// and in TRACKBALL_CURSOR mode the trackball's pulses and click edges too.
 static void cursor_drop_input(bool ball_cursor) {
-  input_pointer_take(nullptr, nullptr, nullptr, nullptr);
+  input_pointer_take(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
   s_cur_qx = 0;
   s_cur_qy = 0;
   if (ball_cursor && !s_input_capture_armed) {
@@ -995,17 +995,19 @@ static void cursor_scroll(lv_display_t *disp, int32_t dx, int32_t dy) {
   lv_obj_scroll_by_bounded(t, dx, dy, LV_ANIM_OFF);
 }
 
-// No finger down: report the cursor. It moves by the mice's motion and, in
-// TRACKBALL_CURSOR mode, by the trackball's pulses turned to the screen's
-// orientation (both outside the Gamepad wizard's capture), stays on the
-// screen, and is PRESSED while a left button is down. It shows when a cursor
-// source moves or clicks, hides while none is there (trackball in
-// TRACKBALL_FOCUS mode or none, and no mouse). A wheel notch scrolls the
-// scroll target WHEEL_PX; with no button down, motion past a screen edge
-// scrolls it as many pixels, the content moving against the push.
+// No finger down: report the cursor. It goes to a mouse's spot
+// (input_ext_place), moves by the mice's motion and, in TRACKBALL_CURSOR
+// mode, by the trackball's pulses turned to the screen's orientation (both
+// outside the Gamepad wizard's capture), stays on the screen, and is
+// PRESSED while a left button is down. It shows when a cursor source moves,
+// places or clicks, hides while none is there (trackball in TRACKBALL_FOCUS
+// mode or none, and no mouse). A wheel notch scrolls the scroll target
+// WHEEL_PX (the one at the spot, when a spot came with it); with no button
+// down, motion past a screen edge scrolls it as many pixels, the content
+// moving against the push.
 static void cursor_read(lv_indev_t *indev, lv_indev_data_t *data, bool ball_cursor) {
-  int mdx = 0, mdy = 0, mwheel = 0, mpresses = 0;
-  input_pointer_take(&mdx, &mdy, &mwheel, &mpresses);
+  int mdx = 0, mdy = 0, mwheel = 0, mpresses = 0, spot_x = 0, spot_y = 0;
+  bool placed = input_pointer_take(&mdx, &mdy, &mwheel, &mpresses, &spot_x, &spot_y);
   uint32_t mbtn = input_pointer_buttons();
   bool mouse = input_pointer_any();
   int sp = s_cursor_speed - CURSOR_SPEED_MIN;
@@ -1037,12 +1039,14 @@ static void cursor_read(lv_indev_t *indev, lv_indev_data_t *data, bool ball_curs
   int32_t w = lv_display_get_horizontal_resolution(disp);
   int32_t h = lv_display_get_vertical_resolution(disp);
   // The position on the screen as it is now (turning the screen changes its
-  // size), then this read's motion; what the clamp takes off the motion is
-  // the push past an edge.
-  int32_t nx = s_cur_x;
-  int32_t ny = s_cur_y;
+  // size) or the mouse's spot, then this read's motion; what the clamp takes
+  // off the motion is the push past an edge.
+  int32_t nx = placed ? spot_x : s_cur_x;
+  int32_t ny = placed ? spot_y : s_cur_y;
   if (nx > w - 1) nx = w - 1;
   if (ny > h - 1) ny = h - 1;
+  if (nx < 0)     nx = 0;
+  if (ny < 0)     ny = 0;
   nx += dx;
   ny += dy;
   int32_t ex = 0, ey = 0;
@@ -1058,10 +1062,10 @@ static void cursor_read(lv_indev_t *indev, lv_indev_data_t *data, bool ball_curs
   // A mouse click that went down and up since the previous read is down
   // for this read.
   bool left = active && (ball_left || (mbtn & INPUT_POINTER_LEFT) || mpresses > 0);
-  bool input = dx || dy || mwheel || left || left != s_cur_left;
+  bool input = placed || dx || dy || mwheel || left || left != s_cur_left;
 
   if (active) {
-    if (moved) scroll_target_find(disp);
+    if (moved || placed) scroll_target_find(disp);
     if (mwheel) cursor_scroll(disp, 0, mwheel * WHEEL_PX);
     if ((ex || ey) && !left && !s_cur_left) cursor_scroll(disp, -ex, -ey);
   }

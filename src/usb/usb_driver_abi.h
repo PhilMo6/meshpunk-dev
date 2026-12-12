@@ -9,8 +9,8 @@
 // VERSIONING: after the first dynamic driver ships, both structs are
 // APPEND-ONLY. A driver's `abi` names the host API it needs:
 // USB_DRIVER_ABI_VERSION (1) = UsbHostApi up to mic_lost (v0.6.0-dev3),
-// USB_DRIVER_ABI_POINTER (2) = also input_pointer, input_kbd_nav and
-// input_mods. One
+// USB_DRIVER_ABI_POINTER (2) = also input_pointer, input_kbd_nav,
+// input_mods and the screen socket (screen_open .. screen_row). One
 // number per release, counted against what has shipped: every entry added
 // in the same release shares it. The core loads drivers of
 // versions 1..USB_DRIVER_ABI_MAX and refuses any other (logged, non-fatal),
@@ -353,6 +353,28 @@ typedef struct UsbHostApi {
     // driver that calls it declares abi USB_DRIVER_ABI_POINTER, which an
     // older core refuses.
     void     (*input_mods)(uint32_t levels);
+
+    // ── Screen socket (USB_DRIVER_ABI_POINTER) ──────────────────────────────
+    // A display driver reads the screen copy (src/display/screen_out.h): what
+    // the panel shows, in its current size (the UI's, or 320x240 in a game on
+    // the S3 boards), RGB565 with the high byte first. screen_open in start()
+    // or later, screen_close in stop(); the core also closes it when the
+    // driver stops, its device goes or its module unloads. One display driver
+    // at a time: another's screen_open returns false, as it does when the
+    // copy cannot be allocated. While it is open, a change to the screen
+    // wakes usb_task, so the driver's tick() runs at once. All five in
+    // usb_task. A driver that calls them declares abi USB_DRIVER_ABI_POINTER,
+    // which an older core refuses.
+    bool            (*screen_open)(void);
+    void            (*screen_close)(void);
+    bool            (*screen_info)(uint16_t* w, uint16_t* h, uint32_t* gen);
+    // The next changed row span: row y, columns x0..x1 inclusive, and the
+    // generation it belongs to (a new one: read screen_info again; every row
+    // of the new generation is marked). False = nothing pending.
+    bool            (*screen_take)(uint16_t* y, uint16_t* x0, uint16_t* x1, uint32_t* gen);
+    // Row y of the copy, screen_info's w pixels; NULL when y is not below its
+    // h. The row may change while it is read; it is then marked again.
+    const uint16_t* (*screen_row)(uint16_t y);
 } UsbHostApi;
 
 // A class driver. Built-ins register this via the core; modules export it

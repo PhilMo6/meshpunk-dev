@@ -1329,14 +1329,18 @@ local function activation_hint(pe)
         return "Pick " .. pe.name .. " in Settings > Lora and reboot to run it."
     end
     -- A package of other slots' protocols: each is picked in its slot's
-    -- Settings page and runs at once.
+    -- Settings page and runs at once. The protocol of the package's own id
+    -- is named by the package's name, with the id its Settings row shows.
     local where = {}
     for _, sp in ipairs(package_slot_protos(pe)) do
         local page = SLOT_SETTINGS[sp.slot]
-        if page then where[#where + 1] = "Settings > " .. page .. " (" .. sp.id .. ")" end
+        if page then
+            local what = (sp.id == pe.id) and (pe.name .. " (" .. sp.id .. ")") or sp.id
+            where[#where + 1] = what .. " in Settings > " .. page
+        end
     end
     if #where == 0 then return pe.name .. " is installed." end
-    return "Pick it in " .. table.concat(where, ", ") .. " to run it; it starts at once."
+    return "Pick " .. table.concat(where, ", ") .. " to run it; it starts at once."
 end
 
 -- Protocol-first: right after a protocol package installs, offer its primary

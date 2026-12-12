@@ -60,6 +60,7 @@ extern "C" {
 // Panel access goes through the display backend (module video contract:
 // 320x240 RGB565 — see display_dev.h).
 #include "display/display_dev.h"
+#include "display/screen_out.h"     // a first reader's repaint request
 
 // GCC runtime builtins (soft-float, 64-bit division, double-precision)
 extern "C" {
@@ -442,7 +443,7 @@ static void touch_mouse_set(bool on) {
         v = trackball_left;  trackball_left  -= v;
         v = trackball_right; trackball_right -= v;
         v = trackball_click; trackball_click -= v;
-        input_pointer_take(nullptr, nullptr, nullptr, nullptr);
+        input_pointer_take(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
     }
     trk_vel_x = 0;
     trk_vel_y = 0;
@@ -615,9 +616,9 @@ static void poll_input(bool kb_only = false) {
     } else if (!kb_only) {
         nav_steps_to_trackball();
         // A mouse moves as the trackball does: its counts join the
-        // trackball's pulses.
+        // trackball's pulses (a spot is dropped: a module reads motion).
         int mdx = 0, mdy = 0, mpresses = 0;
-        input_pointer_take(&mdx, &mdy, nullptr, &mpresses);
+        input_pointer_take(&mdx, &mdy, nullptr, &mpresses, nullptr, nullptr);
         if (mdy < 0) trackball_up    += -mdy;
         if (mdy > 0) trackball_down  +=  mdy;
         if (mdx < 0) trackball_left  += -mdx;
@@ -931,7 +932,7 @@ static void elf_input_start() {
     esc_held = false;
     s_usb_bs_down = false;
     s_usb_alt_down = false;
-    input_pointer_take(nullptr, nullptr, nullptr, nullptr);   // mice: the UI's leftover motion
+    input_pointer_take(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);   // mice: the UI's leftover motion
     s_legacy_down_ch = 0;
     s_legacy_release_at = 0;
     s_legacy_hist[0] = s_legacy_hist[1] = s_legacy_hist[2] = 0;
@@ -990,7 +991,7 @@ static void elf_input_stop() {
         }
         s_input_task = nullptr;
     }
-    input_pointer_take(nullptr, nullptr, nullptr, nullptr);   // mice: motion the module left unread
+    input_pointer_take(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);   // mice: motion the module left unread
     // Zone/OSK teardown does NOT happen here: the blit task may still be
     // pushing chip/OSK pixels until blit_drain() — elf_zones_teardown() runs
     // after it in _launch_elf.
@@ -1588,6 +1589,8 @@ void host_blit_frame(const uint16_t* rgb565, int w, int h) {
     display_dev_blit(x_offset, y_offset, w, h, rgb565);
     // Chip parts in the letterbox borders never ride a frame — push them
     // once per screen-clear, AFTER the frame so a clear can't wipe them.
+    // A first reader of the screen copy gets them pushed again.
+    if (screen_out_repaint_take()) s_zone_border_pushed = false;
     if (s_zone_overlay_on && !s_zone_border_pushed) {
         s_zone_border_pushed = true;
         zone_overlay_push_outside(x_offset, y_offset, w, h, false,
@@ -1669,6 +1672,8 @@ static void rect_canvas_borders(void) {
     s_zone_fx = ox;            s_zone_fy = oy;
     s_zone_fw = RECT_CANVAS_W; s_zone_fh = RECT_CANVAS_H;
     s_zone_frame_seen = true;
+    // A first reader of the screen copy gets the border chips pushed again.
+    if (screen_out_repaint_take()) s_zone_border_pushed = false;
     if (!s_zone_border_pushed) {
         s_zone_border_pushed = true;
         zone_overlay_push_outside(ox, oy, RECT_CANVAS_W, RECT_CANVAS_H, false,
@@ -1859,7 +1864,7 @@ void host_trackball_read(int* dx, int* dy, int* click) {
     int rt = trackball_right; trackball_right -= rt;
     int ck = trackball_click; trackball_click -= ck;
     int mdx = 0, mdy = 0, mpresses = 0;
-    input_pointer_take(&mdx, &mdy, nullptr, &mpresses);
+    input_pointer_take(&mdx, &mdy, nullptr, &mpresses, nullptr, nullptr);
     if (dx)    *dx = rt - lt + mdx;
     if (dy)    *dy = dn - up + mdy;
     if (click) *click = ck + mpresses;

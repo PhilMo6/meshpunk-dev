@@ -105,6 +105,13 @@ void input_ext_pointer(int src, int dx, int dy, int wheel, uint32_t buttons) {
     portEXIT_CRITICAL(&s_mux);
 }
 
+void input_ext_place(int src, int x, int y) {
+    if (!src_ok(src)) return;
+    portENTER_CRITICAL(&s_mux);
+    if (s_src[src].open) input_pointer_place(src, x, y);
+    portEXIT_CRITICAL(&s_mux);
+}
+
 void input_ext_touch(int src, int n, const int16_t* xs, const int16_t* ys) {
     if (!src_ok(src)) return;
     if (n < 0 || !xs || !ys) n = 0;

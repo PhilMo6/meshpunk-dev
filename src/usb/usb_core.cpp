@@ -32,6 +32,7 @@
 #include "usb_core_int.h"
 #include "../usb_cam.h"             // the camera socket's consumer side
 #include "../usb_mic.h"             // the microphone socket's consumer side
+#include "../display/screen_out.h"  // the screen socket's copy
 
 #include <Arduino.h>
 #include <usb/usb_host.h>
@@ -523,8 +524,11 @@ static void slot_input_clear(DrvSlot* s) {
     input_ext_clear(s->src);
 }
 
+static void slot_screen_release(const DrvSlot* s);   // the screen socket, below
+
 // Remove one dynamic slot (must not be running) and unload its module.
 static void dyn_remove_slot(int i) {
+    slot_screen_release(&s_drv[i]);
     slot_file_close(&s_drv[i]);
     input_ext_close(s_drv[i].src);
     void*    mod  = s_drv[i].mod;
@@ -1268,6 +1272,80 @@ static void sock_input_pointer(int dx, int dy, int wheel, uint32_t buttons) {
 static void sock_input_mods(uint32_t levels) {
     if (s_cur_slot < 0) return;
     input_ext_mods(s_drv[s_cur_slot].src, levels);
+}
+
+// ── Screen socket ────────────────────────────────────────────────────────────
+// One display driver at a time reads the screen copy (display/screen_out.h)
+// through one reader of it. A change to the copy wakes usb_task
+// (usb_host_client_unblock, the flash guard's way in), so the driver's tick()
+// runs at once. The reader is closed when its driver stops, its device goes
+// or its module unloads, before the host client is deregistered: the copy's
+// close waits for feeders still calling the wake-up.
+
+static const UsbDriverDesc* s_screen_owner  = NULL;
+static int                  s_screen_reader = -1;
+
+// The feeding task (LVGL's, a game's blit task).
+static void screen_wake(void*) {
+    if (s_client) usb_host_client_unblock(s_client);
+}
+
+static bool screen_caller_is_owner(void) {
+    return s_cur_slot >= 0 && s_screen_owner && s_drv[s_cur_slot].d == s_screen_owner;
+}
+
+static void screen_release(void) {
+    if (s_screen_reader >= 0) screen_out_close(s_screen_reader);
+    s_screen_reader = -1;
+    s_screen_owner  = NULL;
+}
+
+// usb_task: wherever a driver stops or its slot goes.
+static void slot_screen_release(const DrvSlot* s) {
+    if (s_screen_owner && s->d == s_screen_owner) screen_release();
+}
+
+// usb_task (a driver's start() or later).
+static bool sock_screen_open(void) {
+    if (s_cur_slot < 0 || s_screen_owner) return false;
+    const int id = screen_out_open(&screen_wake, NULL);
+    if (id < 0) {
+        ulog("screen: no reader of the screen copy (both in use, or no PSRAM for the copy)");
+        return false;
+    }
+    s_screen_reader = id;
+    s_screen_owner  = s_drv[s_cur_slot].d;
+    return true;
+}
+
+static void sock_screen_close(void) {
+    if (screen_caller_is_owner()) screen_release();
+}
+
+static bool sock_screen_info(uint16_t* w, uint16_t* h, uint32_t* gen) {
+    if (!screen_caller_is_owner()) return false;
+    ScreenOutInfo in;
+    if (!screen_out_info(s_screen_reader, &in)) return false;
+    if (w)   *w   = in.w;
+    if (h)   *h   = in.h;
+    if (gen) *gen = in.gen;
+    return true;
+}
+
+static bool sock_screen_take(uint16_t* y, uint16_t* x0, uint16_t* x1, uint32_t* gen) {
+    if (!screen_caller_is_owner()) return false;
+    ScreenOutSpan sp;
+    if (!screen_out_take(s_screen_reader, &sp)) return false;
+    if (y)   *y   = sp.y;
+    if (x0)  *x0  = sp.x0;
+    if (x1)  *x1  = sp.x1;
+    if (gen) *gen = sp.gen;
+    return true;
+}
+
+static const uint16_t* sock_screen_row(uint16_t y) {
+    if (!screen_caller_is_owner()) return NULL;
+    return screen_out_row(s_screen_reader, y);
 }
 
 // ── Peer-link socket ─────────────────────────────────────────────────────────
@@ -2110,6 +2188,11 @@ static const UsbHostApi s_api = {
     &sock_input_pointer,
     &input_ext_kbd_nav,
     &sock_input_mods,
+    &sock_screen_open,
+    &sock_screen_close,
+    &sock_screen_info,
+    &sock_screen_take,
+    &sock_screen_row,
 };
 
 const UsbHostApi* usbcore_api(void) { return &s_api; }
@@ -2629,6 +2712,7 @@ static void device_release(UsbDev* ud, bool present) {
             s_drv[i].running = false;
         }
         slot_input_clear(&s_drv[i]);
+        slot_screen_release(&s_drv[i]);
         s_drv[i].probed = false;
         s_drv[i].dev    = -1;
     }
@@ -2853,6 +2937,7 @@ static void usb_task(void*) {
                 d->stop(&s_api, true);
                 st->running = false;
                 slot_input_clear(st);
+                slot_screen_release(st);
             }
             if (st->running && d->tick) d->tick(&s_api);
         }

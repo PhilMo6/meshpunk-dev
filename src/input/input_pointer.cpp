@@ -1,4 +1,4 @@
-// input_pointer.cpp — relative pointing devices (contract: input_pointer.h).
+// input_pointer.cpp — pointing devices (contract: input_pointer.h).
 
 #include "input_pointer.h"
 
@@ -16,6 +16,8 @@ struct PointerSource {
 
 static PointerSource s_src[INPUT_POINTER_SOURCES];
 static int s_dx = 0, s_dy = 0, s_wheel = 0, s_left_presses = 0;
+static bool s_placed = false;       // a spot came since the previous take
+static int  s_px = 0, s_py = 0;     // the newest spot
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static int sum_add(int sum, int v) {
@@ -52,15 +54,36 @@ void input_pointer_feed(int src, int dx, int dy, int wheel, uint32_t buttons) {
     portEXIT_CRITICAL(&s_mux);
 }
 
-void input_pointer_take(int* dx, int* dy, int* wheel, int* left_presses) {
+void input_pointer_place(int src, int x, int y) {
+    if (src < 0 || src >= INPUT_POINTER_SOURCES) return;
     portENTER_CRITICAL(&s_mux);
-    int x = s_dx, y = s_dy, w = s_wheel, p = s_left_presses;
-    s_dx = s_dy = s_wheel = s_left_presses = 0;
+    if (!s_src[src].open) {
+        s_src[src].open    = true;
+        s_src[src].buttons = 0;
+    }
+    s_dx = 0;
+    s_dy = 0;
+    s_placed = true;
+    s_px = sum_add(0, x);
+    s_py = sum_add(0, y);
     portEXIT_CRITICAL(&s_mux);
-    if (dx)           *dx = x;
-    if (dy)           *dy = y;
+}
+
+bool input_pointer_take(int* dx, int* dy, int* wheel, int* left_presses, int* x, int* y) {
+    portENTER_CRITICAL(&s_mux);
+    int mx = s_dx, my = s_dy, w = s_wheel, p = s_left_presses;
+    bool placed = s_placed;
+    int px = s_px, py = s_py;
+    s_dx = s_dy = s_wheel = s_left_presses = 0;
+    s_placed = false;
+    portEXIT_CRITICAL(&s_mux);
+    if (dx)           *dx = mx;
+    if (dy)           *dy = my;
     if (wheel)        *wheel = w;
     if (left_presses) *left_presses = p;
+    if (placed && x)  *x = px;
+    if (placed && y)  *y = py;
+    return placed;
 }
 
 uint32_t input_pointer_buttons(void) {

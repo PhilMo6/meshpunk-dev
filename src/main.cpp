@@ -21,6 +21,7 @@
 #include "theme_font.h"
 #include "audio/audio_dev.h"
 #include "display/display_dev.h"
+#include "display/screen_out.h"
 #include "gps/gps_dev.h"
 #include "input/input_dev.h"
 #include "input/input_ui.h"
@@ -6035,6 +6036,14 @@ void setupLuaVGL() {
   lua_pushstring(L, MESHPUNK_FW_VERSION);
   lua_setglobal(L, "_FW_VERSION");
 
+  // _FIRST_START: true in the Lua state the boot brings up, false in each one
+  // brought up after a game (an ELF run tears Lua down: luaTearDown, then
+  // luaBringUp), for what runs once per boot (an app's start at boot).
+  static uint32_t s_lua_starts = 0;
+  s_lua_starts++;
+  lua_pushboolean(L, s_lua_starts == 1);
+  lua_setglobal(L, "_FIRST_START");
+
   // Navigation controller: a stack of navigable scopes (gridnav + touch/trackball
   // switching). _nav_setup replaces the TOP scope (back-compat with the old
   // single-container model: existing apps stay at stack depth 1); _nav_push /
@@ -6844,9 +6853,10 @@ void luaTearDown() {
   // Lua sockets die with their owner; this also ends the Core-1 net worker,
   // so its 16KB internal-SRAM stack is free before an ELF module allocates.
   // A microphone session ends with it (the player resumes; the module's own
-  // takeover suspends it again). A plugin goes first: its worker reads that
-  // session and its memory is the module's to reclaim.
-  plugin_unload_all("lua teardown");
+  // takeover suspends it again). The session plugin goes first: its worker
+  // reads that session and its memory is the module's to reclaim. A resident
+  // plugin stays (plugin/plugin_abi.h).
+  plugin_unload_session("lua teardown");
   mic_lua_close_all("lua teardown");
   mic_lua_release_holds("lua teardown");
   screen_hold_clear("lua teardown");
@@ -7866,7 +7876,7 @@ static void standby_run() {
   kbd_step_down = 0;
   kbd_step_left = 0;
   kbd_step_right = 0;
-  input_pointer_take(nullptr, nullptr, nullptr, nullptr);   // mice: motion + clicks
+  input_pointer_take(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);   // mice: motion + clicks
 
 
   uint32_t hb_last = millis();   // heartbeat pacing (first glow after one interval)
@@ -8026,7 +8036,7 @@ static void standby_run() {
   kbd_step_down = 0;
   kbd_step_left = 0;
   kbd_step_right = 0;
-  input_pointer_take(nullptr, nullptr, nullptr, nullptr);   // mice: motion + clicks
+  input_pointer_take(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);   // mice: motion + clicks
   // The wake press must not click whatever was focused: the click ISR
   // re-attached above is live while that press can still be held
   // (input_ui.h).
@@ -8084,6 +8094,11 @@ void loop() {
     standby_run();       // blocks here until woken
     return;   // fresh tick for the restored UI
   }
+
+  // A first reader of the screen copy (display/screen_out.h) needs the whole
+  // picture: the panels of the S3 boards cannot be read back, so the next
+  // refresh draws every pixel again.
+  if (screen_out_repaint_take()) lv_obj_invalidate(lv_screen_active());
 
   // Handle LVGL tasks
   lv_timer_handler();
@@ -8163,10 +8178,12 @@ void loop() {
   // guards apply here too (never while a USB drive or link session owns the
   // hardware), and it waits while a microphone session runs: standby closes
   // the session, and a recording longer than the idle time sees no input.
+  // It also waits while a plugin holds it off (plugin/plugin_abi.h hold).
   // wake_activity() at standby exit resets the idle clock, so the next idle
   // period re-arms naturally.
   if (auto_standby && auto_standby_mins > 0 && !s_standby_request &&
       !usbdrive_active() && !mesh_task_paused && !mic_capture_running() && !screen_hold_any() &&
+      !plugin_standby_held() &&
       millis() - last_activity_ms > (uint32_t)auto_standby_mins * 60000UL) {
     SLog.println("[POWER] auto standby (idle timeout)");
     s_standby_request = true;

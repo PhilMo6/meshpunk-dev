@@ -1,12 +1,13 @@
 // gen.c — host harness for the firmware's streaming PNG writer.
 //
 // Compiles src/screenshot.cpp with SCREENSHOT_HOST_TEST (which drops the
-// Arduino half and leaves only screenshot_png_write_565), renders a handful of
-// 320x240 big-endian RGB565 test images, and writes each as a .png plus a .raw
-// of the exact source pixels. verify.py then inflates the PNGs with zlib and
-// compares them against the .raw files.
+// Arduino half and leaves only screenshot_png_write_565) and src/png565.cpp
+// (the encoder it calls), renders a handful of 320x240 big-endian RGB565 test
+// images, and writes each as a .png plus a .raw of the exact source pixels.
+// verify.py then inflates the PNGs with zlib and compares them against the
+// .raw files.
 //
-//   gcc -O2 -DSCREENSHOT_HOST_TEST -x c++ ../../src/screenshot.cpp gen.c -o gen
+//   gcc -O2 -DSCREENSHOT_HOST_TEST -x c++ ../../src/screenshot.cpp ../../src/png565.cpp gen.c -o gen
 //   ./gen && python verify.py
 
 #include <stdio.h>

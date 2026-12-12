@@ -57,6 +57,7 @@
 #include "esp_cache.h"
 
 #include "display_dev.h"
+#include "screen_out.h"                    // the screen copy: every panel write feeds it
 #include "splash_logo.h"                   // generated boot logo bitmap, 320x100
 #include "../boards/board_pins.h"          // board_sd_spi() declaration
 #include "../boards/tdisplay_p4_board.h"   // expander lines, panel geometry
@@ -342,7 +343,10 @@ static void write_rect(uint8_t k, int x, int y, int w, int h, const uint16_t* px
 
 void display_dev_set_orientation(uint8_t o) {
   s_orient = o & 3;
-  if (!s_module_video) fb_fill_black();
+  if (!s_module_video) {
+    fb_fill_black();
+    screen_out_reset();
+  }
 }
 
 uint8_t display_dev_orientation(void) { return eff_orient(); }
@@ -351,6 +355,7 @@ void display_dev_module_video(bool active) {
   if (active == s_module_video) return;
   s_module_video = active;
   fb_fill_black();
+  screen_out_reset();
 }
 
 // The DSI link: bus, DBI command channel and the DPI video panel, created
@@ -581,16 +586,21 @@ void display_dev_splash(void) {
 }
 
 void display_dev_flush_rect(int x, int y, int w, int h, const uint16_t* px) {
+  screen_out_rect(x, y, w, h, px);
   write_rect(eff_orient(), x, y, w, h, px);
 }
 
 // Native-landscape coordinates by contract: module sessions run at
 // orientation 0, and this path never applies the user orientation.
 void display_dev_blit(int x, int y, int w, int h, const uint16_t* px) {
+  screen_out_rect(x, y, w, h, px);
   write_rect(0, x, y, w, h, px);
 }
 
-void display_dev_fill_black(void) { fb_fill_black(); }
+void display_dev_fill_black(void) {
+  screen_out_fill_black();
+  fb_fill_black();
+}
 
 // Brightness: value 0-16 (the persisted scale every board shares) maps
 // linearly onto 0-255, 0 = dark: the panel's own DCS 0x51 on the AMOLED,

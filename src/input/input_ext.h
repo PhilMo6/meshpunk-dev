@@ -2,8 +2,8 @@
 // drivers, a protocol slot's devices (Bluetooth keyboards, mice and pads),
 // and later sources. One table of sources, one set of sockets.
 //
-// A source (one USB driver slot, one protocol slot) opens an entry and keeps
-// it. Per source the table holds the keys it holds for the UI (the held
+// A source (one USB driver slot, one protocol slot, one plugin) opens an
+// entry and keeps it. Per source the table holds the keys it holds for the UI (the held
 // image), its pointer (input_pointer.h, keyed by the same source number),
 // its modifier levels and its touch points. close frees the entry; clear
 // empties it and keeps it open. The UI's keyboard reader merges every source's held image
@@ -49,6 +49,10 @@ bool input_ext_snapshot(bool out[128]);
 // of no motion and no button from a source that has not reported one yet
 // counts nothing (the source is not a mouse until it moves or clicks).
 void input_ext_pointer(int src, int dx, int dy, int wheel, uint32_t buttons);
+// The source's spot for the cursor (input_pointer.h place): x, y in screen
+// coordinates, as the touch points below. The UI's cursor goes there before
+// the motion and wheel that come after it; a module's mouse drops it.
+void input_ext_place(int src, int x, int y);
 
 // The source's touch points, 0 to INPUT_EXT_TOUCH_MAX, in screen
 // coordinates (the effective orientation: what LVGL and the panel reader

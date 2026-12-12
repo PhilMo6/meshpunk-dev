@@ -15,6 +15,9 @@ idf_component_register(
          "${MESHPUNK_SRC}/meshpunk_sync.cpp"
          "${MESHPUNK_SRC}/boards/tdisplay_p4_board.cpp"
          "${MESHPUNK_SRC}/display/display_tdisplay_p4.cpp"
+         # the panel backend's feed calls of the screen copy, which the
+         # updater has no reader of
+         "${MESHPUNK_SRC}/updater/screen_out_updater.cpp"
          "${MESHPUNK_SRC}/storage/sd_tdisplay_p4.cpp"
     INCLUDE_DIRS
          "${MESHPUNK_SRC}"

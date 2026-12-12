@@ -20,5 +20,9 @@ require("lib/apps").refresh()
 -- the home-screen background. Falls back to the default theme if unset/unknown.
 require("lib/theme").apply(_theme_pref_get())
 
+-- Apps whose plugin stays loaded through games: their rows, and their start at
+-- boot (lib/apps.lua start_residents). Before the launcher, which draws the rows.
+require("lib/apps").start_residents()
+
 local launcher = require("launcher")
 launcher.create()

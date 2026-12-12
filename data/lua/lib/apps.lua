@@ -343,6 +343,55 @@ function M.background_of(key)
     return M._background[key]
 end
 
+-- A record's manager-owned heartbeat: its tick, then a status change relayed
+-- to the launcher's listener (background-row label updates). Deleted when the
+-- app re-registers on relaunch or the record is closed. Nothing when the
+-- record has no tick or its heartbeat runs already.
+local function start_heartbeat(rec)
+    if not rec.tick or rec._timer then return end
+    rec._timer = lvgl.Timer({
+        period = rec.period or 400,
+        cb = function()
+            pcall(rec.tick)
+            if rec.status and M._bg_listener then
+                local ok, s = pcall(rec.status)
+                if ok and s ~= rec._last_status then
+                    rec._last_status = s
+                    pcall(M._bg_listener, rec, s)
+                end
+            end
+        end,
+    })
+end
+
+-- Start a registered contract's heartbeat without the app's exit through
+-- go_background: the contract a resident app's Lua-start hook made
+-- (start_residents), or an app's on_close on the way out through go_home.
+function M.start_background(key)
+    local rec = key and M._background[key] or nil
+    if rec then start_heartbeat(rec) end
+end
+
+-- ── Resident apps ────────────────────────────────────────────────────────────
+-- Apps whose plugin stays loaded through games (a resident plugin,
+-- src/plugin/plugin_abi.h). Each one's folder holds resident.lua, which
+-- start_residents runs at every Lua start (main.lua: at boot, and after each
+-- game, which tears Lua down while the plugin keeps running) with the app's
+-- folder: it gives a running plugin its background row back, and at boot
+-- (_FIRST_START) starts a stopped one when the app's start-at-boot switch is
+-- on.
+local RESIDENTS = { "Web_Remote" }
+
+function M.start_residents()
+    for _, name in ipairs(RESIDENTS) do
+        local rec = M.get(name)
+        if rec and rec.dir and fileman.exists(rec.dir .. "/resident.lua") then
+            local _, err = fileman.dofile(rec.dir .. "/resident.lua", rec.dir)
+            if err then print("[apps] " .. name .. " resident.lua: " .. tostring(err)) end
+        end
+    end
+end
+
 -- Sorted array of records, for the launcher's background rows. Also snapshots
 -- each record's current status so the change relay below has a baseline.
 function M.background_list()
@@ -595,24 +644,7 @@ function M.go_background(key)
             sweep_protected(M._sound_mark)
             M._sound_mark = nil
         end
-        -- Manager-owned heartbeat; deleted when the app re-registers on
-        -- relaunch or the record is closed. After each tick, relay a status
-        -- change to the launcher's listener (background-row label updates).
-        if rec.tick and not rec._timer then
-            rec._timer = lvgl.Timer({
-                period = rec.period or 400,
-                cb = function()
-                    pcall(rec.tick)
-                    if rec.status and M._bg_listener then
-                        local ok, s = pcall(rec.status)
-                        if ok and s ~= rec._last_status then
-                            rec._last_status = s
-                            pcall(M._bg_listener, rec, s)
-                        end
-                    end
-                end,
-            })
-        end
+        start_heartbeat(rec)
         scr, timers = nil, nil
         collectgarbage("collect")
         M._busy = false
