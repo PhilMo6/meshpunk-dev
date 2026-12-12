@@ -6166,14 +6166,18 @@ void setupLuaVGL() {
   // the app textarea input_ui captured at focus time. Every use re-validates
   // both pointers — the app underneath can rebuild its views while the OSK
   // is up (same discipline as _emoji_popup_insert).
+  // _osk_initial_text() -> the target's text, and whether it is masked
+  // (password mode).
   lua_register(L, "_osk_initial_text", [](lua_State *L) -> int {
     lv_obj_t *ta = input_ui_osk_target();
     if (ta && lv_obj_is_valid(ta) && lv_obj_check_type(ta, &lv_textarea_class)) {
       lua_pushstring(L, lv_textarea_get_text(ta));
+      lua_pushboolean(L, lv_textarea_get_password_mode(ta));
     } else {
       lua_pushstring(L, "");
+      lua_pushboolean(L, 0);
     }
-    return 1;
+    return 2;
   });
   lua_register(L, "_osk_commit", [](lua_State *L) -> int {
     const char *s = luaL_checkstring(L, 1);

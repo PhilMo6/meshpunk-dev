@@ -3,7 +3,8 @@
 -- Opened by the firmware (dispatch_osk in loop()) when a textarea gains
 -- focus or is re-tapped, on any touch board whose touch mode is not OFF.
 -- Full-screen modal: a one-line PREVIEW textarea on top (seeded with the
--- target field's current text), and below it either the PunkKeyboard widget
+-- target field's current text, masked when the target is), and below it
+-- either the PunkKeyboard widget
 -- (typing mode) or an embedded emoji grid (emoji mode) — the :)/abc button
 -- swaps the two in place, the same way the keyboard's own number key swaps
 -- key sets. The keyboard's check key commits the preview text into the app's
@@ -76,10 +77,15 @@ function M.open()
     local mode_b = top:Button { w = 44, h = 32 }
     local mode_lbl = mode_b:Label { text = ":)", align = lvgl.ALIGN.CENTER }
 
-    local preview = top:Textarea {
-        one_line = true, w = W - 60, h = 32,
-        text = _osk_initial_text() or "",
-    }
+    local initial, masked = _osk_initial_text()
+    -- One step per setting: LVGL's result depends on their order (one_line
+    -- sizes the box to its content and scrolls to the start; text puts the
+    -- cursor at the end and scrolls to it), and Lua walks a table's keys in
+    -- an order that changes with each Lua start.
+    local preview = top:Textarea { one_line = true }
+    preview:set { w = W - 60, h = 32 }
+    preview:set { password_mode = masked }
+    preview:set { text = initial or "" }
     preview:clear_flag(lvgl.FLAG.SCROLLABLE)
 
     -- Typing mode: the firmware's own keyboard widget, typing into the

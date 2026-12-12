@@ -1163,6 +1163,18 @@ static bool s_osk_active = false;
 bool input_ui_take_osk(void) {
   if (!s_osk_pending) return false;
   s_osk_pending = false;
+  // The OSK edits the textarea that holds focus. LVGL also moves focus on
+  // its own: deleting the focused object hands focus to the one before it
+  // (refocus policy PREV), so tearing down a screen while a button after a
+  // textarea holds focus walks focus onto that textarea mid-delete. That
+  // request's target is gone, or no longer focused, when loop() serves it.
+  lv_obj_t *ta = s_osk_target;
+  lv_group_t *g = (ta && lv_obj_is_valid(ta)) ? lv_obj_get_group(ta) : NULL;
+  if (!g || !lv_obj_check_type(ta, &lv_textarea_class) ||
+      lv_group_get_focused(g) != ta) {
+    s_osk_target = NULL;
+    return false;
+  }
   return true;
 }
 
