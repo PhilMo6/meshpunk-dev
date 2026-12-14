@@ -130,7 +130,9 @@ end
 
 -- The newest module ABI the named protocol slot loads (_proto_slots()[i].abi,
 -- from BLE ABI 3 on); 0 when the slot is missing or not reported. The token
--- "<slot>_abi>=N" (e.g. ble_abi>=3) holds when it is at least N.
+-- "<slot>_abi>=N" (e.g. ble_abi>=3) holds when it is at least N;
+-- "plugin_abi>=N" holds when the firmware loads plugins of ABI N
+-- (_device_caps().plugin).
 local function slot_abi(slot)
     if type(_proto_slots) ~= "function" then return 0 end
     local ok, list = pcall(_proto_slots)
@@ -147,6 +149,7 @@ local function token_holds(tok, f, caps)
         return type(caps.psram_mb) == "number" and caps.psram_mb >= tonumber(n)
     end
     local slot, abi = tok:match("^([%a%d]+)_abi>=(%d+)$")
+    if slot == "plugin" then return (tonumber(caps.plugin) or 0) >= tonumber(abi) end
     if slot then return slot_abi(slot) >= tonumber(abi) end
     return f[tok] == true
 end

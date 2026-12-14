@@ -200,6 +200,7 @@ uint16_t sw, sh;
 uint32_t sgen;
 uint16_t mark_x0[kMaxRows], mark_x1[kMaxRows];
 int      marked;
+int      next_row;   // where the next band's search starts: below the last band sent
 
 // Input.
 bool     input;
@@ -424,6 +425,7 @@ void mark_all() {
 void mark_none() {
     for (int y = 0; y < kMaxRows; y++) mark_x0[y] = 0xFFFF;
     marked = 0;
+    next_row = 0;
 }
 
 // The send queue for a logged-in viewer: one band of the widest screen
@@ -500,11 +502,18 @@ const uint16_t* rect_row(void* ctx, uint16_t r) {
     return row ? row + c->x : nullptr;
 }
 
-// The first band of marked rows into the (empty) send queue as one rect.
+// The next band of marked rows into the (empty) send queue as one rect: the
+// first marked row at or below the last band sent, wrapping to the top. A
+// game redraws its whole frame between two sends, so a search from the top
+// would send the top band every time and never the rows under it.
 void send_band() {
-    int y0 = 0;
+    int y0 = next_row < sh ? next_row : 0;
     while (y0 < sh && mark_x0[y0] == 0xFFFF) y0++;
-    if (y0 >= sh) { marked = 0; return; }
+    if (y0 >= sh) {
+        y0 = 0;
+        while (y0 < sh && mark_x0[y0] == 0xFFFF) y0++;
+        if (y0 >= sh) { marked = 0; return; }
+    }
     int y1 = y0, x0 = mark_x0[y0], x1 = mark_x1[y0];
     for (int y = y0 + 1; y < sh && y - y0 < kBandRows; y++) {
         if (mark_x0[y] == 0xFFFF) {
@@ -531,6 +540,7 @@ void send_band() {
         if (mark_x0[y] != 0xFFFF) marked--;
         mark_x0[y] = 0xFFFF;
     }
+    next_row = y1 + 1;
     if (w < 1 || h < 1 || (half && (w < 2 || h < 2))) return;
 
     // The PNG at tx + 20; the rect's header (10 bytes) and the WebSocket

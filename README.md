@@ -47,6 +47,7 @@ your hardware.
 - Full emoji support! Type emoji with the alt key layer (customize per-key in Settings > Emoji), plus a downloadable extended emoji set that lives on SD
 - Map app with offline tile caching, message path animations, message path replay, and meshprint sender triangulation!
 - Web browser! Installs from the App Library's Network category. Real pages over HTTP and verified HTTPS, rendered as clean readable text while they download — forms, section links, images, bookmarks, history and find-in-page, with small-web search engines built in. No JavaScript.
+- Web Remote (Tools, from the App Library): the device's screen in any web browser on the same network, games included, with the browser's keyboard, mouse, touch and wheel as the device's own input. A PIN guards it; it is plain HTTP, so use it on a network you trust.
 - Lua games! Comes with Flappy Bird, Snake, and Scorched Earth (all games are in progress of development)
 - Elf file loader
 - Doom! Now with music and sound effects! you must provide your own .wad files. PWADs require a valid IWAD. Place doom wads onto SD card.

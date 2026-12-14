@@ -343,6 +343,7 @@ end
 --   slots                    the protocol-slot bindings  _proto_slots is a function
 --   <slot>_abi>=N            the slot loads modules of   _proto_slots()[i].abi of the
 --                            ABI N (e.g. ble_abi>=3)     slot named <slot>
+--   plugin_abi>=N            plugins of ABI N load       _device_caps().plugin
 
 -- The newest module ABI the named slot loads; 0 when the firmware has no
 -- such slot or does not report it (_proto_slots gained `abi` with BLE ABI 3).
@@ -398,6 +399,7 @@ local function token_holds(tok, f, caps)
         return type(caps.psram_mb) == "number" and caps.psram_mb >= tonumber(n)
     end
     local slot, abi = tok:match("^([%a%d]+)_abi>=(%d+)$")
+    if slot == "plugin" then return (tonumber(caps.plugin) or 0) >= tonumber(abi) end
     if slot then return slot_abi(slot) >= tonumber(abi) end
     return f[tok] == true
 end
