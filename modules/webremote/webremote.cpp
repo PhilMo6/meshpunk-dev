@@ -32,6 +32,9 @@
 //     04 sync:      w u16, h u16, generation u32 (a new picture: clear)
 //     05 bye:       why (text)
 //     06 pong
+//     07 field:     selected (1, or 0: no text field is selected), id u16,
+//                   then the selected text field's text (UTF-8) for the
+//                   page's text box; sent at the login and at each change
 //   page -> device
 //     11 auth:      HMAC-SHA256(PIN, nonce)[32]
 //     12 keys:      modifier byte, count, the usages held (at most 16)
@@ -42,6 +45,9 @@
 //                   '\b' Backspace), each pressed and released here
 //     17 hold:      modifier byte, usage, ms u16: one key held that long
 //                   here (the home chord: Alt + Backspace for 1.6 s)
+//     18 field set: flags (1 first chunk, 2 last chunk), the field's id
+//                   u16, then a chunk of the text that replaces the
+//                   field's (UTF-8, kFieldMax bytes in all)
 // Keys and touches are applied through a queue that keeps each state at
 // least 40 ms (input pacing, below), so text and holds are timed here, not
 // by the network.
@@ -55,12 +61,20 @@
 //   pin <PIN>         -> "ok": the next login's PIN
 //   picture <picture> -> "ok": from the next rect on
 //   status            -> the status line
+//   field -           (no answer) no text field is selected
+//   field <id> <first><last> <bytes>
+//                     (no answer) the selected text field's text in chunks
+//                     (first and last are 0 or 1); the app's service.lua
+//                     watches the focus and sends it at each change
 // Unloading the plugin (_plugin_unload) stops the service: the viewer gets
 // "bye stopped".
 // Results the worker publishes on its own (events only: a closed app's
 // queue fills and drops them): "listening <address> <port>", "viewer
-// <address>", "viewer gone <why>", "locked", "error <why>". The status line
-// (_plugin_status) says what runs now, with the viewer's rects/s and KB/s.
+// <address>", "viewer gone <why>", "locked", "error <why>". Also "set <id>
+// <first><last> <bytes>": the page's text for field <id>, in chunks the app
+// puts into the field; these are kept until the queue takes them. The
+// status line (_plugin_status) says what runs now, with the viewer's
+// rects/s and KB/s.
 
 #include <cstdarg>
 #include <cstdint>
@@ -92,12 +106,14 @@ constexpr uint32_t kStatsMs    = 2000;
 constexpr uint32_t kRelistenMs = 5000;     // after a listen that failed
 constexpr uint32_t kTxSmall    = 1024;     // the send queue before the login
 constexpr uint32_t kBounce     = 1024;     // needs.blocks[0]: internal RAM for file_read
+constexpr uint32_t kFieldMax   = 4000;     // a text field's text, in bytes
+constexpr uint32_t kSetChunk   = 960;      // of a "set" result (PLUGIN_RESULT_MAX 1024)
 
 enum : uint8_t {
     MSG_CHALLENGE = 0x01, MSG_HELLO = 0x02, MSG_RECT = 0x03, MSG_SYNC = 0x04,
-    MSG_BYE = 0x05, MSG_PONG = 0x06,
+    MSG_BYE = 0x05, MSG_PONG = 0x06, MSG_FIELD = 0x07,
     MSG_AUTH = 0x11, MSG_KEYS = 0x12, MSG_TOUCH = 0x13, MSG_WHEEL = 0x14, MSG_PING = 0x15,
-    MSG_TEXT = 0x16, MSG_HOLD = 0x17,
+    MSG_TEXT = 0x16, MSG_HOLD = 0x17, MSG_FIELD_SET = 0x18,
 };
 
 enum { PIC_AUTO = 0, PIC_SHARP, PIC_FAST, PIC_FASTEST };
@@ -209,6 +225,21 @@ HidKbd   kbd;
 // Stats, for the status line while a viewer is logged in.
 uint32_t stats_t0, stats_rects, stats_bytes;
 char     viewer_ip[16];
+
+// The device's selected text field, as the app reports it ("field"
+// commands): its text for the page's text box. field_whole is false while
+// its chunks still come in; field_news = the viewer has not been sent it.
+char     field[kFieldMax];
+uint32_t field_len;
+uint16_t field_id;
+bool     field_on, field_whole, field_news;
+
+// The page's text for that field (MSG_FIELD_SET chunks), then on its way to
+// the app as "set" results from set_sent on.
+char     set_buf[kFieldMax];
+uint32_t set_len, set_sent;
+uint16_t set_id;
+bool     set_open, set_ready;
 
 void conn_close(Conn* c) {
     if (c->state != C_FREE) api->net_close(c->sock);
@@ -563,6 +594,72 @@ void send_band() {
     stats_rects++;
 }
 
+// ── The text box ─────────────────────────────────────────────────────────────
+
+// The selected field's text (or that none is selected) into the send queue.
+void send_field() {
+    const uint32_t n = field_on ? field_len : 0;
+    if (!tx_room(n + 14)) return;
+    uint8_t* p = tx + txlen;
+    const int hs = ws_header(p, n + 4);
+    p[hs] = MSG_FIELD;
+    p[hs + 1] = field_on ? 1 : 0;
+    put16(p + hs + 2, field_id);
+    if (n) memcpy(p + hs + 4, field, n);
+    txlen += (uint32_t)hs + 4 + n;
+    field_news = false;
+}
+
+// The page's text to the app, as many "set" results as its queue takes now.
+void publish_set() {
+    static char line[kSetChunk + 32];
+    while (set_ready) {
+        uint32_t n = set_len - set_sent;
+        if (n > kSetChunk) n = kSetChunk;
+        const bool first = set_sent == 0, last = set_sent + n == set_len;
+        const int h = snprintf(line, sizeof(line), "set %u %d%d ", (unsigned)set_id, first ? 1 : 0, last ? 1 : 0);
+        memcpy(line + h, set_buf + set_sent, n);
+        if (!api->publish(line, (uint32_t)h + n)) return;
+        set_sent += n;
+        if (last) set_ready = false;
+    }
+}
+
+// "field -": no text field is selected. "field <id> <first><last> <bytes>":
+// the selected field's text, in chunks. A text over kFieldMax counts as no
+// field.
+void set_field(const char* a, uint32_t n) {
+    if (n == 1 && a[0] == '-') {
+        field_on = false;
+        field_whole = field_news = true;
+        return;
+    }
+    const char* end = a;
+    uint32_t v = 0;
+    while (*end >= '0' && *end <= '9') v = v * 10 + (uint32_t)(*end++ - '0');
+    const uint16_t id = (uint16_t)v;
+    if (end == a || end[0] != ' ' || (end[1] != '0' && end[1] != '1') ||
+        (end[2] != '0' && end[2] != '1') || end[3] != ' ') return;
+    const char* text = end + 4;
+    const uint32_t k = n - (uint32_t)(text - a);
+    if (end[1] == '1') {
+        field_len = 0;
+        field_id = id;
+        field_on = true;
+        field_whole = false;
+    } else if (field_whole || field_id != id) {
+        return;   // a chunk of a text whose start did not come
+    }
+    if (field_len + k > kFieldMax) {
+        field_on = false;
+        field_whole = field_news = true;
+        return;
+    }
+    memcpy(field + field_len, text, k);
+    field_len += k;
+    if (end[2] == '1') field_whole = field_news = true;
+}
+
 // ── The viewer ───────────────────────────────────────────────────────────────
 
 void send_challenge(bool wrong) {
@@ -614,6 +711,7 @@ void viewer_live() {
     m[11] = (uint8_t)nb;
     memcpy(m + 12, board, nb);
     if (!tx_msg(MSG_HELLO, m, 12 + nb)) { viewer_close("no room"); return; }
+    field_news = true;   // this viewer has not seen the selected field
     stats_t0 = api->ticks_ms();
     stats_rects = stats_bytes = 0;
 }
@@ -632,6 +730,7 @@ void viewer_close(const char* why) {
     if (reader) api->screen_close();
     reader = false;
     if (authed) api->hold(false);
+    set_open = false;
     // A last word when the queue has room; whatever the socket takes now.
     if (tx_msg(MSG_BYE, why, (uint32_t)strlen(why))) {
         while (txlen) {
@@ -719,6 +818,26 @@ void handle_message(const uint8_t* p, int n) {
             if (n < 6) return;
             api->input_place(get16(p + 1), get16(p + 3));
             api->input_pointer(0, 0, (int8_t)p[5], 0);
+            break;
+        }
+        case MSG_FIELD_SET: {
+            if (n < 4) return;
+            if (p[1] & 1) {
+                set_len = 0;
+                set_id = get16(p + 2);
+                set_open = true;
+                set_ready = false;
+            }
+            if (!set_open || get16(p + 2) != set_id) return;
+            const uint32_t k = (uint32_t)n - 4;
+            if (set_len + k > kFieldMax) { set_open = false; return; }
+            memcpy(set_buf + set_len, p + 4, k);
+            set_len += k;
+            if (p[1] & 2) {
+                set_open = false;
+                set_sent = 0;
+                set_ready = true;
+            }
             break;
         }
         default:
@@ -1009,6 +1128,7 @@ void accept_new() {
 uint32_t service() {
     const uint32_t now = api->ticks_ms();
     if (locked_until && (int32_t)(now - locked_until) >= 0) locked_until = 0;
+    publish_set();
     if (!api->net_up()) {
         if (lsock >= 0) {
             close_all("link lost");
@@ -1046,6 +1166,7 @@ uint32_t service() {
         hid_kbd_tick(&kbd, &kSink);
         drain();
         if (!viewer) return 20;
+        if (!txlen && field_news && field_whole) send_field();
         if (!txlen && marked) send_band();
         // stats_t0 can be later than now: the login set it in this pass.
         if ((int32_t)(now - stats_t0) >= (int32_t)kStatsMs) {
@@ -1127,8 +1248,10 @@ void start(char* args) {
     reply("started");
 }
 
-void handle_command(char* cmd) {
-    if (!strncmp(cmd, "start ", 6)) {
+void handle_command(char* cmd, uint32_t n) {
+    if (!strncmp(cmd, "field ", 6)) {
+        set_field(cmd + 6, n - 6);
+    } else if (!strncmp(cmd, "start ", 6)) {
         start(cmd + 6);
     } else if (!strncmp(cmd, "pin ", 4)) {
         if (set_pin(cmd + 4)) reply("ok");
@@ -1148,6 +1271,7 @@ void handle_command(char* cmd) {
 bool wr_init(const PluginHostApi* a, void* const* blocks) {
     api = a;
     bounce = (uint8_t*)blocks[0];
+    field_whole = true;   // no field selected until the app says so
     for (int i = 0; i < kConns; i++) {
         conns[i].state = C_FREE;
         conns[i].sock = -1;
@@ -1164,8 +1288,9 @@ void wr_worker(const PluginHostApi* a) {
         a->wait(wait_ms);
         uint32_t n;
         while ((n = a->command(cmd, PLUGIN_CMD_MAX)) != 0) {
-            cmd[n > PLUGIN_CMD_MAX ? PLUGIN_CMD_MAX : n] = 0;
-            handle_command(cmd);
+            if (n > PLUGIN_CMD_MAX) n = PLUGIN_CMD_MAX;
+            cmd[n] = 0;
+            handle_command(cmd, n);
         }
         wait_ms = started ? service() : 100;
     }
