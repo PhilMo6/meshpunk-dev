@@ -110,6 +110,17 @@ typedef struct BleGattEntry {
 #define BLE_EV_BONDS      9   // link -1: the bond store changed
 #define BLE_EV_OVERFLOW   10  // link -1: value events were lost (the ring was full)
 
+// Status values of BLE_EV_CONNECT and BLE_EV_ENC a protocol may tell apart
+// (NimBLE's codes). A pairing the two sides did not finish has the Security
+// Manager's "Pairing Failed" reason (Bluetooth Core, SMP) in its low byte,
+// on the base that says which side gave up.
+#define BLE_ST_NOTCONN        7        // the link ended first
+#define BLE_ST_TIMEOUT        13       // no answer in time (a connection attempt; a pairing step, 30 s)
+#define BLE_ST_SM_US          0x400    // + reason: this board ended the pairing
+#define BLE_ST_SM_PEER        0x500    // + reason: the device ended the pairing
+#define BLE_SM_REASON_PASSKEY 0x01     // the passkey entry failed or was cancelled
+#define BLE_SM_REASON_CONFIRM 0x04     // the digits typed are not the digits shown
+
 // One event of the central (BleHostApi.event_read), posted from the
 // Bluetooth stack's host task.
 typedef struct BleEvent {

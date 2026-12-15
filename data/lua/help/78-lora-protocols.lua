@@ -19,7 +19,7 @@ Each protocol keeps its apps in its own launcher category: its Messenger plus it
 The master alert switches (sound and keyboard blink) cover every protocol and stay in Settings > Alerts. The Map, Packets and the topbar unread counter work under every protocol.
 
 BLUETOOTH IS ITS OWN SLOT
-BLE protocols are chosen separately in Settings > Ble. The MeshCore phone-app link is a BLE protocol that needs the MeshCore LoRa protocol running; picking it under another protocol is refused with the reason named.
+BLE protocols are chosen separately in Settings > Ble. The MeshCore phone-app link is a BLE protocol that needs the MeshCore LoRa protocol running; picking it under another protocol is refused with the reason named. Its state and settings are in Meshcore > Ble.
 
 UPDATES
 Protocol packages update through the App Library like apps do. The running protocol is the copy loaded at boot, so a protocol update takes effect at the next restart - the update prompt offers it.

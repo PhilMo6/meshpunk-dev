@@ -17,14 +17,14 @@
   choice; the status line then shows the refusal reason (with "<label> off"
   when the refusal left a live slot without a protocol), or
   opts.on_changed(id)'s text when given, or "Reboot to apply" for a slot that
-  is not live, or what the slot holds now for a live slot ("<label>: <id>" /
-  "<label> off").
+  is not live, or what the slot holds now for a live slot ("<label>: <the
+  row's text>" / "<label> off").
 
   opts (all optional):
     title       heading text; "-- <label> protocol --"
     off_label   text of the off row; "none (<label> off)"
-    names       table id -> text of that protocol's row; a protocol row
-                without an entry shows its id
+    names       table id -> text of that protocol's row and of the status
+                line that names it; a protocol without an entry shows its id
     status      a Label of the caller to write results to; without it the
                 section draws its own status line under the heading
     on_changed  function(id) -> text, called after an accepted tap
@@ -102,7 +102,7 @@ function M.section(parent, name, opts)
                 -- refusal found after that leaves the radio off.
                 local now = M.slot(name)
                 local off = now and now.live and now.active == "none"
-                status.text = id .. " refused: " .. (reason or "?")
+                status.text = ((id == "none") and id or disp) .. " refused: " .. (reason or "?")
                     .. (off and (" - " .. label .. " off") or "")
             elseif opts.on_changed then
                 status.text = opts.on_changed(id) or ""
@@ -110,7 +110,8 @@ function M.section(parent, name, opts)
                 status.text = "Reboot to apply"
             else
                 local now = M.slot(name).active
-                status.text = (now == "none") and (label .. " off") or (label .. ": " .. now)
+                status.text = (now == "none") and (label .. " off")
+                    or (label .. ": " .. ((opts.names and opts.names[now]) or now))
             end
             refresh()
         end)

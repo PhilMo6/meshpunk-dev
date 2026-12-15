@@ -1333,12 +1333,13 @@ local function activation_hint(pe)
     end
     -- A package of other slots' protocols: each is picked in its slot's
     -- Settings page and runs at once. The protocol of the package's own id
-    -- is named by the package's name, with the id its Settings row shows.
+    -- is named by the package's name (its row in Settings > Ble shows the
+    -- same name).
     local where = {}
     for _, sp in ipairs(package_slot_protos(pe)) do
         local page = SLOT_SETTINGS[sp.slot]
         if page then
-            local what = (sp.id == pe.id) and (pe.name .. " (" .. sp.id .. ")") or sp.id
+            local what = (sp.id == pe.id) and pe.name or sp.id
             where[#where + 1] = what .. " in Settings > " .. page
         end
     end
