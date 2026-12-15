@@ -221,15 +221,17 @@ static StdRNG          fast_rng;
 static SimpleMeshTables tables;
 
 // The MeshCore wire contract, programmed by the host HAL. Sync word 0x12
-// (RadioLib's private-network value). Preamble 16 symbols: stock MeshCore
-// transmits 16 (lib/MeshCore helpers/radiolib CustomSX1262.h / CustomSX1268.h
-// / CustomLLCC68.h std_init: begin(..., LORA_TX_POWER, 16, tcxo)), and an
-// LR20xx receiver needs the programmed preamble to match the transmitter's
-// (LR20xx datasheet rev 2.2 section 9.2.1): with 8 the T-Display P4's
-// LR2021 decoded 1 of 163 frames from two stock-MeshCore repeaters, with 16
-// 127 of 130.
+// (RadioLib's private-network value). Preamble: MeshCore sends 32 symbols at
+// SF 8 and below and 16 above (lib/MeshCore helpers/radiolib
+// RadioLibWrappers.h preambleLengthForSF; its releases before v1.16.0 sent
+// 16 at every SF). The LR20xx datasheet (rev 2.2 section 9.2.1) asks for the
+// same preamble on both sides: with 8 programmed the T-Display P4's LR2021
+// decoded 1 of 163 frames sent with 16, with 16 127 of 130. At SF 7 that
+// LR2021 decodes frames sent with 32 while 16 is programmed, and frames sent
+// with 16 while 32 is programmed
+// (dev_docs/measurements/2026-12-15_lr2021_preamble_16_vs_32.md).
 #define MC_SYNC_WORD    0x12
-#define MC_PREAMBLE_LEN 16
+static uint16_t mc_preamble_len(uint8_t sf) { return sf <= 8 ? 32 : 16; }
 
 // ── LoraProtoOps ────────────────────────────────────────────────────────────
 // host: the firmware's const LoraHostApi*; dir: this module's install folder
@@ -270,13 +272,14 @@ static bool mc_start(void) {
     the_mesh->begin();
     the_mesh->showWelcome();
 
+    uint8_t sf = the_mesh->getSpreadingFactorPref();
     bool ok = MCH->radio_config(the_mesh->getFreqPref(),
                                 the_mesh->getBandwidthPref(),
-                                the_mesh->getSpreadingFactorPref(),
+                                sf,
                                 the_mesh->getCodingRatePref(),
                                 (int8_t)the_mesh->getTxPowerPref(),
-                                true, MC_SYNC_WORD, MC_PREAMBLE_LEN);
-    s_radio.setSpreadingFactor(the_mesh->getSpreadingFactorPref());
+                                true, MC_SYNC_WORD, mc_preamble_len(sf));
+    s_radio.setSpreadingFactor(sf);
     if (the_mesh->_prefs.rx_boost) MCH->radio_set_rx_boost(true);
     bool rx = MCH->radio_start_receive();
     MCH->host.log("meshcore package: start config=%d rx=%d node='%s'",
@@ -323,7 +326,7 @@ static int mc_get_peers(LoraProtoPeer* out, int max) {
     int filled = 0;
     for (int i = 0; i < n && filled < max; i++) {
         ContactInfo c;
-        if (!the_mesh->getContactByIdx(i, c)) continue;
+        if (!the_mesh->liveContactAt(i, c)) continue;
         LoraProtoPeer& p = out[filled++];
         memset(&p, 0, sizeof(p));
         static const char* HEXC = "0123456789ABCDEF";
@@ -352,7 +355,7 @@ void mc_apply_radio_params(float freq, float bw, uint8_t sf, uint8_t cr,
     mesh_lock();
     MCH->radio_standby();
     MCH->radio_config(freq, bw, sf, cr, tx_dbm, true,
-                      MC_SYNC_WORD, MC_PREAMBLE_LEN);
+                      MC_SYNC_WORD, mc_preamble_len(sf));
     s_radio.setSpreadingFactor(sf);
     s_radio.onStandby();
     mesh_unlock();

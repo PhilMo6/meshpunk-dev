@@ -64,11 +64,7 @@ set(MESHPUNK_DEFINITIONS
     # PIN and the name prefix belong to the companion protocol package
     # (modules/meshcore/build.ps1 BLE_PIN_CODE, mc_bleproto.cpp), not to the
     # firmware's defines.
-    "BLE_COMPANION_ENABLED=1"
-    # -1/-1 makes MeshCore's ESP32Board::begin() skip Wire.begin(): the
-    # board layer owns the I2C buses.
-    "PIN_BOARD_SDA=-1"
-    "PIN_BOARD_SCL=-1")
+    "BLE_COMPANION_ENABLED=1")
 # The release build (platformio.ini env meshpunk_p4_release passes
 # -DMESHPUNK_EMBED_PACK=1): src/main.cpp then carries the first-boot data
 # pack, which that env links in (board_build.embed_files).

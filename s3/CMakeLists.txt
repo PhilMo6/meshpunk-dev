@@ -86,22 +86,12 @@ elseif(MESHPUNK_BOARD STREQUAL "heltec")
         "P_LORA_GC1109_PA_TX_EN=46"
         "P_LORA_KCT8103L_PA_CSD=2"
         "P_LORA_KCT8103L_PA_CTX=5"
-        # -1/-1 makes MeshCore's ESP32Board::begin() skip Wire.begin(): the
-        # generic esp32s3 variant's default I2C pins 8/9 are the radio's NSS
-        # and SCK on this board.
-        "PIN_BOARD_SDA=-1"
-        "PIN_BOARD_SCL=-1"
         # The Heltec radio path subtracts the FEM gain curve before
         # setOutputPower (max 22 radiated).
         "MAX_LORA_TX_POWER=22")
 elseif(MESHPUNK_BOARD STREQUAL "wio_l2")
     list(APPEND MESHPUNK_DEFINITIONS
         "BOARD_WIO_L2"
-        # -1/-1 makes MeshCore's ESP32Board::begin() skip Wire.begin(): the
-        # generic esp32s3 variant's default I2C pins 8/9 are this board's
-        # LoRa BUSY and DIO1.
-        "PIN_BOARD_SDA=-1"
-        "PIN_BOARD_SCL=-1"
         "MAX_LORA_TX_POWER=20")
 else()
     message(FATAL_ERROR "unknown MESHPUNK_BOARD ${MESHPUNK_BOARD}")

@@ -12,6 +12,7 @@
 #if BLE_COMPANION_ENABLED
 
 #include <helpers/BaseSerialInterface.h>
+#include "ble_proto_abi.h"   // BLE_TRANSPORT_FRAME_MAX
 #include <BLEDevice.h>
 #include <BLEServer.h>
 #include <BLEUtils.h>
@@ -32,7 +33,7 @@ protected:
 
   struct Frame {
     uint8_t len;
-    uint8_t buf[MAX_FRAME_SIZE];
+    uint8_t buf[BLE_TRANSPORT_FRAME_MAX];
   };
   static constexpr int kFrameQueueSize = 4;
   int recv_queue_len;

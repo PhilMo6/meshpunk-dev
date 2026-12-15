@@ -496,7 +496,8 @@ public:
                           uint8_t attempt, const char* text,
                           uint32_t& expected_ack, uint32_t& est_timeout);
   int  sendCommandTracked(const ContactInfo& recipient, uint32_t timestamp,
-                          uint8_t attempt, const char* text, uint32_t& est_timeout);
+                          uint8_t attempt, uint8_t txt_type, const char* text,
+                          uint32_t& est_timeout);
   mesh::Packet* composeTrackedMsgPacket(const ContactInfo& recipient, uint32_t timestamp,
                                         uint8_t attempt, const char* text,
                                         uint32_t& expected_ack);
@@ -588,6 +589,15 @@ public:
   uint8_t getAutoAddMaxHops() const override { return _prefs.autoadd_max_hops; }
   void clearContacts() { resetContacts(); }
 
+  // The live contact at position i, 0..getNumContacts()-1. That position is
+  // also the contact's record slot in contacts.bin. BaseChatMesh keeps
+  // MAX_ANON_CONTACTS temporary entries (requests to nodes that are not
+  // contacts) in front of the live ones in its table: getNumContacts() does
+  // not count them, getContactByIdx() indexes the table with them.
+  bool liveContactAt(int i, ContactInfo& c) {
+    return getContactByIdx((uint32_t)(MAX_ANON_CONTACTS + i), c);
+  }
+
   // Multi-byte path hash ("path hash mode"): each repeater appends
   // path_hash_mode+1 bytes (1/2/3) of its key to a flood path. Apply the
   // configured size to every flood we originate; RX/forward reads the size
@@ -635,6 +645,7 @@ protected:
   ContactInfo* processAck(const uint8_t *data) override;
   void onMessageRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t sender_timestamp, const char *text) override;
   void onCommandDataRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t sender_timestamp, const char *text) override;
+  void onCLICommandRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t sender_timestamp, const char *text, char* reply) override;
   void onSignedMessageRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t sender_timestamp, const uint8_t *sender_prefix, const char *text) override;
   void onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Packet *pkt, uint32_t timestamp, const char *text) override;
   uint8_t onContactRequest(const ContactInfo &contact, uint32_t sender_timestamp, const uint8_t *data, uint8_t len, uint8_t *reply) override;

@@ -458,6 +458,10 @@ const char *PunkMesh::getTypeName(uint8_t type) const
 // adverts; already added contacts keep updating.
 bool PunkMesh::shouldAutoAddContactType(uint8_t type) const
 {
+    // BaseChatMesh keeps ADV_TYPE_NONE for its temporary entries (requests to
+    // nodes that are not contacts): an entry of that type is never saved, and
+    // the next advert of its node clears its slot. No live contact has it.
+    if (type == ADV_TYPE_NONE) return false;
     if ((_prefs.manual_add_contacts & 0x01) == 0) return true;  // auto-add all
     switch (type) {
         case ADV_TYPE_CHAT:     return (_prefs.autoadd_config & 0x02) != 0;
@@ -512,6 +516,15 @@ void PunkMesh::loadContacts()
     bool is_sd = (_storage != &LittleFS);
     if (is_sd) sd_spi_take();
 
+    // A record of type ADV_TYPE_NONE (a node added from an advert without a
+    // type, before that type meant BaseChatMesh's temporary entries) is not
+    // loaded: addContact() would put it in a temporary slot, which is never
+    // saved, and the records after it would no longer sit at their live
+    // positions. Each such record goes to the archive (when the archive
+    // setting is on), and the file is rewritten from the live table once the
+    // load is done.
+    int n_untyped = 0;
+
     String path = storagePath(_storage_prefix, "/contacts.bin");
     if (_storage->exists(path.c_str()))
     {
@@ -524,6 +537,14 @@ void PunkMesh::loadContacts()
                 if (file.read(rec, CONTACT_REC) != CONTACT_REC) break;
                 ContactInfo c;
                 deserialize_contact(rec, c);
+                if (c.type == ADV_TYPE_NONE) {
+                    n_untyped++;
+                    SLog.printf("[STORAGE] contacts.bin: '%s' has no type, not loaded as a contact\n", c.name);
+                    if (is_sd) sd_spi_release();
+                    archiveContact(c);
+                    if (is_sd) sd_spi_take();
+                    continue;
+                }
                 if (!addContact(c)) break;  // live table full
             }
             file.close();
@@ -531,6 +552,8 @@ void PunkMesh::loadContacts()
     }
 
     if (is_sd) sd_spi_release();
+
+    if (n_untyped > 0) saveContacts();
 }
 
 // Shutdown/reboot flush: the room-sync cursor and path history persist on
@@ -543,9 +566,10 @@ void PunkMesh::flushForShutdown()
     if (_path_hist_dirty) { _path_hist_dirty = false; savePathHistory(); }
 }
 
-// Full rewrite of the live store, in ARRAY-INDEX order (getContactByIdx, so file
-// slot i == contacts[i]). Used on removal/clear (the array compacts) and as the
-// bulk fallback. Frequent single-contact mutations use saveOneContact instead.
+// Full rewrite of the live store, in live-table order (liveContactAt, so file
+// slot i == live contact i). Used on removal/clear (the table compacts) and as
+// the bulk fallback. Frequent single-contact mutations use saveOneContact
+// instead.
 void PunkMesh::saveContacts()
 {
     contacts_generation++;  // invalidate the Lua-side contacts cache
@@ -566,7 +590,7 @@ void PunkMesh::saveContacts()
         for (int i = 0; i < n; i++)
         {
             ContactInfo c;
-            if (!getContactByIdx(i, c)) break;
+            if (!liveContactAt(i, c)) break;
             serialize_contact(c, rec);
             file.write(rec, CONTACT_REC);
 
@@ -593,7 +617,7 @@ void PunkMesh::saveOneContact(const ContactInfo& c)
     int idx = -1, n = getNumContacts();
     for (int i = 0; i < n; i++) {
         ContactInfo tmp;
-        if (getContactByIdx(i, tmp) &&
+        if (liveContactAt(i, tmp) &&
             memcmp(tmp.id.pub_key, c.id.pub_key, PUB_KEY_SIZE) == 0) { idx = i; break; }
     }
     if (idx < 0) { saveContacts(); return; }
@@ -629,7 +653,7 @@ void PunkMesh::setSdWearSecs(uint32_t secs)
 }
 
 // The marked slots in one "r+" session, each from the live table (file slot
-// i == contacts[i]). A slot at or past the file's end extends the file; every
+// i == live contact i). A slot at or past the file's end extends the file; every
 // slot between the old end and the last marked one is written too, so the
 // file never gets a gap.
 void PunkMesh::writeDirtyContacts()
@@ -656,7 +680,7 @@ void PunkMesh::writeDirtyContacts()
         bool marked = (_contact_dirty[i >> 3] & (1u << (i & 7))) != 0;
         if (!marked && i < on_file) continue;
         ContactInfo c;
-        if (!getContactByIdx(i, c)) break;
+        if (!liveContactAt(i, c)) break;
         serialize_contact(c, rec);
         f.seek((uint32_t)i * CONTACT_REC);
         if (f.write(rec, CONTACT_REC) != CONTACT_REC)
@@ -721,7 +745,7 @@ void PunkMesh::saveRoomSync()
         int n = getNumContacts();
         for (int i = 0; i < n; i++) {
             ContactInfo c;
-            if (!getContactByIdx(i, c)) break;
+            if (!liveContactAt(i, c)) break;
             if (c.sync_since == 0) continue;   // no cursor to remember
             uint8_t rec[ROOM_SYNC_REC];
             memcpy(rec, c.id.pub_key, 8);
@@ -1309,7 +1333,7 @@ int PunkMesh::compactArchive(uint32_t* before_out, uint32_t* after_out)
         int n = getNumContacts();
         ContactInfo ci;
         for (int i = 0; i < n && nlive < MAX_CONTACTS; i++) {
-            if (!getContactByIdx(i, ci)) break;
+            if (!liveContactAt(i, ci)) break;
             live[nlive++] = arch_key_of(ci.id.pub_key);
         }
     }
@@ -2441,6 +2465,18 @@ void PunkMesh::onCommandDataRecv(const ContactInfo &from, mesh::Packet *pkt, uin
 #endif
 }
 
+// A contact sent this node a command line (TXT_TYPE_CLI_COMMAND). This node
+// runs no command line: `reply` stays empty, so BaseChatMesh answers nothing,
+// and the text goes to the sender's thread marked as a command, the way an
+// incoming message does.
+void PunkMesh::onCLICommandRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t sender_timestamp, const char *text, char* reply)
+{
+    (void)reply;
+    char shown[160];
+    snprintf(shown, sizeof(shown), "[command] %s", text);
+    onMessageRecv(from, pkt, sender_timestamp, shown);
+}
+
 // ── Room post dedupe ─────────────────────────────────────────────
 // A room server re-sends a post (attempt++) until the client's ACK gets
 // through, and every attempt is a distinct packet hash — the mesh-layer
@@ -3348,14 +3384,15 @@ int PunkMesh::sendMessageTracked(const ContactInfo& recipient, uint32_t timestam
 // ack timeout is armed for CLI (replies carry no ack — the base one fired a
 // spurious "timed out, no ACK" after every CLI command).
 int PunkMesh::sendCommandTracked(const ContactInfo& recipient, uint32_t timestamp,
-                                 uint8_t attempt, const char* text, uint32_t& est_timeout)
+                                 uint8_t attempt, uint8_t txt_type, const char* text,
+                                 uint32_t& est_timeout)
 {
     int text_len = strlen(text);
     if (text_len > MAX_TEXT_LEN) return MSG_SEND_FAILED;
 
     uint8_t temp[5 + MAX_TEXT_LEN + 1];
     memcpy(temp, &timestamp, 4);
-    temp[4] = (attempt & 3) | (TXT_TYPE_CLI_DATA << 2);
+    temp[4] = (attempt & 3) | (txt_type << 2);
     memcpy(&temp[5], text, text_len + 1);
 
     auto pkt = createDatagram(PAYLOAD_TYPE_TXT_MSG, recipient.id, recipient.getSharedSecret(self_id), temp, 5 + text_len);

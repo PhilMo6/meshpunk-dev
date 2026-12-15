@@ -1,9 +1,8 @@
-// punk_heltec_board.h — MeshCore board object for the Heltec V4-R8.
+// punk_heltec_board.h — board object for the Heltec V4-R8.
 //
-// Subclasses MeshCore's ESP32Board in OUR tree (same convention as
-// PunkSX1262Wrapper — lib/MeshCore stays pristine). Responsibilities:
+// Responsibilities:
 //   - drive the RF front-end TX/RX switching from the transmit hooks the
-//     RadioLib wrapper already calls on every packet
+//     radio HAL calls around every transmission
 //   - battery measurement via the Heltec divider/ADC-gate circuit
 //   - radiated-dBm <-> chip-dBm mapping for the FEM's PA gain, so the
 //     Settings TX power number means dBm AT THE ANTENNA on every board
@@ -17,17 +16,15 @@
 
 #if defined(BOARD_HELTEC_V4)
 
-#include <Arduino.h>
-#include <helpers/ESP32Board.h>
+#include "punk_board.h"
 #include "board_pins.h"   // PIN_BAT_ADC
 #include "heltec_fem.h"
 
-class PunkHeltecBoard : public ESP32Board {
+class PunkHeltecBoard : public PunkBoard {
 public:
   LoRaFEMControl fem;
 
   void begin() {
-    ESP32Board::begin();
     fem.init();
     fem.setRxModeEnable();             // idle = receive path
   }

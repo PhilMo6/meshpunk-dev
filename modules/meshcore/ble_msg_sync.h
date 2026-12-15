@@ -3,6 +3,7 @@
 #if BLE_COMPANION_ENABLED
 
 #include <Arduino.h>
+#include "ble_proto_abi.h"   // BLE_TRANSPORT_FRAME_MAX
 
 // ── BLE message-sync engine ──────────────────────────────────────
 //
@@ -41,12 +42,11 @@ struct StoredMsg;
 #define BLE_SYNC_MAX_FILES   40
 #define BLE_SYNC_NAME_LEN    48
 #define BLE_SYNC_BATCH       64     // frames per load unit (bounds handler time)
-#define BLE_SYNC_FRAME_MAX   172    // == MAX_FRAME_SIZE (static_assert in .cpp)
 #define BLE_SYNC_PERSIST_MS  5000   // lazy sidecar write delay
 
 struct BleSyncFrame {
   uint8_t  len;
-  uint8_t  data[BLE_SYNC_FRAME_MAX];
+  uint8_t  data[BLE_TRANSPORT_FRAME_MAX];
   uint32_t end_offset;   // file offset just past this frame's record
 };
 

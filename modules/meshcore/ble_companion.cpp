@@ -49,7 +49,7 @@ void ble_companion_detach() {
 // ── BleCompanionHandler ──────────────────────────────────────────
 
 BleCompanionHandler::BleCompanionHandler(PunkMesh& mesh, BaseSerialInterface& serial)
-  : _mesh(mesh), _serial(serial)
+  : _mesh(mesh), _serial(serial), _iter(0)
 {
   _iter_started = false;
   _iter_filter_since = 0;
@@ -332,7 +332,7 @@ void BleCompanionHandler::handleCmdFrame(size_t len) {
         msg_timestamp = _mesh.getRTCClock()->getCurrentTimeUnique();
         // Tracked variant: identical wire behavior + repeat-until-heard on
         // direct routes (and no spurious ack timeout — CLI has no acks).
-        result = _mesh.sendCommandTracked(*recipient, msg_timestamp, attempt, text, est_timeout);
+        result = _mesh.sendCommandTracked(*recipient, msg_timestamp, attempt, TXT_TYPE_CLI_DATA, text, est_timeout);
       } else {
         auto r = _mesh.sendAndPersistDM(*recipient, msg_timestamp, attempt, text);
         result = r.code;
@@ -1231,7 +1231,7 @@ void BleCompanionHandler::queueCliResponse(const ContactInfo& from, mesh::Packet
   out_frame[i++] = TXT_TYPE_CLI_DATA;
   memcpy(&out_frame[i], &timestamp, 4); i += 4;
   int tlen = strlen(text);
-  if (i + tlen > MAX_FRAME_SIZE) tlen = MAX_FRAME_SIZE - i;
+  if (i + tlen > BLE_TRANSPORT_FRAME_MAX) tlen = BLE_TRANSPORT_FRAME_MAX - i;
   memcpy(&out_frame[i], text, tlen); i += tlen;
   pushFrame(out_frame, i);
 }
@@ -1254,7 +1254,7 @@ void BleCompanionHandler::queueReceivedSigned(const ContactInfo& from, mesh::Pac
   memcpy(&out_frame[i], &timestamp, 4); i += 4;
   memcpy(&out_frame[i], sender_prefix, 4); i += 4;
   int tlen = strlen(text);
-  if (i + tlen > MAX_FRAME_SIZE) tlen = MAX_FRAME_SIZE - i;
+  if (i + tlen > BLE_TRANSPORT_FRAME_MAX) tlen = BLE_TRANSPORT_FRAME_MAX - i;
   memcpy(&out_frame[i], text, tlen); i += tlen;
   pushFrame(out_frame, i);
 }
@@ -1306,9 +1306,9 @@ void BleCompanionHandler::pushPathUpdated(const ContactInfo& contact) {
 void BleCompanionHandler::pushLogRxData(mesh::Packet* pkt, float snr, float rssi) {
   if (!_serial.isConnected()) return;
   int raw_len = pkt->getRawLength();
-  if (raw_len > (int)MAX_FRAME_SIZE - 3) return;
+  if (raw_len > (int)BLE_TRANSPORT_FRAME_MAX - 3) return;
 
-  uint8_t buf[MAX_FRAME_SIZE];
+  uint8_t buf[BLE_TRANSPORT_FRAME_MAX];
   buf[0] = PUSH_CODE_LOG_RX_DATA;
   buf[1] = (int8_t)(snr * 4);
   buf[2] = (int8_t)rssi;

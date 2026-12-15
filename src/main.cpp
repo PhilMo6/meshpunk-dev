@@ -58,7 +58,7 @@
 
 // Radio + MeshCore helper classes (the protocol itself lives in the meshcore
 // package; the submodule stays for these support types)
-#include "../../lib/MeshCore/src/helpers/ESP32Board.h"
+#include "boards/punk_board.h"
 #include <helpers/radiolib/CustomSX1262.h>   // RADIO_CLASS (build flag) resolves to this
 #include "radio/punk_polled_radio.h"
 #include "radio/radio_hal.h"
@@ -155,7 +155,7 @@ PunkWioL2Board board;    // battery through the power backend (ADS1115)
 #include "boards/punk_tdeck_board.h"
 PunkTDeckBoard board;    // battery through the power backend (ADC divider)
 #else
-ESP32Board board;
+PunkBoard board;
 #endif
 // mesh::Radio over the polled HAL — one chip access path for every protocol
 // (the ISR-era PunkSX1262Wrapper is retired; see radio/punk_polled_radio.h).
@@ -7351,9 +7351,6 @@ void setup() {
 
 #if defined(BOARD_HELTEC_V4)
   // FEM LDO + type auto-detect + receive path, before the first radio access.
-  // (PIN_BOARD_SDA/SCL=-1 in platformio.ini is load-bearing here: without
-  // them ESP32Board::begin() runs Wire.begin() on the generic variant's
-  // default I2C pins 8/9 — the radio's NSS/SCK — and kills all radio SPI.)
   board.begin();
 #endif
 

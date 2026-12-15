@@ -445,7 +445,7 @@ static int copy_live_batch(ContactInfo* buf, int* next) {
   int cnt = 0;
   ContactInfo c;
   for (int i = start; i < end; i++) {
-    if (the_mesh->getContactByIdx(i, c)) buf[cnt++] = c;
+    if (the_mesh->liveContactAt(i, c)) buf[cnt++] = c;
   }
   *next = end;
   MESH_UNLOCK();
@@ -820,7 +820,7 @@ static int lua_mesh_search_contact_names(lua_State *L) {
   ContactInfo c;
   int nlive = the_mesh->getNumContacts();
   for (int i = 0; i < nlive && count < max; i++) {
-    if (the_mesh->getContactByIdx(i, c)) {
+    if (the_mesh->liveContactAt(i, c)) {
       count = search_try_add_name(L, c.name, q, seen, count, max);
     }
   }
@@ -1591,7 +1591,7 @@ static int lua_mesh_send_command(lua_State *L) {
 
   uint32_t est_timeout = 0;
   uint32_t timestamp = the_mesh->getRTCClock()->getCurrentTime();
-  int result = the_mesh->sendCommandTracked(*c, timestamp, 0, text, est_timeout);
+  int result = the_mesh->sendCommandTracked(*c, timestamp, 0, TXT_TYPE_CLI_DATA, text, est_timeout);
   char hash_hex[MAX_HASH_SIZE * 2 + 1] = {0};
   if (result != MSG_SEND_FAILED) {
     // Both routes set _last_tx_hash (sendFloodScoped / sendDirectTracked), so

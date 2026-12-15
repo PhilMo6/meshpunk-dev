@@ -10,6 +10,10 @@
 // SerialBLEInterface include) — the Base abstraction only.
 #include <helpers/AdvertDataHelpers.h>
 #include <helpers/TxtDataHelpers.h>
+// The frame limit is the transport's (BLE_TRANSPORT_FRAME_MAX), not
+// BaseSerialInterface.h's MAX_FRAME_SIZE: the firmware's transport carries
+// the frames.
+#include "ble_proto_abi.h"
 
 // Forward declarations
 class PunkMesh;
@@ -142,7 +146,7 @@ class PunkMesh;
 #define MAX_SIGN_DATA_LEN  (8 * 1024)
 
 // ── Channel data ────────────────────────────────────────────────
-#define MAX_CHANNEL_DATA_LENGTH  (MAX_FRAME_SIZE - 9)
+#define MAX_CHANNEL_DATA_LENGTH  (BLE_TRANSPORT_FRAME_MAX - 9)
 
 // ── Telemetry request type ──────────────────────────────────────
 #define REQ_TYPE_GET_TELEMETRY_DATA  0x03
@@ -255,12 +259,12 @@ private:
   bool _iter_started;
   uint8_t app_target_ver;
 
-  uint8_t cmd_frame[MAX_FRAME_SIZE + 1];
-  uint8_t out_frame[MAX_FRAME_SIZE + 1];
+  uint8_t cmd_frame[BLE_TRANSPORT_FRAME_MAX + 1];
+  uint8_t out_frame[BLE_TRANSPORT_FRAME_MAX + 1];
 
   BleMsgSync _msg_sync;
 
-  uint8_t _resp_retry[MAX_FRAME_SIZE];
+  uint8_t _resp_retry[BLE_TRANSPORT_FRAME_MAX];
   size_t  _resp_retry_len;
 
   AckTableEntry expected_ack_table[EXPECTED_ACK_TABLE_SIZE];

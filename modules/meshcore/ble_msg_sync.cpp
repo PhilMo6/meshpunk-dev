@@ -7,11 +7,7 @@
 #include "usb_manager.h"   // UsbFlashGuardIf — pause USB audio around flash writes
 #include <LittleFS.h>
 #include <esp_heap_caps.h>
-#include <helpers/BaseSerialInterface.h>
 #include <helpers/TxtDataHelpers.h>
-
-static_assert(BLE_SYNC_FRAME_MAX == MAX_FRAME_SIZE,
-              "BleSyncFrame sized against the BLE frame limit");
 
 // sd_spi_take() is inline in meshpunk_sync.h; the release half lives in main.cpp.
 extern void sd_spi_release();
@@ -72,13 +68,13 @@ static int buildSyncFrameFor(PunkMesh& mesh, const StoredMsg& m, uint8_t* frame)
 
   if (!is_dm && m.from[0]) {
     int nlen = strlen(m.from);
-    if (nlen + 2 > MAX_FRAME_SIZE - i) return 0;
+    if (nlen + 2 > BLE_TRANSPORT_FRAME_MAX - i) return 0;
     memcpy(&frame[i], m.from, nlen); i += nlen;
     frame[i++] = ':'; frame[i++] = ' ';
   }
 
   int tlen = strlen(m.text);
-  if (tlen > MAX_FRAME_SIZE - i) tlen = MAX_FRAME_SIZE - i;
+  if (tlen > BLE_TRANSPORT_FRAME_MAX - i) tlen = BLE_TRANSPORT_FRAME_MAX - i;
   memcpy(&frame[i], m.text, tlen); i += tlen;
   return i;
 }

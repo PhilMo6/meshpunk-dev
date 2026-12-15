@@ -143,8 +143,10 @@ typedef struct BleEvent {
 // scan calls scan_start / scan_stop / scan_read also work while the central
 // is open (it owns the stack and lends its discovery to them). The serial
 // transport is polled and frame-based, one call per method of MeshCore's
-// BaseSerialInterface. A frame is at most 172 bytes (BaseSerialInterface
-// MAX_FRAME_SIZE).
+// BaseSerialInterface. A frame is at most BLE_TRANSPORT_FRAME_MAX bytes: the
+// firmware's transport and every protocol that uses it size their frames
+// from this constant.
+#define BLE_TRANSPORT_FRAME_MAX 172
 typedef struct BleHostApi {
     ProtoHost host;                  // shared services (proto_abi.h)
 
@@ -161,7 +163,8 @@ typedef struct BleHostApi {
     bool (*transport_connected)(void);
     bool (*transport_write_busy)(void);
     int  (*transport_write)(const uint8_t* frame, int len);
-    // One whole frame into a buffer of at least 172 bytes; 0 = none pending.
+    // One whole frame into a buffer of at least BLE_TRANSPORT_FRAME_MAX
+    // bytes; 0 = none pending.
     int  (*transport_read)(uint8_t* buf);
 
     // A device restart the user asked for through the protocol (the phone

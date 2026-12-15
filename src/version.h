@@ -925,5 +925,5 @@
 // header). Versioned separately from MESHPUNK_FW_API on purpose:
 // this tracks what BLE client apps understand, not what store apps need.
 #define MESHPUNK_FW_VER_CODE     11
-#define MESHPUNK_FW_VERSION      "v1.15.0"
-#define MESHPUNK_FW_BUILD_DATE   "16 May 2026"
+#define MESHPUNK_FW_VERSION      "v1.19.0"
+#define MESHPUNK_FW_BUILD_DATE   "3 Dec 2026"

@@ -44,7 +44,7 @@ void PunkSerialBLE::begin(const char* prefix, char* name, uint32_t pin_code) {
   // NimBLE host come up inside init().
   BLEDevice::init(dev_name);
   BLEDevice::setSecurityCallbacks(this);
-  BLEDevice::setMTU(MAX_FRAME_SIZE);
+  BLEDevice::setMTU(BLE_TRANSPORT_FRAME_MAX);
 
   // Fixed passkey shown by this side (display-only I/O capability), typed
   // on the phone: bonded, MITM-protected, secure-connections pairing.
@@ -115,7 +115,7 @@ void PunkSerialBLE::onDisconnect(BLEServer* server) {
 void PunkSerialBLE::onWrite(BLECharacteristic* pCharacteristic, ble_gap_conn_desc* desc) {
   uint8_t* rxValue = pCharacteristic->getData();
   int len = pCharacteristic->getLength();
-  if (len > MAX_FRAME_SIZE || recv_queue_len >= kFrameQueueSize) {
+  if (len > BLE_TRANSPORT_FRAME_MAX || recv_queue_len >= kFrameQueueSize) {
     return;   // dropped, as SerialBLEInterface drops them
   }
   recv_queue[recv_queue_len].len = len;
@@ -150,7 +150,7 @@ void PunkSerialBLE::disable() {
 }
 
 size_t PunkSerialBLE::writeFrame(const uint8_t src[], size_t len) {
-  if (len > MAX_FRAME_SIZE) return 0;
+  if (len > BLE_TRANSPORT_FRAME_MAX) return 0;
 
   if (deviceConnected && len > 0) {
     if (send_queue_len >= kFrameQueueSize) return 0;   // send queue full
