@@ -4,7 +4,9 @@
 // The LoRa radio's protocol slot (docs/PROTOCOL_ABI.md). `lora_protocol=` in
 // the settings file picks its protocol; a module is a .loraproto.elf in
 // <drive>:/meshpunk/lora_protos/<id>/ (internal drive first, then the card).
-// The slot's protocol changes at a restart.
+// The slot's protocol changes with the Lua session down: the running one is
+// stopped and unloaded, then the new one is loaded and started
+// (proto_slot.h, proto_slot_switch_run).
 //
 // Plain C. The function table starts with proto_abi.h's ProtoOps and the
 // host API with its ProtoHost; this header adds what the LoRa slot carries
@@ -24,6 +26,18 @@
 //  - Files: a module uses the exported fopen family with VFS paths.
 //    init()'s dir is the module's install folder; host.data_dir() is the
 //    protocol's data folder on the chosen mesh storage.
+//  - Memory: a module is loaded into a block of its own, made for it before
+//    the load and returned as a whole after its unload. The block holds the
+//    module's image and the heap the module declares: it exports
+//    `const uint32_t proto_heap_kb`, the most its protocol has allocated
+//    through host.mem_alloc at one time, in KB, and a module without that
+//    export is not loaded. host.mem_alloc and host.mem_free serve that
+//    block; an allocation past it fails (NULL, logged).
+//  - stop() ends the protocol's run on this load: it saves the protocol's
+//    state, leaves the chip in standby and deletes every kernel object the
+//    protocol made (a queue, a semaphore, a timer). The module is unloaded
+//    after it, so init() is called once per load. Memory from host.mem_alloc
+//    that stop() does not free goes back with the block.
 
 #include "proto_abi.h"
 
@@ -31,9 +45,11 @@
 extern "C" {
 #endif
 
-// Version 4: the first version with the proto_abi.h layout. The firmware
-// loads version 4 and refuses modules of versions 1 to 3.
-#define LORA_PROTO_ABI_VERSION 4
+// Version 4: the first version with the proto_abi.h layout. Version 5: the
+// memory and stop() rules above, the exported proto_heap_kb, and
+// radio_clear_irq at the end of the host API. The firmware loads version 5
+// and refuses modules of versions 1 to 4.
+#define LORA_PROTO_ABI_VERSION 5
 
 // One row of get_peers() output: the peer surface every protocol offers.
 typedef struct {
@@ -121,8 +137,7 @@ typedef struct LoraHostApi {
 
     // ── Radio: the chip, a retune, receive through a standby ──
     // The LoRa chip the firmware drives: "sx1262" or "lr2021"; "" when no
-    // chip came up. At boot the chip comes up after the protocol's init()
-    // and before its start().
+    // chip came up. The chip is brought up before the protocol's init().
     const char* (*radio_chip)(void);
     // Retune to mhz with no console line (a sweep calls it at any rate).
     // Call it with the chip in standby (radio_standby());
@@ -181,6 +196,13 @@ typedef struct LoraHostApi {
     // restarts: a protocol that sets it true sets it false when it no
     // longer needs it, at the latest in stop(). True = the chip took it.
     bool (*radio_keep_oscillator)(bool on);
+
+    // Clears receive flags in the chip's IRQ register while it keeps
+    // receiving: PREAMBLE_DETECTED (0x0004), HEADER_VALID (0x0010) and
+    // HEADER_ERR (0x0020) among `flags`, in the positions radio_poll_irq()
+    // reports; any other bit is ignored. For a flag that stays set with no
+    // packet following it.
+    void (*radio_clear_irq)(uint32_t flags);
 } LoraHostApi;
 
 // A LoRa protocol's function table, exported from the module elf as

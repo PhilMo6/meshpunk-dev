@@ -145,8 +145,10 @@ typedef struct BleEvent {
 // transport is polled and frame-based, one call per method of MeshCore's
 // BaseSerialInterface. A frame is at most BLE_TRANSPORT_FRAME_MAX bytes: the
 // firmware's transport and every protocol that uses it size their frames
-// from this constant.
-#define BLE_TRANSPORT_FRAME_MAX 172
+// from this constant. 176 = MeshCore's companion frame limit since its
+// v1.16.0 (BaseSerialInterface.h MAX_FRAME_SIZE; 172 before); a protocol
+// built for 172 runs on this transport unchanged.
+#define BLE_TRANSPORT_FRAME_MAX 176
 typedef struct BleHostApi {
     ProtoHost host;                  // shared services (proto_abi.h)
 

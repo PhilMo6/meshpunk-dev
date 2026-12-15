@@ -508,15 +508,15 @@ build = function(view, query)
             apps.go_home()   -- back to the simple home page, rebuilt from the new picks
             return
         end
-        -- The app's own gate (proto_gate) checks the protocol RUNNING now; a
-        -- change made in Settings > Lora applies at the next restart. Starting
-        -- with another protocol requested would leave simple mode without
-        -- MeshCore after that restart.
+        -- The app's own gate (proto_gate) checks the protocol RUNNING now;
+        -- the saved choice is what a restart runs. Starting with another
+        -- protocol saved would leave simple mode without MeshCore after a
+        -- restart.
         local lora = protopick.slot("lora")
         local requested = lora and lora.saved
         if requested and requested ~= "meshcore" then
-            notice("The LoRa protocol is set to change to '" .. tostring(requested)
-                .. "' at the next restart. Simple Mode needs MeshCore. Set it back in Settings > Lora, then start Simple Mode.")
+            notice("The saved LoRa protocol is '" .. tostring(requested)
+                .. "': a restart runs it, not MeshCore. Simple Mode needs MeshCore. Pick MeshCore in Settings > Lora, then start Simple Mode.")
             return
         end
         local ok, err = enable_simple_mode()

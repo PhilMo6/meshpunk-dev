@@ -58,7 +58,9 @@ struct ProtoSlotDesc {
                                // other protocol (it is started like any protocol); without
                                // one, such a slot is empty.
     const char* default_id;    // the choice when the settings file has none or an invalid one
-    bool        live;          // true: a new choice runs at once; false: after a restart
+    bool        standby_stops; // true: a standby stops the slot's protocol and the wake brings
+                               // it back, and a power-off stops it; false: it runs through a
+                               // standby and gets flush() only before a power-off
     bool        (*present)(void);      // the slot's chip answered at boot; NULL = always there
     void        (*selected)(const char* id);   // called with the id the slot is about to hold,
                                // before that protocol's init() (also a built-in, also
@@ -75,6 +77,23 @@ struct ProtoSlotDesc {
                                // switch, a standby, a module run, power-off) and after a
                                // start() that failed in a row without runs_unstarted, with
                                // the row's lock; NULL = nothing to do
+    bool        own_block;             // true: the slot's module is loaded into a memory block
+                               // made for it and returned at its unload (the LoRa block,
+                               // proto_pool.h); false: into the shared protocol pool
+    void        (*before_start)(void); // called right before every start() of a protocol the
+                               // slot holds (a first start, a come-back), with the row's
+                               // lock; NULL = nothing to do
+    void        (*after_start)(void);  // called right after every start() that leaves the
+                               // protocol running (it returned true, or false in a row with
+                               // runs_unstarted), with the row's lock; NULL = nothing to do
+    bool        lua_down;              // true: the slot's protocol is switched only while no Lua
+                               // state exists (proto_slot_apply stores the request, the
+                               // Core-0 loop runs it: proto_slot_switch_run), a stopped
+                               // protocol of the slot is always unloaded, never started
+                               // again (no launch pause, no resume), and protocols of other
+                               // slots that depend on it are stopped for the switch and
+                               // selected again after it; false: proto_slot_apply switches
+                               // at once
 };
 
 // Register a slot. Call once per slot, before the settings file is read.
@@ -100,15 +119,17 @@ bool            proto_slot_running(const ProtoSlot* s);
 const ProtoOps* proto_slot_ops(const ProtoSlot* s);      // NULL for an empty slot
 void*           proto_slot_module(const ProtoSlot* s);   // elf handle; NULL for a built-in or an empty slot
 
-// Boot. select() resolves the saved choice (see the flow above); with
-// unpack_boot true (the boot unpacks the release's data pack and restarts,
-// main.cpp pack_unpack_ahead) it loads no module and logs that. start() starts
-// what select() produced; a failure is logged and posted to the bell
-// ("<label> protocol '<id>' failed to start - <off_text>").
+// Boot. select() resolves the saved choice (see the flow above) for a slot
+// that holds nothing; with unpack_boot true (the boot unpacks the release's
+// data pack and restarts, main.cpp pack_unpack_ahead) it loads no module and
+// logs that. start() starts what select() produced; a failure is logged and
+// posted to the bell ("<label> protocol '<id>' failed to start -
+// <off_text>"). The switch of a lua_down slot (proto_slot_switch_run) uses
+// the same two steps for its target and for the slots it selects again.
 void proto_slot_select(ProtoSlot* s, bool unpack_boot);
 void proto_slot_start(ProtoSlot* s);
-// One-shot text of a failed select(), for notify_post once the notify
-// system is up. NULL when the boot was clean or the text was taken.
+// One-shot text of the slot's last failed select(), for notify_post once the
+// notify system is up. NULL when that select was clean or the text was taken.
 const char* proto_slot_boot_notice(ProtoSlot* s);
 
 // Mesh task, every pass, with the mesh lock held: loop() of every running
@@ -132,7 +153,9 @@ void proto_slot_loop_all(void);
 bool proto_slot_own_task(ProtoSlot* s, bool on);
 
 // Runtime of the current choice. stop: the protocol's stop(), its module
-// stays loaded. resume: init() + start() again; true once it runs.
+// stays loaded. resume: init() + start() again; true once it runs. Neither
+// acts on a lua_down slot (logged; resume returns whether the slot runs): a
+// stopped protocol of such a slot is never initialised again.
 void proto_slot_stop(ProtoSlot* s);
 bool proto_slot_resume(ProtoSlot* s);
 // True while proto_slot_resume() runs the slot's init() and start() (the
@@ -140,46 +163,85 @@ bool proto_slot_resume(ProtoSlot* s);
 // A protocol whose come-back differs from a first start reads it in start().
 bool proto_slot_resuming(const ProtoSlot* s);
 
-// Standby: enter stops every running live slot, from the last registered to
-// the first, and remembers which ran; leave resumes those in registration
-// order.
+// Standby: enter stops every running slot whose row has standby_stops, from
+// the last registered to the first, and remembers which ran; leave resumes
+// those in registration order.
 void proto_slot_standby_enter(void);
 void proto_slot_standby_leave(void);
 
-// Power-off: stop every running live slot, from the last registered to the
-// first.
+// Power-off: stop every running slot whose row has standby_stops, from the
+// last registered to the first.
 void proto_slot_stop_all_live(void);
 
 // Before a power-off or restart: flush() of every protocol.
 void proto_slot_flush_all(void);
 
-// Change a live slot's protocol now. An id that is not 1 to 23 characters of
-// [a-z0-9_] is refused with the reason "invalid id", on a live slot and on
-// one that is not. A refusal found without the target's file (chip absent,
-// another slot's protocol needs the current one) changes nothing, returns
-// false and sets *reason. Then the current protocol is stopped and
-// unloaded, and only then is the target loaded, checked, initialised and
-// started (one module of the slot in the pool at a time); a refusal or
-// failure there (unknown id, load failed, ABI out of range, id mismatch,
-// dependency not active, init or start failed) leaves the slot empty or
-// not running, returns false and sets *reason. Only an apply that
+// Change a slot's protocol. An id that is not 1 to 23 characters of
+// [a-z0-9_] is refused with the reason "invalid id". A choice the slot holds
+// already in its proper state changes nothing and returns true. A refusal
+// found without the target's file (chip absent, another slot's protocol
+// needs the current one) changes nothing, returns false and sets *reason.
+// An apply reached from inside the slot's own protocol (one of its Lua
+// bindings or its lua_tick is on the stack) is refused. Only a switch that
 // succeeds changes the saved choice: persist true makes `id` the saved
 // choice (the caller writes the settings file); persist false leaves it
-// untouched.
-// An apply reached from inside the slot's own protocol (one of its Lua
-// bindings or its lua_tick is on the stack) is refused. Launch-pause and
-// standby marks of the slot are dropped by a switch.
-// A slot that is not live starts nothing: with persist true it records the
-// saved choice; it sets *reason to "restart to apply" and returns persist.
-bool proto_slot_apply(ProtoSlot* s, const char* id, bool persist, const char** reason);
+// untouched. Launch-pause and standby marks of the slot are dropped by a
+// switch.
+// A slot whose row is not lua_down switches now: the current protocol is
+// stopped and unloaded, and only then is the target loaded, checked,
+// initialised and started (one module of the slot in the pool at a time); a
+// refusal or failure there (unknown id, load failed, ABI out of range, id
+// mismatch, dependency not active, init or start failed) leaves the slot
+// empty or not running, returns false and sets *reason.
+// A lua_down slot: the checks above, and the target is a built-in or has its
+// module file on a drive ("unknown <label> protocol" otherwise); then the
+// request is stored, *reason is "switching" and the result is true. Nothing
+// has changed yet: proto_slot_switch_run() runs the request. `app` (may be
+// NULL) is kept with the request and handed back with its result. A second
+// request while one waits is refused ("a switch is waiting").
+bool proto_slot_apply(ProtoSlot* s, const char* id, bool persist, const char** reason,
+                      const char* app = nullptr);
 
-// A module run (an ELF game) may pause a live slot for its duration to free
+// The switch of a lua_down slot. pending: a request waits. run: called on
+// the Lua task while no Lua state exists (main.cpp loop(), between
+// luaTearDown and luaBringUp); returns true when the slot's saved choice
+// changed (the caller writes the settings file). In order:
+//  1. every slot whose protocol's needs names the slot's current protocol is
+//     stopped and unloaded, the last registered first;
+//  2. the slot's protocol: stop(), the row's stopped hook, unload;
+//  3. the target as at a boot: select (load, checks, the row's selected
+//     hook, init()) and start (the row's hooks around start()). A target that
+//     cannot run leaves the slot as a failed boot select does (its row's
+//     built-in "none" when it has one), with that select's bell notice;
+//     nothing else is substituted and the saved choice stays;
+//  4. the slots of step 1, and every slot that holds nothing because its
+//     saved choice needs the protocol the slot now runs, are selected and
+//     started again as at a boot, from their saved choice, each with its
+//     bell notice when it cannot run;
+//  5. persist: the target becomes the saved choice when it runs.
+// drop: the waiting request is not run (a USB drive or link session owns the
+// hardware); its result is a refusal with the reason `why`, nothing changes.
+// take: the result of the last run or drop, once: false when none waits.
+struct ProtoSwitchResult {
+    const char* slot;       // the slot's name
+    char        id[24];     // the target
+    bool        ok;         // the target runs
+    char        reason[64]; // why not; "" when ok
+    char        app[64];    // what proto_slot_apply was handed; "" for none
+};
+bool proto_slot_switch_pending(void);
+bool proto_slot_switch_run(void);
+void proto_slot_switch_drop(const char* why);
+bool proto_slot_switch_take(ProtoSwitchResult* out);
+
+// A module run (an ELF game) may pause a slot for its duration to free
 // internal RAM. pause(true): stops the slot now and marks it to come back;
 // returns whether it was running. pause(false): brings a marked slot back
 // now; returns whether it runs. resume_all: called when a module run is
 // over; a marked slot that does not come back posts its resume_fail_text.
 // pause(true) reached from inside the slot's own protocol (one of its Lua
-// bindings or its lua_tick is on the stack) stops nothing and returns false.
+// bindings or its lua_tick is on the stack) stops nothing and returns false;
+// so does pause(true) on a lua_down slot (logged).
 bool proto_slot_launch_pause(ProtoSlot* s, bool on);
 void proto_slot_launch_resume_all(void);
 

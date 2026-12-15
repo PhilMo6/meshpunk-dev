@@ -483,6 +483,7 @@ void BleCompanionHandler::handleCmdFrame(size_t len) {
       existing->out_path_len = cmd_frame[i++];
       memcpy(existing->out_path, &cmd_frame[i], MAX_PATH_SIZE); i += MAX_PATH_SIZE;
       memcpy(existing->name, &cmd_frame[i], 32); i += 32;
+      existing->name[sizeof(existing->name) - 1] = 0;   // the app may send 32 bytes of name
       memcpy(&existing->last_advert_timestamp, &cmd_frame[i], 4); i += 4;
       if ((int)len >= i + 8) {
         memcpy(&existing->gps_lat, &cmd_frame[i], 4); i += 4;
@@ -504,6 +505,7 @@ void BleCompanionHandler::handleCmdFrame(size_t len) {
       contact.out_path_len = cmd_frame[i++];
       memcpy(contact.out_path, &cmd_frame[i], MAX_PATH_SIZE); i += MAX_PATH_SIZE;
       memcpy(contact.name, &cmd_frame[i], 32); i += 32;
+      contact.name[sizeof(contact.name) - 1] = 0;   // the app may send 32 bytes of name
       memcpy(&contact.last_advert_timestamp, &cmd_frame[i], 4); i += 4;
       if ((int)len >= i + 8) {
         memcpy(&contact.gps_lat, &cmd_frame[i], 4); i += 4;
@@ -785,14 +787,23 @@ void BleCompanionHandler::handleCmdFrame(size_t len) {
     }
 
   } else if (cmd_frame[0] == CMD_SEND_RAW_DATA && len >= 6) {
-    int8_t path_len = cmd_frame[1];
-    if (path_len >= 0 && 2 + path_len + 4 <= (int)len) {
-      auto pkt = _mesh.createRawData(&cmd_frame[2 + path_len], len - 2 - path_len);
-      if (pkt) {
-        _mesh.sendDirect(pkt, &cmd_frame[2], path_len);
-        writeOKFrame();
+    // path_len is the packet's path-length byte (hash size and hop count,
+    // Packet.h), so a path of multi-byte hashes is copied whole.
+    int i = 1;
+    uint8_t path_len = cmd_frame[i++];
+    if (mesh::Packet::isValidPathLen(path_len)) {
+      uint8_t path[MAX_PATH_SIZE];
+      i += mesh::Packet::writePath(path, &cmd_frame[i], path_len);
+      if (i + 4 > (int)len) {   // a payload of at least 4 bytes
+        writeErrFrame(ERR_CODE_ILLEGAL_ARG);
       } else {
-        writeErrFrame(ERR_CODE_TABLE_FULL);
+        auto pkt = _mesh.createRawData(&cmd_frame[i], len - i);
+        if (pkt) {
+          _mesh.sendDirect(pkt, path, path_len);
+          writeOKFrame();
+        } else {
+          writeErrFrame(ERR_CODE_TABLE_FULL);
+        }
       }
     } else {
       writeErrFrame(ERR_CODE_UNSUPPORTED_CMD);
@@ -802,6 +813,18 @@ void BleCompanionHandler::handleCmdFrame(size_t len) {
   } else if (cmd_frame[0] == CMD_SEND_ANON_REQ && len > 1 + PUB_KEY_SIZE) {
     uint8_t* pub_key = &cmd_frame[1];
     ContactInfo* recipient = _mesh.lookupContactByPubKey(pub_key, PUB_KEY_SIZE);
+    ContactInfo anon;
+    if (recipient == nullptr) {
+      // Level 13: a node that is not a contact gets a temporary entry
+      // (ADV_TYPE_NONE: one of MeshCore's anonymous slots, never saved or
+      // listed), zero-hop direct, so its answer finds a contact.
+      memset(&anon, 0, sizeof(anon));
+      memcpy(anon.id.pub_key, pub_key, PUB_KEY_SIZE);
+      anon.out_path_len = 0;
+      anon.type = ADV_TYPE_NONE;
+      anon.lastmod = _mesh.getRTCClock()->getCurrentTime();
+      if (_mesh.addContact(anon)) recipient = &anon;
+    }
     if (recipient) {
       uint8_t* data = &cmd_frame[1 + PUB_KEY_SIZE];
       uint32_t tag, est_timeout;
@@ -818,7 +841,7 @@ void BleCompanionHandler::handleCmdFrame(size_t len) {
         sendResp(10);
       }
     } else {
-      writeErrFrame(ERR_CODE_NOT_FOUND);
+      writeErrFrame(ERR_CODE_TABLE_FULL);   // no slot for the temporary entry
     }
 
   // ── Binary request ──────────────────────────────────────────────
@@ -1041,12 +1064,17 @@ void BleCompanionHandler::handleCmdFrame(size_t len) {
   } else if (cmd_frame[0] == CMD_SET_FLOOD_SCOPE_KEY && len >= 2 && cmd_frame[1] == 0) {
     // Session-only scope (companion_radio parity): overrides the persisted
     // default for all sends until cleared or reboot; a per-channel region
-    // outranks it. Short frame = clear.
+    // outranks it. Short frame = clear. Ends an un-scoped request (mode 1).
     if (len >= 2 + 16) {
       memcpy(_mesh._ble_send_scope_key, &cmd_frame[2], sizeof(_mesh._ble_send_scope_key));
     } else {
       memset(_mesh._ble_send_scope_key, 0, sizeof(_mesh._ble_send_scope_key));
     }
+    _mesh._ble_send_unscoped = false;
+    writeOKFrame();
+  } else if (cmd_frame[0] == CMD_SET_FLOOD_SCOPE_KEY && len >= 2 && cmd_frame[1] == 1) {
+    // Level 12: un-scoped floods until mode 0 (punkmesh.h _ble_send_unscoped).
+    _mesh._ble_send_unscoped = true;
     writeOKFrame();
 
   // ── Default flood scope (persisted) ─────────────────────────────
@@ -1135,8 +1163,9 @@ void BleCompanionHandler::handleCmdFrame(size_t len) {
   // ── Allowed repeat frequencies ──────────────────────────────────
   } else if (cmd_frame[0] == CMD_GET_ALLOWED_REPEAT_FREQ) {
     struct FreqRange { uint32_t lower, upper; };
+    // companion_radio's repeat_freq_ranges (v1.19.0: EU 869.495 MHz).
     static const FreqRange ranges[] = {
-      { 433000, 433000 }, { 869000, 869000 }, { 918000, 918000 }
+      { 433000, 433000 }, { 869495, 869495 }, { 918000, 918000 }
     };
     int i = 0;
     out_frame[i++] = RESP_ALLOWED_REPEAT_FREQ;
@@ -1153,6 +1182,24 @@ void BleCompanionHandler::handleCmdFrame(size_t len) {
 
   } else if (cmd_frame[0] == CMD_SET_CUSTOM_VAR) {
     writeErrFrame(ERR_CODE_UNSUPPORTED_CMD);
+
+  // ── Raw packet (companion_radio v1.19.0) ────────────────────────
+  // [cmd][priority][a whole packet as it goes on air]: parsed, then queued
+  // as it is.
+  } else if (cmd_frame[0] == CMD_SEND_RAW_PACKET && len >= 4) {
+    mesh::Packet* pkt = _mesh.obtainNewPacket();
+    if (pkt) {
+      uint8_t priority = cmd_frame[1];
+      if (_mesh.tryParsePacket(pkt, &cmd_frame[2], len - 2)) {
+        _mesh.sendPacket(pkt, priority, 0);
+        writeOKFrame();
+      } else {
+        _mesh.releasePacket(pkt);
+        writeErrFrame(ERR_CODE_ILLEGAL_ARG);
+      }
+    } else {
+      writeErrFrame(ERR_CODE_TABLE_FULL);
+    }
 
   } else {
     writeErrFrame(ERR_CODE_UNSUPPORTED_CMD);
@@ -1480,6 +1527,18 @@ void BleCompanionHandler::pushContactResponse(const ContactInfo& contact, const 
     out_frame[i++] = 0;
     memcpy(&out_frame[i], &tag, 4); i += 4;
     memcpy(&out_frame[i], &data[4], len - 4); i += (len - 4);
+    pushFrame(out_frame, i);
+
+  } else {
+    // A response nothing here asked for (pushed telemetry, a late answer):
+    // handed to the app as it is (companion_radio v1.19.0), tag first. A
+    // response is at most 180 bytes: what does not fit the frame is left out.
+    size_t n = len;
+    if (n > sizeof(out_frame) - 2) n = sizeof(out_frame) - 2;
+    int i = 0;
+    out_frame[i++] = PUSH_CODE_BINARY_RESPONSE;
+    out_frame[i++] = 0;
+    memcpy(&out_frame[i], data, n); i += n;
     pushFrame(out_frame, i);
   }
 }

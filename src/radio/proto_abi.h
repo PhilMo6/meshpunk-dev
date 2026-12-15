@@ -93,7 +93,8 @@ typedef struct ProtoHost {
     uint32_t (*millis32)(void);
     void     (*delay_us)(uint32_t us);       // busy wait; more than 2000 waits 2000
 
-    // The boot-reserved protocol pool (PSRAM).
+    // The slot's protocol memory (PSRAM, proto_pool.h): the shared protocol
+    // pool, or for the LoRa slot the block made for its module.
     void*    (*mem_alloc)(size_t size);
     void     (*mem_free)(void* p);
 

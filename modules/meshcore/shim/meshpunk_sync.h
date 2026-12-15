@@ -50,6 +50,14 @@ void          vTaskDelay(TickType_t ticks);
 // with the given capabilities.
 QueueHandle_t xQueueCreateWithCaps(UBaseType_t len, UBaseType_t item_size,
                                    UBaseType_t caps);
+// A queue in memory the caller supplies: `storage` holds len x item_size
+// bytes, `ctrl` proto_queue_ctrl_bytes() bytes (FreeRTOS's StaticQueue_t;
+// the size comes from the firmware, which has the header). vQueueDelete
+// ends it and frees nothing.
+QueueHandle_t xQueueGenericCreateStatic(UBaseType_t len, UBaseType_t item_size,
+                                        uint8_t* storage, void* ctrl, uint8_t type);
+void          vQueueDelete(QueueHandle_t q);
+uint32_t      proto_queue_ctrl_bytes(void);
 }
 
 // The host's caps for xQueueCreateWithCaps(): MALLOC_CAP_SPIRAM (1 << 10) |

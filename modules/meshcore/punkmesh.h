@@ -621,6 +621,11 @@ public:
   // the default scope for all sends; a per-channel region outranks both.
   // Mirrors companion_radio's 'send_scope' (MyMesh.h).
   uint8_t _ble_send_scope_key[16] = {0};
+  // The phone app asked for un-scoped floods (CMD_SET_FLOOD_SCOPE_KEY mode
+  // 1, companion level 12; mode 0 ends it): no scope for any send, the
+  // default and the phone's scope key included; a per-channel region still
+  // outranks it. Session-only, as the key. companion_radio's 'send_unscoped'.
+  bool _ble_send_unscoped = false;
 
 protected:
   void sendFloodScoped(const ContactInfo& recipient, mesh::Packet* pkt, uint32_t delay_millis=0) override;

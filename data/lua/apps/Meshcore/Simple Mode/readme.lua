@@ -27,7 +27,7 @@ Simple mode keeps its own copy of the chosen contacts. At every start-up it chec
 
 Channels are not added back. If a picked channel is deleted from the device, the simple home screen shows its name with a note instead of a button.
 
-Simple mode needs the MeshCore protocol. If the device starts with a different protocol running, simple mode switches itself off and the normal launcher comes back, with the picks kept for next time.
+Simple mode needs the MeshCore protocol. If the device starts, or LoRa is switched, with a different protocol running, simple mode switches itself off and the normal launcher comes back, with the picks kept for next time.
 
 A firmware update puts the normal launcher back. Open this app again and press Start Simple Mode to return to simple mode; the picks are remembered.]]
 

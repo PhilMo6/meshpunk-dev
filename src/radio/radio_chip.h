@@ -47,6 +47,9 @@ public:
   // standby, after a read or a transmit).
   virtual int16_t  startReceive() = 0;
   virtual uint32_t irqFlags() = 0;                               // SX126x positions
+  // Clears the given IRQ flags (SX126x positions) and nothing else: the
+  // chip's state does not change.
+  virtual int16_t  clearIrq(uint32_t flags) = 0;
   virtual size_t   packetLength() = 0;
   virtual int16_t  readData(uint8_t* buf, size_t len) = 0;
   virtual int16_t  startTransmit(const uint8_t* buf, size_t len) = 0;

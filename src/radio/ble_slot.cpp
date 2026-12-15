@@ -151,12 +151,16 @@ static const ProtoSlotDesc s_desc = {
     &s_host_api,                // host_api
     nullptr,                    // builtins
     BLE_SLOT_DEFAULT,           // default_id
-    true,                       // live
+    true,                       // standby_stops
     nullptr,                    // present
     nullptr,                    // selected
     false,                      // runs_unstarted
     false,                      // unlocked_startstop
     bh_stopped,                 // stopped: the slot's input source cleared
+    false,                      // own_block
+    nullptr,                    // before_start
+    nullptr,                    // after_start
+    false,                      // lua_down
 };
 
 ProtoSlot* ble_slot_register(void) {

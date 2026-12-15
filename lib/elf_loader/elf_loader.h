@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
 
@@ -55,6 +56,15 @@ elf_module_t* elf_load_ex(const void* data, size_t size,
 // span: the image starts on a cache line boundary inside it and fills whole
 // lines (up to two lines less a byte more than the span).
 uint32_t elf_image_size(const void* data, size_t size);
+
+// The first `n` bytes of the object a module's dynamic symbol `name` names,
+// copied from the module's whole ELF file (`data`, `size`, 4-byte aligned)
+// without loading it. The bytes are the file's: an initialised object reads
+// as the linker stored it (a pointer inside it is not relocated), a
+// zero-initialised one has no bytes in the file. False when the file defines
+// no such symbol or does not hold those bytes.
+bool elf_image_symbol(const void* data, size_t size, const char* name,
+                      void* out, size_t n);
 
 // Allocate a block the way elf_load() allocates the one for a module's
 // segments. A segment allocator given to elf_load_ex() can hand such a block

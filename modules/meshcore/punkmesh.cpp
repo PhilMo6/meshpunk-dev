@@ -3217,8 +3217,13 @@ void PunkMesh::setDefaultScope(const char* name) {
 
 void PunkMesh::sendFloodWithScope(mesh::Packet* pkt, uint32_t delay_millis,
                                   const uint8_t* key_override) {
-    // Precedence: per-channel override > phone-set runtime scope > default.
+    // Precedence: per-channel override > phone-set runtime setting (un-scoped,
+    // or its scope key) > default.
     const uint8_t* key = key_override;
+    if (!key && _ble_send_unscoped) {
+        sendFlood(pkt, delay_millis, pathHashSize());
+        return;
+    }
     if (!key) {
         key = _prefs.default_scope_key;
         for (size_t i = 0; i < sizeof(_ble_send_scope_key); i++) {

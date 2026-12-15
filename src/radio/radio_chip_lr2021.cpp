@@ -116,7 +116,8 @@ public:
   // "identical preamble length on both the transmitter and receiver sides
   // ... In cases where the preamble length is not known or can vary, it is
   // advisable to program the maximum preamble length on the receiver
-  // side"); the protocol supplies its wire value (meshcore and mtlite: 16).
+  // side"); the protocol supplies its wire value (meshcore: 32 at SF 8 and
+  // below, 16 above; mtlite: 16).
   int16_t setPreambleLength(uint16_t symbols) override { return r->setPreambleLength(symbols); }
   // LoRa CRC on the LR2021 is on/off: setCRC(len) with len > 0 enables it.
   int16_t setCRC(bool on) override                     { return r->setCRC(on ? 1 : 0); }
@@ -138,6 +139,15 @@ public:
     return r->startReceive();
   }
   uint32_t irqFlags() override                         { return to_sx126x(r->getIrqFlags()); }
+  // The receive flags a caller clears while the chip keeps receiving
+  // (radio_hal_clear_irq), from their SX126x positions to this chip's.
+  int16_t  clearIrq(uint32_t flags) override {
+    uint32_t raw = 0;
+    if (flags & RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED) raw |= RADIOLIB_LR2021_IRQ_PREAMBLE_DETECTED;
+    if (flags & RADIOLIB_SX126X_IRQ_HEADER_VALID)      raw |= RADIOLIB_LR2021_IRQ_LORA_HEADER_VALID;
+    if (flags & RADIOLIB_SX126X_IRQ_HEADER_ERR)        raw |= RADIOLIB_LR2021_IRQ_LORA_HDR_CRC_ERROR;
+    return raw ? r->clearIrqFlags(raw) : RADIOLIB_ERR_NONE;
+  }
   // DIO11 reaches the host through the expander (IO17), not a GPIO.
   int irqGpio() const override                         { return -1; }
   size_t   packetLength() override                     { return r->getPacketLength(); }

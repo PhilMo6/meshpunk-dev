@@ -93,8 +93,8 @@ static LoraHostApi s_host_api = {
         proto_host_clock_now,
         proto_host_millis32,
         proto_host_delay_us,
-        proto_pool_alloc,
-        proto_pool_free,
+        proto_lora_alloc,       // the LoRa block (proto_pool.h)
+        proto_lora_free,
         notify_post,
         host_data_dir,
         host_lua_bind,
@@ -130,6 +130,7 @@ static LoraHostApi s_host_api = {
     radio_hal_set_frequency,
     radio_hal_set_standby_rx,
     radio_hal_keep_oscillator,
+    radio_hal_clear_irq,
 };
 
 // ── The built-in "none" ─────────────────────────────────────────────────────
@@ -199,6 +200,17 @@ static void lora_selected(const char* id) {
     SLog.printf("[PROTO] data home: %s\n", s_data_dir_vfs);
 }
 
+// ── The stopped hook: the chip as a boot leaves it ──────────────────────────
+// Called by the engine right after it stopped the slot's protocol. Whatever
+// that protocol left set in the radio HAL does not reach the next one:
+// standby (which ends a transmission and the board's front-end switching),
+// receive boost off, the standby oscillator back to RC.
+static void lora_stopped(void) {
+    radio_hal_standby();
+    radio_hal_set_rx_boost(false);
+    radio_hal_keep_oscillator(false);
+}
+
 // ── The slot ────────────────────────────────────────────────────────────────
 
 static const ProtoSlotDesc s_desc = {
@@ -211,17 +223,24 @@ static const ProtoSlotDesc s_desc = {
     "/meshpunk/lora_protos",    // dir
     ".loraproto",               // elf_suffix
     "loraproto_ops",            // export_sym
-    4,                          // abi_min
+    LORA_PROTO_ABI_VERSION,     // abi_min
     LORA_PROTO_ABI_VERSION,     // abi_max
     &s_host_api,                // host_api
     s_builtins,                 // builtins
     "meshcore",                 // default_id
-    false,                      // live
+    false,                      // standby_stops: the protocol receives through a standby
     nullptr,                    // present
     lora_selected,              // selected
     true,                       // runs_unstarted
     false,                      // unlocked_startstop
-    nullptr,                    // stopped
+    lora_stopped,               // stopped
+    true,                       // own_block
+    lora_forward_before_start,  // before_start (main.cpp: the firmware's settings
+    lora_forward_after_start,   // after_start   a protocol is told through set_config)
+    true,                       // lua_down: MeshCore registers its Lua names itself,
+                                // not through lua_bind, so they go only with the state;
+                                // and the block made with no session up borders the
+                                // free space above it (proto_pool.h)
 };
 
 ProtoSlot* lora_slot_register(void) {

@@ -30,7 +30,8 @@ extern "C" {
 // A table of at most PROTO_SLOT_MAX slots, filled by proto_slot_register()
 // in registration order. A slot's state (about 700 bytes, strings included)
 // is one PSRAM block allocated at its registration and never freed, so only
-// the table of pointers is internal RAM. The engine allocates nothing else.
+// the table of pointers and the two records of a lua_down slot's switch
+// (about 260 bytes) are internal RAM. The engine allocates nothing else.
 //
 // Tasks:
 //  - The mesh task (Core 1) calls proto_slot_loop_all() only, with the mesh
@@ -39,8 +40,8 @@ extern "C" {
 //  - Every engine function that touches the Lua state is called on the task
 //    that runs Lua (the Arduino loop task, Core 0): proto_slot_lua_open and
 //    the three proto_slot_lua_*_all calls, proto_slot_lua_bind (from a protocol's
-//    lua_open), and stop, resume, apply, start, standby enter and leave,
-//    launch pause and resume. Their callers are setup(), loop(),
+//    lua_open), and stop, resume, apply, the switch run, start, standby enter
+//    and leave, launch pause and resume. Their callers are setup(), loop(),
 //    standby_run(), system_shutdown() and Lua bindings, all on that task.
 //  - Registration, the saved choice, select and the listing are called from
 //    setup() and Lua bindings on the same task.
@@ -55,8 +56,8 @@ extern "C" {
 // left with the lock held would keep the mesh task out for good. A module
 // whose init() was called is unloaded on the Lua task with MESH_LOCK held (no
 // loop() in progress) and the slot's call depth zero (none of its Lua-side
-// calls on the stack): by proto_slot_apply, and by proto_slot_select after a
-// failed init(). A module that acquire() refuses before any of its code ran
+// calls on the stack): by proto_slot_apply, by proto_slot_switch_run, and by
+// proto_slot_select after a failed init(). A module that acquire() refuses before any of its code ran
 // is unloaded there, without the lock. A card
 // access takes the SPI lock inside the mesh lock (MESH, then SPI); the module
 // search on the card takes the SPI lock alone. A row's selected and stopped
@@ -99,7 +100,9 @@ struct ProtoSlot {
     bool            standby_ran;     // ran when proto_slot_standby_enter stopped it
     bool            resuming;        // proto_slot_resume is running init() and start()
     bool            notice_taken;    // proto_slot_boot_notice returned the notice
-    char            notice[160];     // boot notice of a failed select; "" when clean
+    char            notice[160];     // bell notice of the last select when it failed; "" when clean
+    ProtoSlot*      refused_slot;    // the last select refused the saved choice because it needs
+    char            refused_dep[24]; // the protocol refused_dep in refused_slot; NULL / "" otherwise
     char            reason[64];      // a formatted apply refusal reason
     char            install_dir[96]; // VFS folder of the loaded module; "" without one
     char            data_dir[128];   // proto_slot_data_dir result
@@ -125,6 +128,19 @@ struct ProtoSlot {
 static ProtoSlot* s_slots[PROTO_SLOT_MAX];
 static int        s_count = 0;
 static void*     s_L = nullptr;      // the Lua state that is up, else NULL
+
+// The switch of a lua_down slot: the request proto_slot_apply stored (s NULL
+// when none waits) and the result of the last proto_slot_switch_run (taken
+// once). Both are read and written on the Lua task only.
+struct SwitchRequest {
+    ProtoSlot* s;
+    char       id[24];
+    bool       persist;
+    char       app[64];
+};
+static SwitchRequest     s_switch_req;
+static ProtoSwitchResult s_switch_res;
+static bool              s_switch_res_waits = false;
 
 static const char* const kNone = "none";
 
@@ -221,12 +237,17 @@ static void slot_task_body(void* arg) {
 // The protocol's start(), with own_task allowed while it runs. A protocol
 // that asked for the slot task gets it when start() returned true; a task
 // that cannot be created stops the protocol again (its stop(), logged), and
-// the start counts as failed. The caller holds row_lock().
+// the start counts as failed. The row's before_start hook runs ahead of
+// start(), its after_start hook after a start() that leaves the protocol
+// running (true, or false in a runs_unstarted row). The caller holds
+// row_lock().
 static bool start_protocol(ProtoSlot* s) {
     s->own_task_want = false;
+    if (s->desc->before_start) s->desc->before_start();
     s->in_start = true;
     bool ok = s->ops->start();
     s->in_start = false;
+    if ((ok || s->desc->runs_unstarted) && s->desc->after_start) s->desc->after_start();
     if (!ok || !s->own_task_want) {
         s->own_task_want = false;
         return ok;
@@ -528,6 +549,7 @@ struct Acquired {
     char            dir[96];    // VFS form of the module's folder; "" for a built-in
     char            dep_id[24];     // NEEDS: the id of the protocol it needs
     char            dep_label[24];  // NEEDS: the label of the slot that protocol belongs in
+    ProtoSlot*      dep_slot;       // NEEDS: that slot; NULL when the device has none of that name
     char            needs_seen[48]; // the module's proto_needs its imports were linked by; "" when
                                     // the load asked for none
     AcqResult       link_refusal;   // why acquire_resolve refused the link; ACQ_OK when it did not
@@ -588,7 +610,7 @@ static const ProtoOps* builtin_none(const ProtoSlotDesc* d) {
 }
 
 static AcqResult acquire_fail(ProtoSlot* s, Acquired* a, AcqResult r) {
-    elf_proto_unload(a->mod, s->desc->tag);
+    elf_proto_unload(a->mod, s->desc->tag, s->desc->own_block);
     a->mod = nullptr;
     a->ops = nullptr;
     return r;
@@ -618,6 +640,7 @@ static AcqResult needs_check(const ProtoSlot* s, const char* needs, Acquired* a,
         a->dep_label[n] = '\0';
     }
     *named = needed;
+    a->dep_slot = needed;
     if (!needed || needed == s || strcmp(needed->active, a->dep_id) != 0) return ACQ_NEEDS;
     if (at) {
         const char* have = (const char*)elf_proto_lookup(needed->mod, "proto_pair");
@@ -703,6 +726,7 @@ static AcqResult acquire(ProtoSlot* s, const char* id, Acquired* a) {
     a->dir[0] = '\0';
     a->dep_id[0] = '\0';
     a->dep_label[0] = '\0';
+    a->dep_slot = nullptr;
     a->needs_seen[0] = '\0';
     a->link_refusal = ACQ_OK;
 
@@ -736,8 +760,27 @@ static AcqResult acquire(ProtoSlot* s, const char* id, Acquired* a) {
     // of the protocol the module names in proto_needs (acquire_resolve).
     LinkCtx lc = { s, a };
     const void* ops_raw = nullptr;
-    a->mod = elf_proto_load(a->path, d->export_sym, acquire_resolve, &lc, d->tag, &ops_raw);
-    if (!a->mod) return a->link_refusal != ACQ_OK ? a->link_refusal : ACQ_LOAD;
+    uint32_t file_abi = 0;
+    a->mod = elf_proto_load(a->path, d->export_sym, acquire_resolve, &lc, d->tag, d->own_block,
+                            &file_abi, &ops_raw);
+    if (!a->mod) {
+        if (a->link_refusal != ACQ_OK) return a->link_refusal;
+        // A module of an ABI version this firmware does not load may fail
+        // before its table can be checked below (an import the firmware
+        // lacks, a rule of its version it does not follow): the version its
+        // file names says which.
+        if (file_abi && file_abi < d->abi_min) {
+            SLog.printf("[%s] %s: abi %u, firmware supports %u and newer\n", d->tag, a->path,
+                        (unsigned)file_abi, (unsigned)d->abi_min);
+            return ACQ_TOO_OLD;
+        }
+        if (file_abi > d->abi_max) {
+            SLog.printf("[%s] %s: abi %u, firmware supports up to %u\n", d->tag, a->path,
+                        (unsigned)file_abi, (unsigned)d->abi_max);
+            return ACQ_TOO_NEW;
+        }
+        return ACQ_LOAD;
+    }
     const ProtoOps* ops = (const ProtoOps*)ops_raw;
 
     if (ops->abi > d->abi_max) {
@@ -851,7 +894,7 @@ static void set_boot_notice(ProtoSlot* s, AcqResult r, const char* id, const Acq
                  "%s protocol '%s': package id mismatch, reinstall it - %s", lab, id, off);
         break;
     case ACQ_NEEDS:
-        snprintf(s->notice, sizeof(s->notice), "%s '%s' needs the %s protocol - %s this boot",
+        snprintf(s->notice, sizeof(s->notice), "%s '%s' needs the %s protocol - %s",
                  lab, id, a->dep_id, off);
         break;
     case ACQ_PAIR:
@@ -867,53 +910,81 @@ static void set_boot_notice(ProtoSlot* s, AcqResult r, const char* id, const Acq
     }
 }
 
-void proto_slot_select(ProtoSlot* s, bool unpack_boot) {
+static const char* acquire_reason(ProtoSlot* s, AcqResult r, const Acquired* a);
+
+// The select of `id` for a slot that holds nothing: resolved (acquire),
+// initialised and held, not started. A choice that cannot run leaves the
+// slot with its row's built-in "none" when it has one (initialised, not
+// started), sets the bell notice and, with `reason`, the short reason
+// proto_slot_apply gives for the same refusal. Returns whether the slot
+// holds `id`.
+static bool select_id(ProtoSlot* s, const char* id, const char** reason) {
     copy_id(s->active, kNone);
+    s->notice[0] = '\0';
+    s->notice_taken = false;
+    s->refused_slot = nullptr;
+    s->refused_dep[0] = '\0';
+    if (reason) *reason = nullptr;
+
+    Acquired a;
+    AcqResult r = acquire(s, id, &a);
+    if (r != ACQ_OK) {
+        set_boot_notice(s, r, id, &a);
+        if (reason) *reason = acquire_reason(s, r, &a);
+        if (r == ACQ_NEEDS && a.dep_slot && strcmp(id, s->saved) == 0) {
+            // What the saved choice waits for: a switch of that slot to that
+            // protocol selects this slot again (proto_slot_switch_run).
+            s->refused_slot = a.dep_slot;
+            copy_id(s->refused_dep, a.dep_id);
+        }
+        hold_none(s);
+        return false;
+    }
+    // "none" in a row without a built-in "none".
+    if (!a.ops) {
+        hold_none(s);
+        return true;
+    }
+
+    row_lock(s);
+    bool ok = init_acquired(s, &a, id);
+    if (ok) hold_acquired(s, &a, id);
+    row_unlock(s);
+    if (!ok) {
+        SLog.printf("[%s] %s: init failed\n", s->desc->tag, a.path);
+        snprintf(s->notice, sizeof(s->notice), "%s protocol '%s': init failed - %s",
+                 s->desc->label, id, s->desc->off_text);
+        if (reason) *reason = "init failed";
+        if (a.mod) {
+            MESH_LOCK();
+            elf_proto_unload(a.mod, s->desc->tag, s->desc->own_block);
+            MESH_UNLOCK();
+        }
+        // The built-in "none" whose own init failed is not initialised again.
+        if (!is_none(id)) hold_none(s);
+        return false;
+    }
+    if (a.mod) {
+        // a.path is the drive form: its first character is the drive letter.
+        SLog.printf("[%s] active: %s (%s) from %c:, pool %uB free\n", s->desc->tag, s->active,
+                    a.ops->name ? a.ops->name : "", a.path[0],
+                    (unsigned)(s->desc->own_block ? proto_lora_free_bytes() : proto_pool_free_bytes()));
+    } else {
+        SLog.printf("[%s] active: %s (%s)\n", s->desc->tag, s->active,
+                    a.ops->name ? a.ops->name : "");
+    }
+    return true;
+}
+
+void proto_slot_select(ProtoSlot* s, bool unpack_boot) {
     if (unpack_boot) {
+        copy_id(s->active, kNone);
         SLog.printf("[%s] active: none this boot ('%s' selected) - the data pack unpacks first, then a restart\n",
                     s->desc->tag, s->saved);
         hold_none(s);
         return;
     }
-
-    Acquired a;
-    AcqResult r = acquire(s, s->saved, &a);
-    if (r != ACQ_OK) {
-        set_boot_notice(s, r, s->saved, &a);
-        hold_none(s);
-        return;
-    }
-    // "none" in a row without a built-in "none".
-    if (!a.ops) {
-        hold_none(s);
-        return;
-    }
-
-    row_lock(s);
-    bool ok = init_acquired(s, &a, s->saved);
-    if (ok) hold_acquired(s, &a, s->saved);
-    row_unlock(s);
-    if (!ok) {
-        SLog.printf("[%s] %s: init failed\n", s->desc->tag, a.path);
-        snprintf(s->notice, sizeof(s->notice), "%s protocol '%s': init failed - %s",
-                 s->desc->label, s->saved, s->desc->off_text);
-        if (a.mod) {
-            MESH_LOCK();
-            elf_proto_unload(a.mod, s->desc->tag);
-            MESH_UNLOCK();
-        }
-        // The built-in "none" whose own init failed is not initialised again.
-        if (!is_none(s->saved)) hold_none(s);
-        return;
-    }
-    if (a.mod) {
-        // a.path is the drive form: its first character is the drive letter.
-        SLog.printf("[%s] active: %s (%s) from %c:, pool %uB free\n", s->desc->tag, s->active,
-                    a.ops->name ? a.ops->name : "", a.path[0], (unsigned)proto_pool_free_bytes());
-    } else {
-        SLog.printf("[%s] active: %s (%s)\n", s->desc->tag, s->active,
-                    a.ops->name ? a.ops->name : "");
-    }
+    select_id(s, s->saved, nullptr);
 }
 
 const char* proto_slot_boot_notice(ProtoSlot* s) {
@@ -922,8 +993,13 @@ const char* proto_slot_boot_notice(ProtoSlot* s) {
     return s->notice;
 }
 
-void proto_slot_start(ProtoSlot* s) {
-    if (!s->ops) return;
+// start() of the protocol the slot holds, as a select left it. A protocol
+// that runs gets its Lua surface on the state that is up (with no state up,
+// the next bring-up opens it). A failed start() is logged and posted to the
+// bell; a row without runs_unstarted then runs its stopped hook. Returns
+// false when start() returned false; true for an empty slot.
+static bool start_held(ProtoSlot* s) {
+    if (!s->ops) return true;
     row_lock(s);
     const bool ok = start_protocol(s);
     // A runs_unstarted row keeps a protocol whose start() failed running:
@@ -940,6 +1016,11 @@ void proto_slot_start(ProtoSlot* s) {
         notify_post(nbuf);
     }
     if (runs) lua_surface_open(s);
+    return ok;
+}
+
+void proto_slot_start(ProtoSlot* s) {
+    start_held(s);
 }
 
 // ── Run, stop, resume ───────────────────────────────────────────────────────
@@ -955,6 +1036,10 @@ void proto_slot_loop_all(void) {
 
 void proto_slot_stop(ProtoSlot* s) {
     if (!s->ops) return;
+    if (s->desc->lua_down) {
+        SLog.printf("[%s] stop refused: the slot's protocol stops only at a switch\n", s->desc->tag);
+        return;
+    }
     lua_surface_close(s);
     row_lock(s);
     set_running(s, false);
@@ -967,6 +1052,11 @@ void proto_slot_stop(ProtoSlot* s) {
 bool proto_slot_resume(ProtoSlot* s) {
     if (!s->ops) return false;
     if (s->running) return true;
+    if (s->desc->lua_down) {
+        SLog.printf("[%s] resume refused: a stopped protocol of this slot is not started again\n",
+                    s->desc->tag);
+        return false;
+    }
     row_lock(s);
     if (s->desc->selected) s->desc->selected(s->active);
     copy_id(s->loaded_id, s->active);
@@ -991,7 +1081,7 @@ bool proto_slot_resuming(const ProtoSlot* s) { return s->resuming; }
 void proto_slot_standby_enter(void) {
     for (int i = s_count - 1; i >= 0; i--) {
         ProtoSlot* s = s_slots[i];
-        if (!s->desc->live) continue;
+        if (!s->desc->standby_stops) continue;
         s->standby_ran = s->running;
         if (s->running) proto_slot_stop(s);
     }
@@ -1010,7 +1100,7 @@ void proto_slot_standby_leave(void) {
 void proto_slot_stop_all_live(void) {
     for (int i = s_count - 1; i >= 0; i--) {
         ProtoSlot* s = s_slots[i];
-        if (s->running && s->desc->live) proto_slot_stop(s);
+        if (s->running && s->desc->standby_stops) proto_slot_stop(s);
     }
 }
 
@@ -1058,7 +1148,79 @@ static const char* acquire_reason(ProtoSlot* s, AcqResult r, const Acquired* a) 
     return nullptr;
 }
 
-bool proto_slot_apply(ProtoSlot* s, const char* id, bool persist, const char** reason) {
+// needs ("<slot>:<id>" or "<slot>:<id>@<build>", proto_abi.h) names the
+// protocol `id` of the slot named `slot`.
+static bool needs_names(const char* needs, const char* slot, const char* id) {
+    const size_t sl = strlen(slot);
+    if (strncmp(needs, slot, sl) != 0 || needs[sl] != ':') return false;
+    const char* nid = needs + sl + 1;
+    const char* at = strchr(nid, '@');
+    const size_t nl = at ? (size_t)(at - nid) : strlen(nid);
+    return nl == strlen(id) && strncmp(nid, id, nl) == 0;
+}
+
+// The protocol the slot holds is stopped (its Lua surface closed, running
+// false, the slot task ended, its stop(), the row's stopped hook) and its
+// module unloaded; the slot then holds nothing. A come-back mark set for
+// the protocol that leaves does not act on what the slot holds next. Called
+// on the Lua task with the slot's call depth zero.
+static void drop_current(ProtoSlot* s) {
+    const ProtoSlotDesc* d = s->desc;
+    lua_surface_close(s);
+    row_lock(s);
+    set_running(s, false);
+    task_end(s);
+    if (s->ops && s->ops->stop) s->ops->stop();
+    if (s->ops && d->stopped) d->stopped();
+    MESH_LOCK();
+    s->ops = nullptr;
+    copy_id(s->active, kNone);
+    copy_id(s->loaded_id, kNone);
+    s->install_dir[0] = '\0';
+    s->launch_paused = false;
+    s->standby_ran = false;
+    if (s->mod) {
+        elf_proto_unload(s->mod, d->tag, d->own_block);
+        s->mod = nullptr;
+    }
+    MESH_UNLOCK();
+    row_unlock(s);
+}
+
+// proto_slot_apply on a lua_down row, past the checks of every row: the
+// target is a built-in or has its module file on a drive; the request is
+// stored for proto_slot_switch_run.
+static bool request_switch(ProtoSlot* s, const char* want, bool persist, const char* app,
+                           const char** reason) {
+    const ProtoSlotDesc* d = s->desc;
+    if (s_switch_req.s) {
+        if (reason) *reason = "a switch is waiting";
+        return false;
+    }
+    bool builtin = false;
+    for (const ProtoOps* const* b = d->builtins; b && *b; b++) {
+        if ((*b)->id && strcmp((*b)->id, want) == 0) builtin = true;
+    }
+    if (!builtin && !is_none(want)) {
+        char file[64];
+        bool card = false;
+        if (!find_module_file(d, want, file, sizeof(file), &card)) {
+            snprintf(s->reason, sizeof(s->reason), "unknown %s protocol", d->label);
+            if (reason) *reason = s->reason;
+            return false;
+        }
+    }
+    s_switch_req.s = s;
+    copy_id(s_switch_req.id, want);
+    s_switch_req.persist = persist;
+    snprintf(s_switch_req.app, sizeof(s_switch_req.app), "%s", app ? app : "");
+    SLog.printf("[%s] switch '%s' -> '%s' requested\n", d->tag, s->active, want);
+    if (reason) *reason = "switching";
+    return true;
+}
+
+bool proto_slot_apply(ProtoSlot* s, const char* id, bool persist, const char** reason,
+                      const char* app) {
     if (reason) *reason = nullptr;
     const ProtoSlotDesc* d = s->desc;
     if (!id_valid(id)) {
@@ -1068,12 +1230,6 @@ bool proto_slot_apply(ProtoSlot* s, const char* id, bool persist, const char** r
     char want[24];
     copy_id(want, id);
     const bool want_none = is_none(want);
-
-    if (!d->live) {
-        if (persist) copy_id(s->saved, want);
-        if (reason) *reason = "restart to apply";
-        return persist;
-    }
 
     // Re-selecting what is already in its proper state changes nothing: a
     // connected peer stays connected. A protocol the slot holds (the row's
@@ -1099,14 +1255,14 @@ bool proto_slot_apply(ProtoSlot* s, const char* id, bool persist, const char** r
         return false;
     }
 
+    if (d->lua_down) return request_switch(s, want, persist, app, reason);
+
     // Another slot's active protocol depends on this slot's active one.
     if (strcmp(want, s->active) != 0) {
-        const size_t sl = strlen(d->slot);
         for (int i = 0; i < s_count; i++) {
             ProtoSlot* t = s_slots[i];
             if (t == s || !t->ops || !t->ops->needs) continue;
-            const char* n = t->ops->needs;
-            if (strncmp(n, d->slot, sl) == 0 && n[sl] == ':' && strcmp(n + sl + 1, s->active) == 0) {
+            if (needs_names(t->ops->needs, d->slot, s->active)) {
                 if (reason) *reason = "in use by another protocol";
                 return false;
             }
@@ -1117,33 +1273,16 @@ bool proto_slot_apply(ProtoSlot* s, const char* id, bool persist, const char** r
     // loaded and checked: the pool holds one protocol module of the slot at
     // a time. A target refused there leaves the slot without a protocol (the
     // row's built-in "none", not started) and returns the reason; the saved
-    // choice is not changed.
+    // choice is not changed. The target is loaded and checked outside the row
+    // lock, as at boot: the slot is empty (no ops, not running), so the mesh
+    // task does not wait for the file read and the link.
     bool ok = true;
     bool started = false;
-    lua_surface_close(s);
-    row_lock(s);
-    set_running(s, false);
-    task_end(s);
-    if (s->ops && s->ops->stop) s->ops->stop();
-    if (s->ops && d->stopped) d->stopped();
-    MESH_LOCK();
-    s->ops = nullptr;
-    copy_id(s->active, kNone);
-    copy_id(s->loaded_id, kNone);
-    s->install_dir[0] = '\0';
-    // A come-back mark set for the protocol that leaves does not act on what
-    // the slot holds next.
-    s->launch_paused = false;
-    s->standby_ran = false;
-    if (s->mod) {
-        elf_proto_unload(s->mod, d->tag);
-        s->mod = nullptr;
-    }
-    MESH_UNLOCK();
-    // Loaded and checked outside the row lock, as at boot: the slot is empty
-    // (no ops, not running), so the mesh task does not wait for the file
-    // read and the link.
-    row_unlock(s);
+    drop_current(s);
+    // A choice made here replaces the one a boot or switch refused: a later
+    // switch of another slot does not select this slot again.
+    s->refused_slot = nullptr;
+    s->refused_dep[0] = '\0';
     Acquired a;
     const AcqResult r = acquire(s, want, &a);
     row_lock(s);
@@ -1158,7 +1297,7 @@ bool proto_slot_apply(ProtoSlot* s, const char* id, bool persist, const char** r
         if (reason) *reason = "init failed";
         if (a.mod) {
             MESH_LOCK();
-            elf_proto_unload(a.mod, d->tag);
+            elf_proto_unload(a.mod, d->tag, d->own_block);
             MESH_UNLOCK();
         }
         ok = false;
@@ -1188,10 +1327,113 @@ bool proto_slot_apply(ProtoSlot* s, const char* id, bool persist, const char** r
     return ok;
 }
 
+// ── The switch of a lua_down slot ───────────────────────────────────────────
+
+bool proto_slot_switch_pending(void) {
+    return s_switch_req.s != nullptr;
+}
+
+static void switch_result(const SwitchRequest& req, bool ok, const char* why) {
+    s_switch_res.slot = req.s->desc->slot;
+    copy_id(s_switch_res.id, req.id);
+    s_switch_res.ok = ok;
+    snprintf(s_switch_res.reason, sizeof(s_switch_res.reason), "%s", (ok || !why) ? "" : why);
+    snprintf(s_switch_res.app, sizeof(s_switch_res.app), "%s", req.app);
+    s_switch_res_waits = true;
+}
+
+bool proto_slot_switch_run(void) {
+    if (!s_switch_req.s) return false;
+    const SwitchRequest req = s_switch_req;
+    s_switch_req.s = nullptr;
+    ProtoSlot* s = req.s;
+    const ProtoSlotDesc* d = s->desc;
+    char from[24];
+    copy_id(from, s->active);
+    SLog.printf("[%s] switch: '%s' -> '%s'\n", d->tag, from, req.id);
+
+    // 1. Protocols of other slots that need the slot's protocol, the last
+    // registered first.
+    ProtoSlot* again[PROTO_SLOT_MAX];
+    int n_again = 0;
+    for (int i = s_count - 1; i >= 0; i--) {
+        ProtoSlot* t = s_slots[i];
+        if (t == s || !t->ops || !t->ops->needs || !needs_names(t->ops->needs, d->slot, from)) continue;
+        SLog.printf("[%s] '%s' needs it: stopped and unloaded for the switch\n", t->desc->tag, t->active);
+        drop_current(t);
+        again[n_again++] = t;
+    }
+
+    // 2. The slot's protocol.
+    drop_current(s);
+
+    // 3. The target, as at a boot. What the slot holds after a refusal (the
+    // row's built-in "none") is started as well.
+    const char* why = nullptr;
+    bool ok = select_id(s, req.id, &why);
+    char why_buf[64];
+    snprintf(why_buf, sizeof(why_buf), "%s", why ? why : "failed");
+    if (const char* pn = proto_slot_boot_notice(s)) notify_post(pn);
+    const bool started = start_held(s);
+    if (ok && !started) {
+        ok = false;
+        snprintf(why_buf, sizeof(why_buf), "start failed");
+    }
+
+    // 4. Slots selected again from their saved choice, in registration order:
+    // those of step 1, and those that hold nothing because their saved choice
+    // needs the protocol the slot runs now.
+    for (int i = 0; i < s_count; i++) {
+        ProtoSlot* t = s_slots[i];
+        if (t == s) continue;
+        bool sel = false;
+        for (int k = 0; k < n_again; k++) {
+            if (again[k] == t) sel = true;
+        }
+        if (!sel && t->refused_slot == s && strcmp(t->refused_dep, s->active) == 0 &&
+            is_none(t->active)) {
+            drop_current(t);
+            sel = true;
+        }
+        if (!sel) continue;
+        select_id(t, t->saved, nullptr);
+        if (const char* pn = proto_slot_boot_notice(t)) notify_post(pn);
+        start_held(t);
+    }
+
+    // 5. The saved choice.
+    const bool save = ok && req.persist;
+    if (save) copy_id(s->saved, req.id);
+    switch_result(req, ok, why_buf);
+    SLog.printf("[%s] switch to '%s': %s%s\n", d->tag, req.id, ok ? "running" : why_buf,
+                save ? ", saved choice" : "");
+    return save;
+}
+
+void proto_slot_switch_drop(const char* why) {
+    if (!s_switch_req.s) return;
+    const SwitchRequest req = s_switch_req;
+    s_switch_req.s = nullptr;
+    switch_result(req, false, why);
+    SLog.printf("[%s] switch to '%s' not run: %s\n", req.s->desc->tag, req.id, why);
+}
+
+bool proto_slot_switch_take(ProtoSwitchResult* out) {
+    if (!s_switch_res_waits) return false;
+    s_switch_res_waits = false;
+    *out = s_switch_res;
+    return true;
+}
+
 // ── Module runs ─────────────────────────────────────────────────────────────
 
 bool proto_slot_launch_pause(ProtoSlot* s, bool on) {
     if (on) {
+        if (s->desc->lua_down) {
+            SLog.printf("[%s] launch pause refused: the slot's protocol stops only at a switch\n",
+                        s->desc->tag);
+            return false;
+        }
         // Reached from inside the protocol's own code (one of its bindings or
         // its lua_tick is on the stack): its stop() would run under it.
         if (s->call_depth > 0) {

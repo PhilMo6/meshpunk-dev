@@ -26,3 +26,11 @@ require("lib/apps").start_residents()
 
 local launcher = require("launcher")
 launcher.create()
+
+-- A LoRa protocol switch ended the last session (_proto_set): its result
+-- waits for the app that asked for it (lib/protopick last_switch), and that
+-- app opens again.
+local switched = require("lib/protopick").take_switch()
+if switched and switched.app ~= "" then
+    require("lib/apps").launch(switched.app)
+end

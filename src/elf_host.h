@@ -66,11 +66,22 @@ void  elf_usb_driver_unload(void* mod);
 // returns the loaded module those imports are linked against, or NULL, which
 // fails the load. tag: console tag without brackets. *out_ops: the module's
 // exported table. Returns the module handle, NULL on any failure (logged).
+// own_block false: the module's segments go into the shared protocol pool.
+// own_block true (the LoRa slot): the LoRa block is made for this module
+// first, sized for its image plus the heap the module declares in its
+// exported `const uint32_t proto_heap_kb` (proto_abi.h), and its segments go
+// there; a module without that export is refused. The same value is passed
+// to elf_proto_unload, which returns the block after the unload.
+// *file_abi (the pointer may be NULL): the abi word of the module's table as
+// the file holds it, read before anything is loaded; 0 when the file has no
+// such table. It is set on every return once the file was read, so a caller
+// can tell a module of another ABI version from a load that failed.
 typedef void* (*elf_proto_resolve_fn)(const char* needs, uint32_t abi, void* ctx);
 void* elf_proto_load(const char* path, const char* export_sym,
                      elf_proto_resolve_fn resolve, void* ctx,
-                     const char* tag, const void** out_ops);
-void  elf_proto_unload(void* mod, const char* tag);
+                     const char* tag, bool own_block, uint32_t* file_abi,
+                     const void** out_ops);
+void  elf_proto_unload(void* mod, const char* tag, bool own_block);
 // The address of a symbol a loaded protocol module defines (its exported
 // `proto_pair` string, for example); NULL when it defines none of that name.
 const void* elf_proto_lookup(void* mod, const char* name);

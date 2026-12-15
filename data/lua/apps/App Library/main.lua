@@ -309,12 +309,17 @@ local function slot_label(name)
     return (r and r.label) or name:upper()
 end
 
--- The LoRa protocol running this boot (nil when the firmware reports no
--- LoRa slot).
+-- The LoRa protocol running now (nil when the firmware reports no LoRa
+-- slot).
 local function active_proto()
     local r = slot_record("lora")
     return r and r.active or nil
 end
+
+-- The LoRa slot switches at a tap in Settings > Lora on firmware with LoRa
+-- ABI 5 (it has _proto_switch_take); older firmware switches it at a
+-- restart.
+local LORA_SWITCHES_NOW = type(_proto_switch_take) == "function"
 
 -- Ordered version compare: true only when the catalog version is strictly
 -- newer than the installed one. Plain inequality offered DOWNGRADES whenever
@@ -803,8 +808,8 @@ local function show_info()
                 .. "(Lua and other apps are shut down).\n\n"
                 .. "[Protocol] packages are radio protocols. LoRa\n"
                 .. "ones (MeshCore, MTLite) install to internal\n"
-                .. "storage, load at boot, and are chosen in\n"
-                .. "Settings > Lora. Bluetooth ones (Bluetooth\n"
+                .. "storage and are chosen in Settings > Lora.\n"
+                .. "Bluetooth ones (Bluetooth\n"
                 .. "Input) are chosen in Settings > Ble and start\n"
                 .. "at once. Installing one offers its apps;\n"
                 .. "nothing about them installs silently.\n\n"
@@ -1190,13 +1195,19 @@ local function pending_theme_updates()
     return out
 end
 
--- After a package update. A LoRa protocol: the running one is the
--- boot-loaded copy, so the reboot prompt. A package of other slots'
--- protocols (pe given, no LoRa protocol): they load the next time they start
--- (a switch in their Settings page, a standby, a reboot), so a note.
+-- After a package update. A LoRa protocol: the running one is the copy
+-- loaded when it started, so the reboot prompt; one that is not running
+-- loads when it is picked in Settings > Lora (firmware that switches LoRa at
+-- a tap), so a note. A package of other slots' protocols (pe given, no LoRa
+-- protocol): they load the next time they start (a switch in their Settings
+-- page, a standby, a reboot), so a note.
 local function proto_updated_prompt(pe)
     if pe and not package_has_lora(pe) then
         toast("Updated " .. pe.name .. ": loads the next time it starts")
+        return
+    end
+    if pe and LORA_SWITCHES_NOW and pe.id ~= active_proto() then
+        toast("Updated " .. pe.name .. ": pick it in Settings > Lora to run it")
         return
     end
     local okrp, rp = pcall(require, "lib/reboot_prompt")
@@ -1324,12 +1335,13 @@ end
 
 -- ── Protocol flows ───────────────────────────────────────────────────────────
 
--- The Settings page of each protocol slot that switches without a reboot.
+-- The Settings page of each protocol slot other than LoRa.
 local SLOT_SETTINGS = { ble = "Ble", wifi = "Wifi" }
 
 local function activation_hint(pe)
     if package_has_lora(pe) then
-        return "Pick " .. pe.name .. " in Settings > Lora and reboot to run it."
+        return LORA_SWITCHES_NOW and ("Pick " .. pe.name .. " in Settings > Lora to run it.")
+            or ("Pick " .. pe.name .. " in Settings > Lora and reboot to run it.")
     end
     -- A package of other slots' protocols: each is picked in its slot's
     -- Settings page and runs at once. The protocol of the package's own id

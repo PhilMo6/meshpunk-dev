@@ -1384,8 +1384,31 @@ fs::FS*       storage() { return SS().storage; }
 const String& prefix()  { return SS().prefix; }
 
 void set_namespace(const char* ns) {
-    SS().ns = String(ns ? ns : "");
-    SLog.printf("[STORAGE] store namespace: \"%s\"\n", SS().ns.c_str());
+    const char* want = ns ? ns : "";
+    if (SS().ns == want) {
+        SLog.printf("[STORAGE] store namespace: \"%s\"\n", want);
+        return;
+    }
+    // A change: the records waiting in the write queue are written first;
+    // the unread counters (the last protocol's conversations) are cleared; a
+    // retention sweep in progress (files of the last namespace) is dropped
+    // and one is marked due for the new one; the new folder's leftover .tmp
+    // files are recovered.
+    wear_flush_all();
+    SLog.printf("[STORAGE] store namespace: \"%s\" (was \"%s\")\n", want, SS().ns.c_str());
+    SS().ns = String(want);
+    memset(SS().unread_ch, 0, sizeof(SS().unread_ch));
+    memset(SS().unread_dm, 0, sizeof(SS().unread_dm));
+    SS().sweep_active = false;
+    SS().sweep_idx = 0;
+    SS().sweep_count = 0;
+    SS().prune_due = true;
+    if (!SS().storage) return;
+    const bool is_sd = (SS().storage != &LittleFS);
+    UsbFlashGuardIf _g(!is_sd);   // LittleFS backend: a recovery writes flash
+    if (is_sd) sd_spi_take();
+    recover_tmp_files(SS().storage, messages_dir(SS().prefix));
+    if (is_sd) sd_spi_release();
 }
 const String& ns() { return SS().ns; }
 

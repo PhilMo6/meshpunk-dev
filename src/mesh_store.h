@@ -98,7 +98,10 @@ const String& prefix();
 // Per-protocol namespace: "" (default) = the legacy root, where MeshCore's
 // existing files live; another protocol's id folders its messages
 // and route under <prefix>/<ns>/ so protocols never share conversation
-// files. Set by the protocol loader at boot, before any append.
+// files. Set by the LoRa slot's selected hook before the protocol's init(),
+// with the mesh lock held, on the Lua task. A change writes the waiting
+// records first, clears the unread counters, drops a retention sweep in
+// progress and marks one due, and recovers the new folder's .tmp files.
 void set_namespace(const char* ns);
 const String& ns();
 

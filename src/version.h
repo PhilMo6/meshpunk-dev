@@ -918,12 +918,21 @@
 //                  ALSO this level: the Lua global `_FIRST_START`, true in
 //                  the Lua state the boot brings up and false in each one
 //                  brought up after a game (nil on older firmware).
+//                  ALSO this level, with LoRa protocol ABI 5 (an app checks
+//                  for `_proto_switch_take`, nil on older firmware): the
+//                  LoRa slot switches without a restart, with the Lua
+//                  session down (`_proto_set("lora", id [, persist [,
+//                  app]])` answers true, "switching"; the next session's
+//                  `_proto_switch_take()` gives { slot, id, ok, reason,
+//                  app }); `_proto_slots()` reports `live` true for every
+//                  slot and gains `needs`; `_proto_launch_pause` refuses
+//                  the LoRa slot (docs/PROTOCOL_ABI.md).
 #define MESHPUNK_FW_API 17
 
 // BLE companion protocol identity (reported in the DEVICE_INFO frame — see
 // the meshcore package's ble_companion.cpp, which compiles against this
 // header). Versioned separately from MESHPUNK_FW_API on purpose:
 // this tracks what BLE client apps understand, not what store apps need.
-#define MESHPUNK_FW_VER_CODE     11
+#define MESHPUNK_FW_VER_CODE     13
 #define MESHPUNK_FW_VERSION      "v1.19.0"
 #define MESHPUNK_FW_BUILD_DATE   "3 Dec 2026"

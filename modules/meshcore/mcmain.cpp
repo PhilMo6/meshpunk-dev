@@ -31,6 +31,7 @@
 #define MC_IRQ_RX_DONE   0x0002u
 #define MC_IRQ_PREAMBLE  0x0004u
 #define MC_IRQ_HDR_VALID 0x0010u
+#define MC_IRQ_HDR_ERR   0x0020u
 
 // ── mesh::Radio over the polled host ops ────────────────────────────────────
 class McPolledRadio : public mesh::Radio {
@@ -46,16 +47,110 @@ class McPolledRadio : public mesh::Radio {
     int32_t  _floor_sample_sum = 0;
     uint8_t  _sf = 10;              // as configured (packetScore)
 
+    // Receive flags that stay set with no packet following them (MeshCore
+    // 1.17.0's CustomSX1262::isReceiving(), over the polled host ops): a
+    // PREAMBLE_DETECTED with no HEADER_VALID after the preamble's airtime,
+    // or a HEADER_VALID with no RX_DONE after the longest payload's, is
+    // cleared and the channel counts as free again; a HEADER_ERR clears the
+    // three at once. The deadlines are upstream's defaults until applied().
+    uint32_t _preamble_ms = 66;
+    uint32_t _max_payload_ms = 3934;
+    uint32_t _activity_at = 0;
+    bool     _header_seen = false;
+    // Clears by deadline, for one console line at most every 10 s.
+    uint16_t _cleared_preamble = 0;
+    uint16_t _cleared_header = 0;
+    uint32_t _cleared_logged_at = 0;
+
+    void noteCleared(bool header, uint32_t now) {
+        if (header) _cleared_header++;
+        else        _cleared_preamble++;
+        if (_cleared_logged_at != 0 && now - _cleared_logged_at < 10000) return;
+        MCH->host.log("meshcore package: receive flags cleared with no packet following: "
+                      "preamble %u, header %u (since the last such line)",
+                      (unsigned)_cleared_preamble, (unsigned)_cleared_header);
+        _cleared_preamble = 0;
+        _cleared_header = 0;
+        _cleared_logged_at = now;
+    }
+
     // Out of line on purpose: meshcore_hot.ld lists it for .iram.text, and
     // the IDF 5 toolchain (GCC 14.2.0) inlined it into its callers, leaving
     // no function for that list to place (GCC 8.4.0 emitted it out of line).
+    // On a board whose radio IRQ line is a GPIO the host reports flags only
+    // beside TX_DONE, RX_DONE or HEADER_VALID (lora_proto_abi.h), and the
+    // SX1262 boards do not enable PREAMBLE_DETECTED: there the header
+    // deadline is the one that acts.
     __attribute__((noinline)) bool isReceivingPacket() {
-        uint32_t irq = MCH->radio_poll_irq();
-        return (irq & MC_IRQ_PREAMBLE) || (irq & MC_IRQ_HDR_VALID);
+        const uint32_t irq = MCH->radio_poll_irq();
+        const bool preamble = irq & MC_IRQ_PREAMBLE;
+        const bool header   = irq & MC_IRQ_HDR_VALID;
+        const uint32_t now  = MCH->host.millis32();
+        if (irq & MC_IRQ_HDR_ERR) {
+            MCH->radio_clear_irq(MC_IRQ_PREAMBLE | MC_IRQ_HDR_VALID | MC_IRQ_HDR_ERR);
+            _activity_at = 0;
+            _header_seen = false;
+            return false;
+        }
+        if (!header && _header_seen) {
+            // The header flag went (a receive was armed again).
+            _activity_at = 0;
+            _header_seen = false;
+            return false;
+        }
+        if (header) {
+            if (!_header_seen) {
+                _header_seen = true;
+                _activity_at = now;
+            }
+            if (now - _activity_at > _max_payload_ms) {
+                MCH->radio_clear_irq(MC_IRQ_PREAMBLE | MC_IRQ_HDR_VALID | MC_IRQ_HDR_ERR);
+                _activity_at = 0;
+                _header_seen = false;
+                noteCleared(true, now);
+                return false;
+            }
+            return true;
+        }
+        if (preamble) {
+            if (_activity_at == 0) _activity_at = now;
+            if (now - _activity_at > _preamble_ms) {
+                MCH->radio_clear_irq(MC_IRQ_PREAMBLE);
+                _activity_at = 0;
+                noteCleared(false, now);
+                return false;
+            }
+            return true;
+        }
+        _activity_at = 0;
+        _header_seen = false;
+        return false;
     }
 
 public:
-    void setSpreadingFactor(uint8_t sf) { _sf = sf; }
+    // The settings the host has just programmed (radio_config): the
+    // spreading factor (packetScore) and the receive-flag deadlines,
+    // MeshCore's RadioLibWrapper::calcMaxPacketMillis at the preamble this
+    // package sends: the preamble deadline is the airtime of the preamble,
+    // sync word, start of frame and header; the payload deadline the
+    // airtime of the largest packet less that, scaled to coding rate 4/8.
+    void applied(uint8_t sf, float bw_khz, uint8_t cr, uint16_t preamble_symbols) {
+        _sf = sf;
+        const uint32_t tsym_us = (uint32_t)((float)((uint32_t)10000 << sf) / (bw_khz * 10.0f));
+        const uint32_t coeff_x4 = (sf == 5 || sf == 6) ? 25 : 17;
+        const uint32_t preamble_us = (((uint32_t)preamble_symbols + 8) * 4 + coeff_x4) * tsym_us / 4;
+        const uint32_t total_us = MCH->radio_time_on_air_ms(MAX_TRANS_UNIT) * 1000;
+        // 4 s when the largest packet's airtime is not above the preamble's
+        // (no real setting).
+        uint32_t payload_us = total_us > preamble_us ? total_us - preamble_us : 4000000;
+        if (cr >= 5 && cr < 8) payload_us = payload_us * 8 / cr;
+        _preamble_ms = (preamble_us + 999) / 1000;
+        _max_payload_ms = (payload_us + 999) / 1000;
+        _activity_at = 0;
+        _header_seen = false;
+        MCH->host.log("meshcore package: receive flag deadlines: preamble %u ms, payload %u ms",
+                      (unsigned)_preamble_ms, (unsigned)_max_payload_ms);
+    }
 
     // The chip was put in standby outside the transitions below
     // (mc_apply_radio_params): the next recvRaw() restarts receive.
@@ -239,13 +334,19 @@ static uint16_t mc_preamble_len(uint8_t sf) { return sf <= 8 ? 32 : 16; }
 static bool mc_init(const void* host, const char* dir) {
     (void)dir;
     const LoraHostApi* api = (const LoraHostApi*)host;
-    if (!api || api->host.abi < 4) return false;   // the ProtoHost layout
+    if (!api || api->host.abi < LORA_PROTO_ABI_VERSION) return false;
     MCH = api;
 
-    // RX→UI events (drained by lua_tick, step 5d), passed task to task only.
-    // The queue's storage, 32 x sizeof(RxEvent), is in PSRAM: the host's
-    // FreeRTOS takes internal RAM only for a plain queue, so it asks by caps.
-    rx_event_queue = xQueueCreateWithCaps(32, sizeof(RxEvent), HOST_CAPS_PSRAM_8BIT);
+    // RX→UI events (drained by lua_tick), passed task to task only. A static
+    // queue: its storage, 32 x sizeof(RxEvent), and FreeRTOS's control block
+    // both come from the host's mem_alloc, so the queue lies inside this
+    // module's memory block. mc_stop deletes it.
+    uint8_t* q_storage = (uint8_t*)MCH->host.mem_alloc(32 * sizeof(RxEvent));
+    void*    q_ctrl    = MCH->host.mem_alloc(proto_queue_ctrl_bytes());
+    if (!q_storage || !q_ctrl) return false;
+    rx_event_queue = xQueueGenericCreateStatic(32, sizeof(RxEvent), q_storage, q_ctrl,
+                                               queueQUEUE_TYPE_BASE);
+    if (!rx_event_queue) return false;
 
     // MeshCore's data lives at the MESH-STORAGE ROOT (zero migration: the
     // package finds everything the built-in wrote). The LoRa slot hands the
@@ -279,7 +380,8 @@ static bool mc_start(void) {
                                 the_mesh->getCodingRatePref(),
                                 (int8_t)the_mesh->getTxPowerPref(),
                                 true, MC_SYNC_WORD, mc_preamble_len(sf));
-    s_radio.setSpreadingFactor(sf);
+    s_radio.applied(sf, the_mesh->getBandwidthPref(), the_mesh->getCodingRatePref(),
+                    mc_preamble_len(sf));
     if (the_mesh->_prefs.rx_boost) MCH->radio_set_rx_boost(true);
     bool rx = MCH->radio_start_receive();
     MCH->host.log("meshcore package: start config=%d rx=%d node='%s'",
@@ -291,7 +393,26 @@ static void mc_loop(void) {
     if (the_mesh) the_mesh->loop();
 }
 
-static void mc_stop(void) {}
+// The end of this load's run (lora_proto_abi.h): what is not on the drive
+// yet is saved, the chip is left in standby and the RX event queue, the one
+// kernel object this module makes, is deleted. Events still in the queue are
+// dropped (their messages are in the store already). MeshCore's objects have
+// no destructors: they, and everything else this module allocated, lie in
+// the module's memory block, which the firmware returns after the unload.
+static void mc_stop(void) {
+    if (!the_mesh) return;
+    the_mesh->flushForShutdown();
+    MCH->radio_standby();
+    if (ble_companion) {
+        MCH->host.log("meshcore package: stopped with the companion still attached");
+    }
+    if (rx_event_queue) {
+        vQueueDelete(rx_event_queue);
+        rx_event_queue = nullptr;
+    }
+    the_mesh = nullptr;
+    s_started = false;
+}
 
 static void mc_flush(void) {
     if (the_mesh) the_mesh->flushForShutdown();
@@ -356,7 +477,7 @@ void mc_apply_radio_params(float freq, float bw, uint8_t sf, uint8_t cr,
     MCH->radio_standby();
     MCH->radio_config(freq, bw, sf, cr, tx_dbm, true,
                       MC_SYNC_WORD, mc_preamble_len(sf));
-    s_radio.setSpreadingFactor(sf);
+    s_radio.applied(sf, bw, cr, mc_preamble_len(sf));
     s_radio.onStandby();
     mesh_unlock();
 }
@@ -438,6 +559,14 @@ static bool mc_set_config(const char* key, const char* val) {
 #define MC_STR2(x) #x
 #define MC_STR(x)  MC_STR2(x)
 extern "C" const char proto_pair[] = MC_STR(MC_PAIR_ID);
+
+// The heap this protocol allocates through host.mem_alloc, in KB
+// (lora_proto_abi.h). Measured with MAX_CONTACTS 500 on the Wio Tracker L2:
+// 374 KB in init() (the mesh object, the packet pool, the 192 KB archive
+// index, the RX queue), 80 KB more once the phone companion has started (its
+// handler and sync buffers come through this module's allocator), 456 KB at
+// the most in use.
+extern "C" const uint32_t proto_heap_kb = 512;
 
 extern "C" const LoraProtoOps loraproto_ops = {
     {

@@ -885,8 +885,8 @@ show_names = function()
     section("Channels", channels, function() return save_channels(channels) end)
 end
 
--- Simple mode needs the MeshCore protocol. If it is not the one running (the
--- protocol was switched and the device restarted), simple mode turns itself
+-- Simple mode needs the MeshCore protocol. If it is not the one running when
+-- a session starts (the protocol was switched), simple mode turns itself
 -- off: the normal launcher is put back and built in this same call. The picks
 -- stay saved for the next Start.
 local function meshcore_running()

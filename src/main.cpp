@@ -2414,6 +2414,37 @@ static void wear_forward_to_protocol() {
   MESH_LOCK(); ops->set_config("sd_wear", b); MESH_UNLOCK();
 }
 
+// The firmware's settings a LoRa protocol is told through its set_config:
+// the LoRa row's hooks around every start() of the protocol the slot holds
+// (lora_slot.cpp), so a protocol started at any time has them. A protocol
+// without a key ignores it.
+// Before start(): this board's label (board_pins.h). It names the protocol's
+// default node ("Meshpunk <label>") and its BLE model name; a saved node name
+// loaded by start() replaces the default.
+void lora_forward_before_start(void) {
+  const LoraProtoOps* ops = lora_slot_ops();
+  if (!ops->set_config) return;
+  MESH_LOCK(); ops->set_config("board_label", MESHPUNK_BOARD_LABEL); MESH_UNLOCK();
+}
+
+// After start(): the BLE sync backlog cap (a saved setting), the board's
+// radiated TX-power cap (a per-board build flag, 20 tdeck / 22 heltec: a
+// protocol elf is board-neutral and must not bake it), this board's
+// Meshtastic HardwareModel (board_pins.h; mtlite's NodeInfo identity) and the
+// SD card wear protection's flush time.
+void lora_forward_after_start(void) {
+  const LoraProtoOps* ops = lora_slot_ops();
+  if (!ops->set_config) return;
+  char b[8];
+  snprintf(b, sizeof(b), "%u", (unsigned)ble_sync_max_per_channel);
+  MESH_LOCK(); ops->set_config("ble_sync_max", b); MESH_UNLOCK();
+  snprintf(b, sizeof(b), "%d", (int)MAX_LORA_TX_POWER);
+  MESH_LOCK(); ops->set_config("max_tx_dbm", b); MESH_UNLOCK();
+  snprintf(b, sizeof(b), "%d", (int)MESHPUNK_MT_HW_MODEL);
+  MESH_LOCK(); ops->set_config("hw_model", b); MESH_UNLOCK();
+  wear_forward_to_protocol();
+}
+
 // Planned restart or power-off: every protocol's lazy saves and state and
 // the store's waiting records reach the card, the mesh
 // task stops and the card is unmounted. Callers: system_shutdown(), the OTA
@@ -4867,13 +4898,16 @@ void setupLuaVGL() {
   // Registered before the LoRa slot's Lua surface opens below, so a
   // protocol cannot bind these names (proto_slot_lua_bind skips a name that
   // is already a global).
-  // _proto_slots() -> { { slot, label, saved, active, running, live, chip, abi }, ... }
+  // _proto_slots() -> { { slot, label, saved, active, running, live, chip, abi, needs }, ... }
   // in registration order. slot, label, saved, active: strings ("none" for
-  // an empty slot's active); running: the protocol runs; live: a new choice
-  // runs at once (false: after a restart); chip: false when the slot's chip
-  // did not answer at boot (ProtoSlotDesc.present), else true; abi: the
-  // newest module ABI version the slot loads (an app checks it before it
-  // offers a protocol that needs a newer one).
+  // an empty slot's active); running: the protocol runs; live: true for
+  // every slot (a new choice runs without a restart; the key stays for apps
+  // written when the LoRa slot's choice took one); chip: false when the
+  // slot's chip did not answer at boot (ProtoSlotDesc.present), else true;
+  // abi: the newest module ABI version the slot loads (an app checks it
+  // before it offers a protocol that needs a newer one); needs: the
+  // "<slot>:<id>[@<build>]" of the protocol the slot's protocol depends on
+  // (ProtoOps.needs), nil when none.
   // Usage: for _, s in ipairs(_proto_slots()) do ... end
   lua_register(L, "_proto_slots", [](lua_State *L) -> int {
     const int n = proto_slot_count();
@@ -4881,15 +4915,17 @@ void setupLuaVGL() {
     for (int i = 0; i < n; i++) {
       ProtoSlot* ps = proto_slot_at(i);
       const ProtoSlotDesc* pd = proto_slot_desc(ps);
-      lua_createtable(L, 0, 8);
+      lua_createtable(L, 0, 9);
       lua_pushstring(L, pd->slot);                 lua_setfield(L, -2, "slot");
       lua_pushstring(L, pd->label);                lua_setfield(L, -2, "label");
       lua_pushstring(L, proto_slot_saved(ps));     lua_setfield(L, -2, "saved");
       lua_pushstring(L, proto_slot_active(ps));    lua_setfield(L, -2, "active");
       lua_pushboolean(L, proto_slot_running(ps));  lua_setfield(L, -2, "running");
-      lua_pushboolean(L, pd->live);                lua_setfield(L, -2, "live");
+      lua_pushboolean(L, 1);                       lua_setfield(L, -2, "live");
       lua_pushboolean(L, !pd->present || pd->present()); lua_setfield(L, -2, "chip");
       lua_pushinteger(L, (lua_Integer)pd->abi_max); lua_setfield(L, -2, "abi");
+      const ProtoOps* po = proto_slot_ops(ps);
+      if (po && po->needs) { lua_pushstring(L, po->needs); lua_setfield(L, -2, "needs"); }
       lua_rawseti(L, -2, i + 1);
     }
     return 1;
@@ -4922,33 +4958,62 @@ void setupLuaVGL() {
     return 1;
   });
 
-  // _proto_set(slot, id [, persist]) -> ok [, reason]. proto_slot_apply with
-  // persist (default true): a live slot switches now and a refusal changes
-  // nothing and names why; a slot that is not live starts nothing, records
-  // the choice when persist is true and gives the reason "restart to apply".
-  // ok and persist: the settings file is saved. persist false: the saved
-  // choice and the settings file stay as they are. An unknown slot name:
-  // false, "no such slot". An id that is not 1 to 23 characters of
-  // [a-z0-9_]: false, "invalid id".
+  // _proto_set(slot, id [, persist [, app]]) -> ok [, reason].
+  // proto_slot_apply with persist (default true). The WiFi, BLE and keyboard
+  // slots switch now; a refusal changes nothing and names why. The LoRa slot
+  // switches with the Lua session down: an accepted choice gives true,
+  // "switching", and the switch runs at the top of the next loop() pass
+  // (this session ends there; _proto_switch_take() in the next one gives
+  // the result and `app`, a string kept with the request). It is refused
+  // with "busy: USB drive or link session" while either owns the hardware.
+  // ok and persist: the settings file is saved (for the LoRa slot when the
+  // switch has run). persist false: the saved choice and the settings file
+  // stay as they are. An unknown slot name: false, "no such slot". An id
+  // that is not 1 to 23 characters of [a-z0-9_]: false, "invalid id".
   // Usage: local ok, why = _proto_set("ble", "none", false)
+  //        local ok, why = _proto_set("lora", "mtlite", true, "Settings/Lora")
   lua_register(L, "_proto_set", [](lua_State *L) -> int {
     ProtoSlot* ps = proto_slot_find(luaL_checkstring(L, 1));
     const char* id = luaL_checkstring(L, 2);
     bool persist = lua_isnoneornil(L, 3) ? true : (bool)lua_toboolean(L, 3);
+    const char* app = lua_type(L, 4) == LUA_TSTRING ? lua_tostring(L, 4) : nullptr;
     if (!ps) {
       lua_pushboolean(L, 0);
       lua_pushstring(L, "no such slot");
       return 2;
     }
+    if (proto_slot_desc(ps)->lua_down && (usbdrive_active() || mesh_task_paused)) {
+      lua_pushboolean(L, 0);
+      lua_pushstring(L, "busy: USB drive or link session");
+      return 2;
+    }
     const char* reason = nullptr;
-    bool ok = proto_slot_apply(ps, id, persist, &reason);
-    if (ok && persist) {
+    bool ok = proto_slot_apply(ps, id, persist, &reason, app);
+    const bool waits = ok && reason && strcmp(reason, "switching") == 0;
+    if (ok && persist && !waits) {
       firmware_prefs_save();
       SLog.printf("[PROTO] %s slot: saved choice '%s'\n",
                   proto_slot_desc(ps)->slot, proto_slot_saved(ps));
     }
     lua_pushboolean(L, ok);
     if (reason) { lua_pushstring(L, reason); return 2; }
+    return 1;
+  });
+
+  // _proto_switch_take() -> nil, or { slot, id, ok, reason, app }: the result
+  // of the last LoRa switch _proto_set asked for, once. ok: the protocol id
+  // runs; reason: why not ("" when ok); app: what _proto_set was handed (""
+  // for none).
+  // Usage: local r = _proto_switch_take()
+  lua_register(L, "_proto_switch_take", [](lua_State *L) -> int {
+    ProtoSwitchResult r;
+    if (!proto_slot_switch_take(&r)) { lua_pushnil(L); return 1; }
+    lua_createtable(L, 0, 5);
+    lua_pushstring(L, r.slot);    lua_setfield(L, -2, "slot");
+    lua_pushstring(L, r.id);      lua_setfield(L, -2, "id");
+    lua_pushboolean(L, r.ok);     lua_setfield(L, -2, "ok");
+    lua_pushstring(L, r.reason);  lua_setfield(L, -2, "reason");
+    lua_pushstring(L, r.app);     lua_setfield(L, -2, "app");
     return 1;
   });
 
@@ -7239,13 +7304,10 @@ void setup() {
   // leftover update job (ota_update.cpp).
   ota_init_report();
 
-  // LoRa-protocol selection: reserve the module pool (sized from the LoRa
-  // slot's saved choice, which firmware_prefs_load above set), then the slot
-  // engine resolves that choice (proto_slot_select: module load + checks; no
-  // other protocol is substituted for one that cannot run).
-  // The shared store's backend must be decided BEFORE protocol selection: the
-  // protocol's data home (peers/config/identity) lives on this storage — the
-  // MeshCore contacts rule, so it survives reflashes when the user runs on SD.
+  // The shared store's backend is decided here, BEFORE any protocol is
+  // selected: a protocol's data home (peers/config/identity) lives on this
+  // storage — the MeshCore contacts rule, so it survives reflashes when the
+  // user runs on SD.
   // SD card wear protection starts in this first set_storage when it is on.
   mstore::wear_configure(sd_wear_pref, (uint32_t)sd_wear_mins * 60);
   if (sd_mounted && use_sd_pref) {
@@ -7257,8 +7319,10 @@ void setup() {
     else            SLog.println("[SD] Using LittleFS (no SD card)");
   }
 
+  // The shared protocol pool (BLE, WiFi and keyboard-radio modules), low in
+  // PSRAM. The LoRa slot's module gets a block of its own when it is loaded,
+  // further down (proto_pool.h).
   proto_pool_init();
-  proto_slot_select(lora_slot(), pack_unpack_ahead());
 
   host_rtc = new VolatileRTCClock();
   // Hardware clock chip seed (rtc_dev.h; boards without a chip read false):
@@ -7269,16 +7333,6 @@ void setup() {
     if (rtc_dev_read(&rtc_epoch)) meshpunk_set_clock(CLOCK_TIER_SEED, rtc_epoch, "rtc-seed");
   }
 
-  // BLE protocol slot: selected independently of the LoRa protocol, by the
-  // slot engine (proto_slot_select). A protocol that depends on a LoRa
-  // protocol names it in ProtoOps.needs ("lora:meshcore" for the companion),
-  // and the engine refuses it when the LoRa slot runs another one. This loads
-  // and inits the protocol module; the controller and host come up with the
-  // transport when the protocol's start() opens the GATT service in
-  // proto_slot_start() below. On a boot that unpacks the data pack
-  // (pack_unpack_ahead) the slot stays "none", as for a "none" selection,
-  // the engine logs that, and the boot restarts after the unpack.
-  proto_slot_select(ble_slot(), pack_unpack_ahead());
   // The S3's NimBLE builds: one Bluetooth controller start and stop here,
   // while the internal heap is still one large block, so the controller's
   // permanent interrupt descriptor is made now (ble_transport.cpp).
@@ -7383,42 +7437,6 @@ void setup() {
 
   delay(100);
 
-  // The protocol programs the radio through the host API and enters RX
-  // itself. A start failure leaves the protocol held, with its loop and Lua
-  // surface and the radio not receiving; the slot engine logs it and posts
-  // the bell notice (proto_slot_start).
-  SLog.printf("===== PROTO INIT: %s =====\n", proto_slot_active(lora_slot()));
-  // This board's label (board_pins.h) names the protocol's default node
-  // ("Meshpunk <label>") and its BLE model name. Forwarded BEFORE start: it
-  // sets the protocol's defaults, and a saved node name loaded by start()
-  // replaces them. Protocols without the key ignore it.
-  {
-    const LoraProtoOps* ops = lora_slot_ops();
-    if (ops->set_config) {
-      MESH_LOCK(); ops->set_config("board_label", MESHPUNK_BOARD_LABEL); MESH_UNLOCK();
-    }
-  }
-  proto_slot_start(lora_slot());
-  // Boot-time config forwards via the seam: the BLE sync backlog cap
-  // (persisted pref) and the board's radiated TX-power cap (per-board build
-  // flag — 20 tdeck / 22 heltec; a protocol elf is board-neutral and must
-  // not bake it).
-  {
-    const LoraProtoOps* ops = lora_slot_ops();
-    if (ops->set_config) {
-      char b[8];
-      snprintf(b, sizeof(b), "%u", (unsigned)ble_sync_max_per_channel);
-      MESH_LOCK(); ops->set_config("ble_sync_max", b); MESH_UNLOCK();
-      snprintf(b, sizeof(b), "%d", (int)MAX_LORA_TX_POWER);
-      MESH_LOCK(); ops->set_config("max_tx_dbm", b); MESH_UNLOCK();
-      // This board's Meshtastic HardwareModel (board_pins.h) — mtlite's
-      // NodeInfo identity; other protocols ignore the key.
-      snprintf(b, sizeof(b), "%d", (int)MESHPUNK_MT_HW_MODEL);
-      MESH_LOCK(); ops->set_config("hw_model", b); MESH_UNLOCK();
-    }
-  }
-  wear_forward_to_protocol();
-
   // Seed the clock + own-position from the last saved GPS fix until live GPS
   // syncs (or the user manually sets the time). Storage is configured above.
   // The seeded location survives sync restarts (only a new fix replaces it),
@@ -7429,7 +7447,7 @@ void setup() {
   // loop() once the clock is valid (seeded above, or after the first GPS fix).
   mstore::prune_mark_due();
 
-  log_boot_mem("after mesh begin");
+  log_boot_mem("after radio init");
 
   // LVGL tick function
   lvgl_ticker.attach_ms(5, []() {
@@ -7465,6 +7483,34 @@ void setup() {
   // after it.
   small_strip_create();
   log_boot_mem("after small-block strip");
+
+  // The LoRa protocol: selected and started here, after every other
+  // long-lived PSRAM block of setup() and before the first Lua session, so
+  // the block made for its module (proto_pool.h) borders the space the
+  // session and the ELF games use: returned at a later unload, it joins that
+  // space again. proto_slot_select resolves the saved choice (module load and
+  // checks; no other protocol is substituted for one that cannot run), the
+  // LoRa row's hooks hand the protocol the firmware's settings around its
+  // start(), and the protocol programs the radio through the host API and
+  // enters RX itself. A start failure leaves the protocol held, with its loop
+  // and Lua surface and the radio not receiving; the slot engine logs it and
+  // posts the bell notice (proto_slot_start).
+  proto_slot_select(lora_slot(), pack_unpack_ahead());
+  if (const char* pn = proto_slot_boot_notice(lora_slot())) notify_post(pn);
+  SLog.printf("===== PROTO INIT: %s =====\n", proto_slot_active(lora_slot()));
+  proto_slot_start(lora_slot());
+  // The BLE protocol slot, after the LoRa slot: a protocol that depends on a
+  // LoRa protocol names it in ProtoOps.needs ("lora:meshcore" for the
+  // companion) and is linked against that protocol's loaded module; the
+  // engine refuses it when the LoRa slot holds another one. This loads and
+  // inits the protocol module; the controller and host come up with the
+  // transport when the protocol's start() opens the GATT service in
+  // proto_slot_start() below. On a boot that unpacks the data pack
+  // (pack_unpack_ahead) both slots stay "none", the engine logs that, and
+  // the boot restarts after the unpack.
+  proto_slot_select(ble_slot(), pack_unpack_ahead());
+  if (const char* pn = proto_slot_boot_notice(ble_slot())) notify_post(pn);
+  log_boot_mem("after the LoRa protocol");
 
   SLog.println("===== LUA INIT =====");
 
@@ -8063,6 +8109,26 @@ static void standby_run() {
               (unsigned long)n_other, (unsigned long)n_skip);
 }
 
+// The card on the screen while a LoRa protocol switch runs (loop()): black,
+// covering the screen, on LVGL's top layer (the session's screens are gone
+// with the session), drawn at once; the caller deletes it. The built-in
+// font: the theme's fonts are released with the session.
+static lv_obj_t* switch_card_show() {
+  lv_obj_t* card = lv_obj_create(lv_layer_top());
+  lv_obj_remove_style_all(card);
+  lv_obj_set_size(card, LV_PCT(100), LV_PCT(100));
+  lv_obj_set_style_bg_color(card, lv_color_black(), 0);
+  lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
+  lv_obj_t* label = lv_label_create(card);
+  lv_obj_set_style_text_font(label, &lv_font_montserrat_14, 0);
+  lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_set_style_text_color(label, lv_color_white(), 0);
+  lv_label_set_text(label, "Switching LoRa protocol...");
+  lv_obj_center(label);
+  lv_refr_now(NULL);
+  return card;
+}
+
 void loop() {
   // Core 0 (UI domain) — LVGL + Lua + input. The mesh dispatcher runs on
   // Core 1 via mesh_task (see meshpunk_tasks.cpp).
@@ -8078,6 +8144,30 @@ void loop() {
     elf_host_run_pending();     // runs the module to completion (elf_host logs PSRAM)
     luaBringUp();               // recreate Lua + arena + launcher (logs [lua_arena])
     return;   // skip the rest of this tick; the fresh launcher runs next tick
+  }
+
+  // A LoRa protocol switch _proto_set accepted (proto_slot.h,
+  // proto_slot_switch_run): run with the Lua session down, as the module run
+  // above. Every open app closes with the session; the new session's
+  // launcher takes the result with _proto_switch_take(). A USB drive or link
+  // session that began after the request leaves it unrun.
+  if (proto_slot_switch_pending()) {
+    if (usbdrive_active() || mesh_task_paused) {
+      proto_slot_switch_drop("busy: USB drive or link session");
+      return;
+    }
+    mstore::wear_flush_all();
+    luaTearDown();
+    lv_obj_t* card = switch_card_show();
+    const uint32_t t0 = millis();
+    if (proto_slot_switch_run()) {
+      firmware_prefs_save();
+      SLog.printf("[PROTO] lora slot: saved choice '%s'\n", proto_slot_saved(lora_slot()));
+    }
+    SLog.printf("[PROTO] switch took %u ms with the session down\n", (unsigned)(millis() - t0));
+    lv_obj_delete(card);
+    luaBringUp();
+    return;
   }
 
   // Power menu actions, deferred here from their Lua bindings so they run on

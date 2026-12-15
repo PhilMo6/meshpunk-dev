@@ -68,6 +68,7 @@ end
 
 -- ── State ──────────────────────────────────────────────────────────────────
 M.current = nil       -- name of the running app, nil = launcher
+M.current_rec = nil   -- registry record of the running app, nil = launcher
 M._screen = nil       -- root object of the current screen owner (app or launcher page)
 M._timers = new_timer_set()   -- timers registered since the last set_root
 M._busy = false       -- re-entrancy guard for launch / go_home
@@ -75,14 +76,23 @@ M._sound_mark = nil   -- _sound_mark() watermark: sound ids owned by the current
 M._background = {}    -- key -> background contract record (see register_background)
 M._bg_listener = nil  -- launcher callback(rec, status): a record's status changed
 
-function M.set_current(name)
+function M.set_current(name, rec)
     M.current = name
+    M.current_rec = rec
     print("[apps] current: " .. name)
 end
 
 function M.clear_current()
     if M.current then print("[apps] cleared: " .. M.current) end
     M.current = nil
+    M.current_rec = nil
+end
+
+-- The running app's registry key (what M.get and M.launch take in a later
+-- session): its catalog id, else its folder name. nil at the launcher.
+function M.current_key()
+    local rec = M.current_rec
+    return rec and (rec.id or rec.name) or nil
 end
 
 -- ── Registry ────────────────────────────────────────────────────────────────
@@ -681,7 +691,7 @@ function M.launch(name_or_record)
     local sound_mark = _sound_mark and _sound_mark() or nil
 
     local function finish_ok()
-        M.set_current(rec.name)
+        M.set_current(rec.name, rec)
         M._bg_listener = nil   -- the launcher page (and its row labels) is gone
         if prev_on_close then pcall(prev_on_close) end
         destroy(prev_screen, prev_timers)   -- target already _nav_setup'd; no _nav_clear here
@@ -760,8 +770,9 @@ end
 --   if apps.proto_gate("meshcore") then return end
 -- Wrong protocol -> builds a full-screen notice and returns true (the app's
 -- chunk must return without building anything). Right protocol -> returns
--- false with no UI touched. The active protocol is fixed per boot (firmware
--- lora_protocol pref).
+-- false with no UI touched. The running protocol changes only with the Lua
+-- session down (a LoRa switch ends every app), so a check at the app's start
+-- holds for its whole run.
 function M.proto_gate(required)
     local active = require("lib/protopick").active("lora")
     if active == required then return false end
@@ -780,7 +791,7 @@ function M.proto_gate(required)
     box:Label { text = "Running now: " .. active, w = lvgl.PCT(100) }
     -- Width-constrained labels wrap by default (luavgl sets LONG_WRAP).
     box:Label {
-        text = "This app talks to the '" .. required .. "' LoRa protocol, which is not running. Switch protocols in Settings > Lora (takes a reboot).",
+        text = "This app talks to the '" .. required .. "' LoRa protocol, which is not running. Switch protocols in Settings > Lora.",
         w = lvgl.PCT(100),
     }
     local close_btn = box:Button { w = lvgl.PCT(100), h = 32 }

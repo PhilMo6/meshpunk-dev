@@ -6,19 +6,26 @@
       protopick.active("lora")   -- the id the slot holds; "none" without the slot
       local sec = protopick.section(content, "lora", opts)
       sec.refresh()              -- re-reads the slot and re-tags the rows
+      protopick.last_switch()    -- the result of the LoRa switch that ended
+                                 -- the last session, once; nil when none
 
   section() draws into `parent` (a flex-wrap container whose nav scope is
   already set): a heading, a status line, one button row per installed
   protocol and an off row. A row's text wraps and the row is as high as its
   text. A row is tagged "[running]" when the slot runs its protocol (never
-  the off row), else "[next boot]" when it is the saved choice of a slot
-  that is not live and holds another protocol now, else "[selected]" when it
-  is the saved choice. A tap calls _proto_set(name, id), which saves the
-  choice; the status line then shows the refusal reason (with "<label> off"
-  when the refusal left a live slot without a protocol), or
-  opts.on_changed(id)'s text when given, or "Reboot to apply" for a slot that
-  is not live, or what the slot holds now for a live slot ("<label>: <the
-  row's text>" / "<label> off").
+  the off row), else "[selected]" when it is the saved choice. A tap calls
+  _proto_set(name, id, true, <the running app's registry key>), which saves
+  the choice; the status line then shows the refusal reason (with "<label>
+  off" when the refusal left the slot without a protocol), or
+  opts.on_changed(id)'s text when given, or "Switching to <the row's text>"
+  for the LoRa slot (its switch runs with the Lua session down, at the next
+  pass of the firmware's loop: this session ends there, and the next one
+  opens the app again, see take_switch), or what the slot holds now
+  ("<label>: <the row's text>" / "<label> off").
+
+  take_switch() is main.lua's: it takes the firmware's result of that switch
+  (_proto_switch_take) and returns it, keeping it for last_switch(). The
+  result: { slot, id, ok, reason, app } (proto_slot.h ProtoSwitchResult).
 
   opts (all optional):
     title       heading text; "-- <label> protocol --"
@@ -45,6 +52,19 @@ function M.active(name)
     local rec = M.slot(name)
     if rec then return rec.active end
     return "none"
+end
+
+local last = nil   -- what take_switch took, until last_switch() hands it out
+
+function M.take_switch()
+    last = _proto_switch_take()
+    return last
+end
+
+function M.last_switch()
+    local r = last
+    last = nil
+    return r
 end
 
 function M.section(parent, name, opts)
@@ -85,7 +105,7 @@ function M.section(parent, name, opts)
             if row.id ~= "none" and row.id == r.active and r.running then
                 tag = "  [running]"
             elseif row.id == r.saved then
-                tag = (not r.live and r.saved ~= r.active) and "  [next boot]" or "  [selected]"
+                tag = "  [selected]"
             end
             row.lbl.text = row.disp .. tag
         end
@@ -96,18 +116,18 @@ function M.section(parent, name, opts)
         local lbl = btn:Label { w = lvgl.PCT(100) }
         rows[#rows + 1] = { id = id, lbl = lbl, disp = disp }
         btn:onClicked(function()
-            local ok, reason = _proto_set(name, id)
+            local ok, reason = _proto_set(name, id, true, require("lib/apps").current_key())
             if not ok then
-                -- A live switch stops the protocol it replaces first: a
-                -- refusal found after that leaves the radio off.
+                -- A switch stops the protocol it replaces first: a refusal
+                -- found after that leaves the radio off.
                 local now = M.slot(name)
-                local off = now and now.live and now.active == "none"
+                local off = now and now.active == "none"
                 status.text = ((id == "none") and id or disp) .. " refused: " .. (reason or "?")
                     .. (off and (" - " .. label .. " off") or "")
             elseif opts.on_changed then
                 status.text = opts.on_changed(id) or ""
-            elseif not M.slot(name).live then
-                status.text = "Reboot to apply"
+            elseif reason == "switching" then
+                status.text = "Switching to " .. disp
             else
                 local now = M.slot(name).active
                 status.text = (now == "none") and (label .. " off")

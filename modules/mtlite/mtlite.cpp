@@ -1219,7 +1219,7 @@ static void on_rx(const uint8_t* raw, int len, float rssi, float snr) {
 
 static bool mt_init(const void* host_raw, const char* proto_dir) {
     const LoraHostApi* host = (const LoraHostApi*)host_raw;
-    if (!host || host->host.abi < 4) return false;
+    if (!host || host->host.abi < LORA_PROTO_ABI_VERSION) return false;
     H = host;
     strncpy(s_dir, proto_dir ? proto_dir : "", sizeof(s_dir) - 1);
     s_dir[sizeof(s_dir) - 1] = 0;
@@ -1822,6 +1822,10 @@ static void mt_lua_open(void* L_raw) {
     lua_setglobal(L, "_store_summaries");
     H->host.log("lua bindings registered (_mtlite_dm_status, _store_summaries)");
 }
+
+// The heap this protocol allocates through host.mem_alloc, in KB
+// (lora_proto_abi.h): none, its state is static.
+extern "C" const uint32_t proto_heap_kb = 0;
 
 extern "C" const LoraProtoOps loraproto_ops = {
     {

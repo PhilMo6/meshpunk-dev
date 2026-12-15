@@ -197,12 +197,16 @@ static const ProtoSlotDesc s_cc1101_desc = {
     &s_cc1101_host,             // host_api
     nullptr,                    // builtins
     "none",                     // default_id
-    true,                       // live
+    true,                       // standby_stops
     kbd_cc1101_present,         // present
     cc_selected,                // selected
     false,                      // runs_unstarted
     false,                      // unlocked_startstop
     cc_off,                     // stopped
+    false,                      // own_block
+    nullptr,                    // before_start
+    nullptr,                    // after_start
+    false,                      // lua_down
 };
 
 static const ProtoSlotDesc s_nrf24_desc = {
@@ -221,12 +225,16 @@ static const ProtoSlotDesc s_nrf24_desc = {
     &s_nrf24_host,              // host_api
     nullptr,                    // builtins
     "none",                     // default_id
-    true,                       // live
+    true,                       // standby_stops
     kbd_nrf24_present,          // present
     nrf_selected,               // selected
     false,                      // runs_unstarted
     false,                      // unlocked_startstop
     kbd_nrf24_sleep,            // stopped
+    false,                      // own_block
+    nullptr,                    // before_start
+    nullptr,                    // after_start
+    false,                      // lua_down
 };
 
 static const ProtoSlotDesc s_nfc_desc = {
@@ -245,12 +253,16 @@ static const ProtoSlotDesc s_nfc_desc = {
     &s_nfc_host,                // host_api
     nullptr,                    // builtins
     "none",                     // default_id
-    true,                       // live
+    true,                       // standby_stops
     kbd_nfc_present,            // present
     nfc_selected,               // selected
     false,                      // runs_unstarted
     false,                      // unlocked_startstop
     kbd_nfc_sleep,              // stopped
+    false,                      // own_block
+    nullptr,                    // before_start
+    nullptr,                    // after_start
+    false,                      // lua_down
 };
 
 void kbd_slots_register(void) {

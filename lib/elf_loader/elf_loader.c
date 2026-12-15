@@ -627,6 +627,52 @@ uint32_t elf_image_size(const void* data, size_t size) {
     return image_block_size(hi - lo);
 }
 
+bool elf_image_symbol(const void* data, size_t size, const char* name,
+                      void* out, size_t n) {
+    const uint8_t* raw = (const uint8_t*)data;
+    if (size < sizeof(Elf32_Ehdr)) return false;
+    const Elf32_Ehdr* ehdr = (const Elf32_Ehdr*)data;
+    if (memcmp(ehdr->e_ident, ELFMAG, 4) != 0) return false;
+    if ((uint64_t)ehdr->e_phoff +
+        (uint64_t)ehdr->e_phnum * sizeof(Elf32_Phdr) > size) return false;
+    if ((uint64_t)ehdr->e_shoff +
+        (uint64_t)ehdr->e_shnum * sizeof(Elf32_Shdr) > size) return false;
+    const Elf32_Phdr* phdr = (const Elf32_Phdr*)(raw + ehdr->e_phoff);
+    const Elf32_Shdr* shdr = (const Elf32_Shdr*)(raw + ehdr->e_shoff);
+
+    for (int i = 0; i < ehdr->e_shnum; i++) {
+        if (shdr[i].sh_type != SHT_DYNSYM) continue;
+        if (shdr[i].sh_link >= ehdr->e_shnum) return false;
+        const Elf32_Shdr* str = &shdr[shdr[i].sh_link];
+        if ((uint64_t)shdr[i].sh_offset + shdr[i].sh_size > size ||
+            (uint64_t)str->sh_offset + str->sh_size > size) return false;
+        const Elf32_Sym* sym = (const Elf32_Sym*)(raw + shdr[i].sh_offset);
+        const char* strtab = (const char*)(raw + str->sh_offset);
+        size_t count = shdr[i].sh_size / sizeof(Elf32_Sym);
+        size_t name_len = strlen(name);
+        for (size_t k = 0; k < count; k++) {
+            if (sym[k].st_shndx == 0) continue;                 // undefined
+            if (sym[k].st_name >= str->sh_size) continue;
+            if ((uint64_t)sym[k].st_name + name_len + 1 > str->sh_size) continue;
+            if (memcmp(strtab + sym[k].st_name, name, name_len + 1) != 0) continue;
+            // The symbol's address is a segment address: the file holds its
+            // bytes when a PT_LOAD entry's file part covers all of them.
+            for (int p = 0; p < ehdr->e_phnum; p++) {
+                if (phdr[p].p_type != PT_LOAD) continue;
+                if (sym[k].st_value < phdr[p].p_vaddr) continue;
+                uint64_t off_in = (uint64_t)sym[k].st_value - phdr[p].p_vaddr;
+                if (off_in + n > phdr[p].p_filesz) continue;
+                uint64_t file_off = (uint64_t)phdr[p].p_offset + off_in;
+                if (file_off + n > size) return false;
+                memcpy(out, raw + file_off, n);
+                return true;
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
 void* elf_image_alloc(size_t size) {
     return elf_alloc(size, true);
 }

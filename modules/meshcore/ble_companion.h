@@ -81,6 +81,7 @@ class PunkMesh;
 #define CMD_SEND_CHANNEL_DATA         62
 #define CMD_SET_DEFAULT_FLOOD_SCOPE   63
 #define CMD_GET_DEFAULT_FLOOD_SCOPE   64
+#define CMD_SEND_RAW_PACKET           65
 #define CMD_GENERATE_IDENTITY         70
 
 // ── Response codes (device → app) ─────────���──────────────────────

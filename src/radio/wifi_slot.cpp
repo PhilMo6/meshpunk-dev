@@ -185,12 +185,16 @@ static const ProtoSlotDesc s_desc = {
     &s_host_api,                // host_api
     s_builtins,                 // builtins
     "station",                  // default_id
-    true,                       // live
+    true,                       // standby_stops
     nullptr,                    // present
     nullptr,                    // selected
     false,                      // runs_unstarted
     true,                       // unlocked_startstop
     nullptr,                    // stopped
+    false,                      // own_block
+    nullptr,                    // before_start
+    nullptr,                    // after_start
+    false,                      // lua_down
 };
 
 ProtoSlot* wifi_slot_register(void) {

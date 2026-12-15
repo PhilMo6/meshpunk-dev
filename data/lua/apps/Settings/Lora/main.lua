@@ -1,11 +1,15 @@
 -- Settings/Lora — choose which LoRa protocol runs the radio.
 -- Protocols are installable packages (MeshCore ships preinstalled; others
 -- come from the App Library's Protocols category) living in
--- L:/meshpunk/lora_protos/<id>/ and loaded at boot; "none" boots with the
--- LoRa chip parked (no protocol at all). The choice is the firmware
--- lora_protocol pref; switching takes effect on reboot. The selection is
--- honored unconditionally every boot; a missing or invalid package boots
--- with the radio off and a bell notice saying so.
+-- <drive>:/meshpunk/lora_protos/<id>/; "none" runs with the LoRa chip parked
+-- (no protocol at all). The choice is the firmware lora_protocol pref. A tap
+-- switches at once, with the Lua session down: open apps close and music
+-- stops (as for a game), a card shows while it runs, and this page opens
+-- again with the result (lib/protopick last_switch). A choice that cannot
+-- run leaves the radio off with a bell notice and is not saved; at a start
+-- the saved choice runs, or the radio stays off with a bell notice.
+-- Needs firmware whose LoRa slot switches without a restart (LoRa ABI 5:
+-- the catalog entry's requires).
 local lvgl  = require("lvgl")
 local apps  = require("lib/apps")
 local nav   = require("lib/nav")
@@ -30,43 +34,38 @@ local back_btn = content:Button { w = 50, h = 22 }
 back_btn:Label { text = "Home", align = lvgl.ALIGN.CENTER }
 
 local lora_rec = protopick.slot("lora")
-local active, requested = lora_rec.active, lora_rec.saved
-local status = content:Label { text = "", w = lvgl.PCT(100), h = 16 }
 
-content:Label { text = "Running now: " .. active, w = lvgl.PCT(100), h = 16 }
-
--- Reboot button, shown only while the saved choice differs from what runs.
-local reboot_btn = content:Button { w = lvgl.PCT(60), h = 30 }
-reboot_btn:Label { text = "Reboot to apply", align = lvgl.ALIGN.CENTER }
-reboot_btn:onClicked(function()
-    _system_reboot()
-end)
-local function refresh_reboot()
-    if requested ~= active then
-        reboot_btn:clear_flag(lvgl.FLAG.HIDDEN)
-    else
-        reboot_btn:add_flag(lvgl.FLAG.HIDDEN)
-    end
+-- The switch that ended the last session, when this page asked for it.
+local result = ""
+local sw = protopick.last_switch()
+if sw and sw.slot == "lora" then
+    result = sw.ok and ("Switched to " .. sw.id)
+        or (sw.id .. " not running: " .. sw.reason .. " - radio off")
 end
-refresh_reboot()
+local status = content:Label { text = result, w = lvgl.PCT(100) }
 
--- One row per installed protocol package, then the off row: boot with the
--- LoRa chip parked (everything except radio traffic works; protocol apps
--- show their protocol notice). Selecting persists the choice; the radio
--- switches on the next boot.
+content:Label { text = "Running now: " .. lora_rec.active, w = lvgl.PCT(100), h = 16 }
+
+-- One row per installed protocol package, then the off row: the LoRa chip
+-- parked (everything except radio traffic works; protocol apps show their
+-- protocol notice). A tap saves the choice and switches.
 protopick.section(content, "lora", {
-    title = "-- Boot protocol --",
+    title = "-- Protocol --",
     off_label = "none (no radio)",
     status = status,
-    on_changed = function()
-        requested = protopick.slot("lora").saved
-        refresh_reboot()
-        if requested == active then
-            return "Already running " .. requested
-        end
-        return requested .. " will run after reboot"
-    end,
 })
+
+-- What a switch takes down with it: the session, and a protocol of another
+-- slot that needs the running one (the phone link needs MeshCore).
+local notes = "A switch closes open apps and stops music, as a game does, and takes a few seconds: packets that arrive meanwhile are lost, and a message still waiting for its delivery report gets none."
+for _, s in ipairs(_proto_slots()) do
+    local dep = s.needs and s.needs:match("^lora:([%w_]+)")
+    if dep and s.running then
+        notes = notes .. " " .. s.label .. " runs " .. s.active .. ", which needs " .. dep
+            .. ": it stops when LoRa leaves " .. dep .. " and starts again when " .. dep .. " runs."
+    end
+end
+content:Label { text = notes, w = lvgl.PCT(100) }
 
 -- ── Antenna (boards with a switch: _device_caps().antenna_switch) ───────────
 -- T-Display P4: the internal antenna or the MMCX connector. Switching to the
@@ -131,7 +130,7 @@ if caps.antenna_switch and _radio_antenna then
 end
 
 content:Label {
-    text = "Protocols install from the App Library (Protocols). Your selection is honored on every boot; a selected protocol that is not installed boots with the radio off. Bluetooth is a separate slot - see Settings > Ble.",
+    text = "Protocols install from the App Library (Protocols). Your selection runs at every start; a selected protocol that cannot run leaves the radio off and says so in the notifications. Bluetooth is a separate slot - see Settings > Ble.",
     w = lvgl.PCT(100),
 }
 

@@ -258,6 +258,17 @@ uint32_t radio_hal_poll_irq() {
   return flags;
 }
 
+void radio_hal_clear_irq(uint32_t flags) {
+  if (!s_chip) return;
+  flags &= RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED | RADIOLIB_SX126X_IRQ_HEADER_VALID |
+           RADIOLIB_SX126X_IRQ_HEADER_ERR;
+  if (!flags) return;
+  SPI_LOCK();
+  int16_t s = s_chip->clearIrq(flags);
+  SPI_UNLOCK();
+  if (s != RADIOLIB_ERR_NONE) SLog.printf("[RADIO] clearIrq(0x%04X) = %d FAILED\n", (unsigned)flags, (int)s);
+}
+
 int radio_hal_read_packet(uint8_t* buf, int max_len) {
   if (!s_chip || !buf || max_len <= 0) return -1;
   uint32_t t0 = millis();

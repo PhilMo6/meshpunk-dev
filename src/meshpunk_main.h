@@ -59,6 +59,11 @@ uint8_t firmware_kbd_brightness();
 bool    firmware_kbd_timed_out();
 // The board's battery reading in millivolts (LoraHostApi batt_mv).
 uint16_t firmware_batt_mv();
+// The firmware's settings told to the LoRa protocol through its set_config,
+// before and after each of its start() calls (the LoRa row's hooks,
+// lora_slot.cpp).
+void lora_forward_before_start(void);
+void lora_forward_after_start(void);
 
 // ── Lua memory counters (written on Core 0, read on Core 1 for the [HEAP] line) ──
 // Lua allocations that missed the arena, cumulative since boot.

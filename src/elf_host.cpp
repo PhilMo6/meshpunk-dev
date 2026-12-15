@@ -1140,6 +1140,11 @@ void elf_usb_driver_unload(void* mod) {
 // resolve against this table; the module build.ps1 UND audit is what grows
 // it (e.g. mbedtls entry points for the vendor crypto).
 
+// The bytes of FreeRTOS's queue control block: what a module allocates for
+// the fourth argument of xQueueGenericCreateStatic (a module is built without
+// the FreeRTOS headers).
+extern "C" uint32_t proto_queue_ctrl_bytes(void) { return (uint32_t)sizeof(StaticQueue_t); }
+
 // src/radio/proto_crypto.cpp — the meshtastic-lite crypto seam.
 extern "C" {
 void mesh_aes_block_encrypt(const uint8_t*, int, const uint8_t*, uint8_t*);
@@ -1302,6 +1307,14 @@ static const elf_symbol_t proto_exports[] = {
     // pvPortMalloc() takes internal RAM only (freertos/heap_idf.c), so a
     // queue whose storage belongs in PSRAM is made with caps.
     { "xQueueCreateWithCaps", (void*)xQueueCreateWithCaps },
+    // A queue whose storage and control block the module supplies, from its
+    // host API's mem_alloc, so the queue lies in the module's own memory;
+    // proto_queue_ctrl_bytes is the size of the control block
+    // xQueueGenericCreateStatic writes (StaticQueue_t). vQueueDelete: what a
+    // protocol's stop() calls for it.
+    { "xQueueGenericCreateStatic", (void*)xQueueGenericCreateStatic },
+    { "vQueueDelete",              (void*)vQueueDelete },
+    { "proto_queue_ctrl_bytes",    (void*)proto_queue_ctrl_bytes },
     { "emoji_compose",      (void*)emoji_compose },
     { "emoji_decompose",    (void*)emoji_decompose },
     // mstore + capture + text utils, exported by MANGLED name (both sides
@@ -1376,8 +1389,15 @@ static const elf_symbol_t proto_exports[] = {
     ELF_SYMBOL_END
 };
 
-static void* proto_seg_alloc(size_t size, void*) { return proto_pool_alloc(size); }
-static void  proto_seg_free(void* p, void*)      { proto_pool_free(p); }
+// A protocol module's segments: the shared pool, or the LoRa block for the
+// LoRa slot's module (ctx = &s_lora_seg).
+static char s_lora_seg;
+static void* proto_seg_alloc(size_t size, void* ctx) {
+    return ctx ? proto_lora_alloc(size) : proto_pool_alloc(size);
+}
+static void  proto_seg_free(void* p, void* ctx) {
+    if (ctx) proto_lora_free(p); else proto_pool_free(p);
+}
 
 // ── Loading a protocol module of any slot ───────────────────────────────────
 // Segments in the protocol pool, imports from proto_exports[]. A protocol
@@ -1416,20 +1436,49 @@ static void* proto_load_import(const char* name, elf_module_t* loading, void* ct
 
 void* elf_proto_load(const char* path, const char* export_sym,
                      elf_proto_resolve_fn resolve, void* ctx,
-                     const char* tag, const void** out_ops) {
+                     const char* tag, bool own_block, uint32_t* file_abi,
+                     const void** out_ops) {
     *out_ops = NULL;
+    if (file_abi) *file_abi = 0;
     uint32_t size = 0;
     void* buf = meshpunk_read_all(path, &size);
     if (!buf) { SLog.printf("[%s] read failed: %s\n", tag, path); return NULL; }
 
+    // The table's first word is its abi (proto_abi.h), a constant the file
+    // holds as it is.
+    if (file_abi) {
+        uint32_t abi = 0;
+        if (elf_image_symbol(buf, size, export_sym, &abi, sizeof(abi))) *file_abi = abi;
+    }
+
+    if (own_block) {
+        // The block holds the module's image and the heap its package
+        // declares; both are read from the file before anything is loaded.
+        uint32_t heap_kb = 0;
+        const uint32_t image = elf_image_size(buf, size);
+        if (!image || !elf_image_symbol(buf, size, "proto_heap_kb", &heap_kb, sizeof(heap_kb))) {
+            SLog.printf("[%s] %s: %s\n", tag, path,
+                        image ? "no proto_heap_kb export" : "not a loadable module");
+            heap_caps_free(buf);
+            return NULL;
+        }
+        if (!proto_lora_block_create((size_t)image + (size_t)heap_kb * 1024)) {
+            heap_caps_free(buf);
+            return NULL;
+        }
+    }
+
     ProtoLoad pl = { export_sym, resolve, ctx, nullptr, false };
     elf_module_t* mod = elf_load_ex(buf, size, proto_exports,
-                                    proto_seg_alloc, proto_seg_free, NULL,
+                                    proto_seg_alloc, proto_seg_free,
+                                    own_block ? &s_lora_seg : NULL,
                                     proto_load_import, &pl);
     heap_caps_free(buf);
+    const unsigned pool_free = (unsigned)(own_block ? proto_lora_free_bytes()
+                                                    : proto_pool_free_bytes());
     if (!mod) {
-        SLog.printf("[%s] elf load failed (%s) — pool free %uB\n",
-                    tag, path, (unsigned)proto_pool_free_bytes());
+        SLog.printf("[%s] elf load failed (%s) — pool free %uB\n", tag, path, pool_free);
+        if (own_block) proto_lora_block_destroy();
         return NULL;
     }
 
@@ -1437,6 +1486,7 @@ void* elf_proto_load(const char* path, const char* export_sym,
     if (!ops) {
         SLog.printf("[%s] no %s export: %s\n", tag, export_sym, path);
         elf_unload(mod);
+        if (own_block) proto_lora_block_destroy();
         return NULL;
     }
 
@@ -1448,15 +1498,21 @@ void* elf_proto_load(const char* path, const char* export_sym,
     uint32_t ts = 0, te = 0;
     elf_text_range(mod, &ts, &te);
     SLog.printf("[%s] loaded %s text %08X-%08X pool %uB free\n",
-                tag, path, (unsigned)ts, (unsigned)te, (unsigned)proto_pool_free_bytes());
+                tag, path, (unsigned)ts, (unsigned)te,
+                (unsigned)(own_block ? proto_lora_free_bytes() : proto_pool_free_bytes()));
     *out_ops = ops;
     return mod;
 }
 
-void elf_proto_unload(void* mod, const char* tag) {
+void elf_proto_unload(void* mod, const char* tag, bool own_block) {
     if (!mod) return;
     elf_unload((elf_module_t*)mod);
-    SLog.printf("[%s] unloaded (pool %uB free)\n", tag, (unsigned)proto_pool_free_bytes());
+    if (own_block) {
+        SLog.printf("[%s] unloaded\n", tag);
+        proto_lora_block_destroy();
+    } else {
+        SLog.printf("[%s] unloaded (pool %uB free)\n", tag, (unsigned)proto_pool_free_bytes());
+    }
 }
 
 const void* elf_proto_lookup(void* mod, const char* name) {
@@ -3679,7 +3735,8 @@ void elf_host_register_lua(lua_State* L) {
     // saved choice unchanged, and comes back when the next module run is
     // over; returns whether it was running. off = it comes back now (a launch
     // that did not happen); returns whether it runs. proto_slot_launch_pause
-    // does both and holds the come-back mark. An unknown slot name: false.
+    // does both and holds the come-back mark. An unknown slot name, and on
+    // for the LoRa slot (its protocol stops only at a switch): false.
     lua_register(L, "_proto_launch_pause", [](lua_State* L) -> int {
         ProtoSlot* ps = proto_slot_find(luaL_checkstring(L, 1));
         lua_pushboolean(L, ps ? proto_slot_launch_pause(ps, lua_toboolean(L, 2) != 0) : false);

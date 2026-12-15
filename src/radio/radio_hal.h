@@ -78,6 +78,11 @@ bool     radio_hal_in_recv();
 // carries TX_DONE, RX_DONE and HEADER_VALID, so the other flags (CRC_ERR,
 // HEADER_ERR, TIMEOUT) show only beside one of those.
 uint32_t radio_hal_poll_irq();
+// Clears the receive flags PREAMBLE_DETECTED, HEADER_VALID and HEADER_ERR
+// among `flags` (the positions radio_hal_poll_irq() reports); every other
+// bit is ignored, so a pending TX_DONE or RX_DONE is never lost. The chip
+// keeps receiving.
+void     radio_hal_clear_irq(uint32_t flags);
 int      radio_hal_read_packet(uint8_t* buf, int max_len); // after RX_DONE; re-arms RX; -1 on error
 bool     radio_hal_start_send(const uint8_t* buf, int len);
 void     radio_hal_send_finished();                       // after TX_DONE: finishTransmit + re-enter RX

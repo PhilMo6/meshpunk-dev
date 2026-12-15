@@ -103,6 +103,7 @@ public:
     return r->startReceive(RADIOLIB_SX126X_RX_TIMEOUT_INF, RADIOLIB_IRQ_RX_DEFAULT_FLAGS, dio1, 0);
   }
   uint32_t irqFlags() override                         { return r->getIrqFlags(); }
+  int16_t  clearIrq(uint32_t flags) override           { return r->clearIrqFlags(flags); }
   // DIO1, as main.cpp's Module was given it (PIN_LORA_DIO1); RADIOLIB_NC
   // on the T-Display P4's SX1262 SKU, whose DIO1 is an expander input.
   // getMod() is below RadioLib's public API (RADIOLIB_GODMODE, lib/RadioLib

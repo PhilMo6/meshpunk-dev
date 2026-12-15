@@ -326,6 +326,10 @@ static void sp_lua_open(void* L) {
     H->host.lua_bind(L, "_spec_lora_stop", sp_stop);
 }
 
+// The heap this protocol allocates through host.mem_alloc, in KB
+// (lora_proto_abi.h): none, its state is static.
+extern "C" const uint32_t proto_heap_kb = 0;
+
 extern "C" const LoraProtoOps loraproto_ops = {
     {
         LORA_PROTO_ABI_VERSION,
