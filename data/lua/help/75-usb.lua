@@ -147,7 +147,7 @@ end
 body = body .. [[
 
 BLUETOOTH KEYBOARDS, MICE AND GAMEPADS
-Bluetooth LE ones work without a cable: get Bluetooth Input from the App Library (Protocols), switch Bluetooth to it in Settings > Ble, and pair the device in Tools > Bluetooth Devices. While it runs the MeshCore phone link is off - only one Bluetooth protocol runs at a time. Map a Bluetooth gamepad in the Gamepad app; remove a paired device in Settings > Ble.]] .. (p4 and " This device holds 3 at once." or " This device holds 4 at once.") .. [[
+Bluetooth LE ones work without a cable: get Bluetooth Input from the App Library (Protocols), switch Bluetooth to it in Settings > Ble, and pair the device in Tools > Bluetooth Devices. While it runs the MeshCore phone link is off - only one Bluetooth protocol runs at a time. Map a Bluetooth gamepad in the Gamepad app; remove a paired device in Bluetooth Devices or in Settings > Ble.]] .. (p4 and " This device holds 3 at once." or " This device holds 4 at once.") .. [[
 
 
 NOT THE SAME AS USB DRIVE
