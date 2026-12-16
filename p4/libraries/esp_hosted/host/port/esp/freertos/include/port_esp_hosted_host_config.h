@@ -284,6 +284,14 @@ enum {
     #define H_SDIO_HOST_RX_MODE H_SDIO_OPTIMIZATION_RX_NONE
   #endif
 
+  /* MESHPUNK: the most packets the co-processor holds queued for the host.
+   * In streaming mode one read takes everything queued, so each of the two
+   * receive buffers (sdio_drv.c, bus_init_internal) holds this many full
+   * packets. The C6 image in p4/c6_fw/ (esp-hosted 2.12.3) reports a send
+   * queue of 20 in its INIT event (ESP_PRIV_TX_Q_SIZE); transport_drv.c
+   * logs an error when a co-processor reports more. */
+  #define H_SDIO_RX_STREAM_SLAVE_TX_Q                  20
+
   // Pad transfer len for host operation
   #define H_SDIO_TX_LEN_TO_TRANSFER(x) ((x + 3) & (~3))
   #define H_SDIO_RX_LEN_TO_TRANSFER(x) ((x + 3) & (~3))

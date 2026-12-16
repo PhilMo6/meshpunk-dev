@@ -227,6 +227,16 @@ static double_buf_t double_buf = {
 	.read_index = -1,
 };
 
+#if H_SDIO_HOST_RX_MODE == H_SDIO_HOST_STREAMING_MODE
+/* MESHPUNK: the size of each streaming receive buffer, allocated once in
+ * bus_init_internal(): the most one read carries, H_SDIO_RX_STREAM_SLAVE_TX_Q
+ * full packets. A multiple of ESP_BLOCK_SIZE, so a read padded to whole
+ * blocks fits it. */
+#define H_SDIO_RX_STREAM_BUF_SIZE (H_SDIO_RX_STREAM_SLAVE_TX_Q * MAX_SDIO_BUFFER_SIZE)
+_Static_assert(H_SDIO_RX_STREAM_BUF_SIZE % ESP_BLOCK_SIZE == 0,
+		"the stream receive buffer must be a whole number of SDIO blocks");
+#endif
+
 // sem to trigger sdio_data_to_rx_buf_task()
 static semaphore_handle_t sem_double_buf_xfer_data;
 
@@ -970,6 +980,11 @@ static uint8_t * sdio_rx_get_buffer(uint32_t len)
 	uint8_t ** buf = &double_buf.buffer[index].buf;
 
 	if (len > double_buf.buffer[index].buf_size) {
+		/* MESHPUNK: bus_init_internal() allocates both buffers at the most
+		 * one read carries; a longer read means the co-processor queued more
+		 * than H_SDIO_RX_STREAM_SLAVE_TX_Q full packets. */
+		ESP_LOGE(TAG, "stream read of %lu B is longer than the %lu B receive buffer; the buffer is replaced by a larger one",
+				(unsigned long)len, (unsigned long)double_buf.buffer[index].buf_size);
 		/* Allocate the larger buffer BEFORE freeing the old one. On a transient
 		 * heap shortage we degrade gracefully — keep the old buffer, leave the
 		 * slot consistent, and return NULL so the caller drops this read (the
@@ -1534,6 +1549,24 @@ void *bus_init_internal(void)
 	memset(&double_buf, 0, sizeof(double_buf_t));
 	double_buf.read_index = -1; // indicates we are not reading anything
 	double_buf.write_index = 0; // we will write into the first buffer
+
+#if H_SDIO_HOST_RX_MODE == H_SDIO_HOST_STREAMING_MODE
+	/* MESHPUNK: both streaming receive buffers at their full size, here,
+	 * before the read thread starts. Upstream allocates each one on demand
+	 * and replaces it with a larger one whenever a longer read comes: each
+	 * replacement is a new PSRAM block wherever a free block fits at that
+	 * moment, and the blocks allocated after it land elsewhere. Allocated
+	 * here they lie where the bus start puts them and stay there. */
+	for (int i = 0; i < 2; i++) {
+		double_buf.buffer[i].buf = (uint8_t *)g_h.funcs->_h_malloc_align(
+				H_SDIO_RX_STREAM_BUF_SIZE, HOSTED_MEM_ALIGNMENT_64);
+		assert(double_buf.buffer[i].buf);
+		double_buf.buffer[i].buf_size = H_SDIO_RX_STREAM_BUF_SIZE;
+	}
+	ESP_LOGI(TAG, "stream receive buffers: 2 x %u B at %p and %p",
+			(unsigned)H_SDIO_RX_STREAM_BUF_SIZE,
+			double_buf.buffer[0].buf, double_buf.buffer[1].buf);
+#endif
 
 	sem_double_buf_xfer_data = g_h.funcs->_h_create_semaphore(1);
 	assert(sem_double_buf_xfer_data);

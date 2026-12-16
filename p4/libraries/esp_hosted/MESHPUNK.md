@@ -67,4 +67,42 @@ before they copy it into the block. Upstream leaves that length to
 `esp_hosted_tx()`, which the two functions call after the copy and which
 refuses it the same way.
 
+## MESHPUNK patch: the streaming receive buffers, allocated once
+
+In SDIO streaming mode (`CONFIG_ESP_HOSTED_SDIO_OPTIMIZATION_RX_STREAMING_MODE`,
+the P4's setting) one read takes everything the co-processor has queued
+for the host, and the driver reads it into one of two receive buffers,
+used in turn (`double_buf`).
+
+Upstream allocates each buffer on the first read. In `sdio_rx_get_buffer()`
+it replaces a buffer with a larger one whenever a longer read comes: the
+read's length rounded up to whole 512-byte blocks, in PSRAM with
+`CONFIG_ESP_HOSTED_MEMPOOL_PREFER_SPIRAM`. Each replacement is a new
+block, placed wherever a free block fits at that moment. On the P4 these
+blocks landed in the free space between the LoRa protocol blocks, and the
+next LoRa block landed elsewhere: once 241,668 B higher, which took 512 KB
+off the largest free PSRAM block while MeshCore ran
+(`dev_docs/measurements/2026-12-15_p4_esp_hosted_rx_buffer_growth.md`).
+
+- `host/port/esp/freertos/include/port_esp_hosted_host_config.h`:
+  `H_SDIO_RX_STREAM_SLAVE_TX_Q`, the most packets the co-processor holds
+  queued for the host. The C6 image in `p4/c6_fw/` (esp-hosted 2.12.3)
+  reports 20 in its INIT event.
+- `host/drivers/transport/sdio/sdio_drv.c`:
+  - `H_SDIO_RX_STREAM_BUF_SIZE` = `H_SDIO_RX_STREAM_SLAVE_TX_Q` ×
+    `MAX_SDIO_BUFFER_SIZE` (20 × 1536 = 30,720 B, a whole number of
+    blocks, checked at build time).
+  - `bus_init_internal()` allocates both buffers at that size before the
+    read thread starts and logs their addresses
+    (`stream receive buffers: 2 x 30720 B at ...`).
+  - `sdio_rx_get_buffer()` keeps upstream's replacement for a read longer
+    than the buffer, and logs an error when it happens.
+- `host/drivers/transport/transport_drv.c`, the INIT event: an error when
+  the co-processor reports a send queue longer than
+  `H_SDIO_RX_STREAM_SLAVE_TX_Q`.
+
+A read cannot be split to fit a smaller buffer: the streaming parser
+(`sdio_push_data_to_queue()`) drops the rest of a read whose last packet
+is cut short.
+
 Every changed spot carries a `MESHPUNK` comment.

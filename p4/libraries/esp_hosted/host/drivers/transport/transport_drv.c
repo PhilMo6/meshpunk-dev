@@ -896,6 +896,16 @@ static int process_init_event(uint8_t *evt_buf, uint16_t len)
 			ESP_LOGD(TAG, "slave rx queue size: %u", *(pos + 2));
 		} else if (*pos == ESP_PRIV_TX_Q_SIZE) {
 			ESP_LOGD(TAG, "slave tx queue size: %u", *(pos + 2));
+#if H_TRANSPORT_IN_USE == H_TRANSPORT_SDIO
+#if H_SDIO_HOST_RX_MODE == H_SDIO_HOST_STREAMING_MODE
+			/* MESHPUNK: the streaming receive buffers (sdio_drv.c) hold
+			 * H_SDIO_RX_STREAM_SLAVE_TX_Q full packets. */
+			if (*(pos + 2) > H_SDIO_RX_STREAM_SLAVE_TX_Q) {
+				ESP_LOGE(TAG, "slave tx queue size %u is above the %u packets the SDIO stream receive buffers hold (H_SDIO_RX_STREAM_SLAVE_TX_Q)",
+						*(pos + 2), (unsigned)H_SDIO_RX_STREAM_SLAVE_TX_Q);
+			}
+#endif
+#endif
 		} else if (*pos == ESP_PRIV_FIRMWARE_VERSION) {
 			// fw_version sent as a little-endian uint32_t
 			slave_fw_version =
