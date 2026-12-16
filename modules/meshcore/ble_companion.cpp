@@ -1470,6 +1470,18 @@ bool BleCompanionHandler::checkPendingDiscovery(ContactInfo& contact, uint8_t* i
 void BleCompanionHandler::pushContactResponse(const ContactInfo& contact, const uint8_t* data, uint8_t len) {
   if (!_serial.isConnected()) return;
 
+  // MeshCore decrypts a response in whole 16-byte blocks of at most 180
+  // bytes, so a response is up to 176 bytes. The longest frame below puts
+  // 8 bytes before the response's data (which starts at byte 4), and the
+  // transport refuses a frame longer than BLE_TRANSPORT_FRAME_MAX. Cut to
+  // BLE_TRANSPORT_FRAME_MAX - 4 bytes, every frame below fits out_frame
+  // and the transport.
+  if (len > BLE_TRANSPORT_FRAME_MAX - 4) {
+    SLog.printf("[BLE TX] response of %u B cut to %u B to fit the app frame\n",
+                (unsigned)len, (unsigned)(BLE_TRANSPORT_FRAME_MAX - 4));
+    len = BLE_TRANSPORT_FRAME_MAX - 4;
+  }
+
   uint32_t tag;
   memcpy(&tag, data, 4);
 
@@ -1531,14 +1543,11 @@ void BleCompanionHandler::pushContactResponse(const ContactInfo& contact, const 
 
   } else {
     // A response nothing here asked for (pushed telemetry, a late answer):
-    // handed to the app as it is (companion_radio v1.19.0), tag first. A
-    // response is at most 180 bytes: what does not fit the frame is left out.
-    size_t n = len;
-    if (n > sizeof(out_frame) - 2) n = sizeof(out_frame) - 2;
+    // handed to the app as it is (companion_radio v1.19.0), tag first.
     int i = 0;
     out_frame[i++] = PUSH_CODE_BINARY_RESPONSE;
     out_frame[i++] = 0;
-    memcpy(&out_frame[i], data, n); i += n;
+    memcpy(&out_frame[i], data, len); i += len;
     pushFrame(out_frame, i);
   }
 }
