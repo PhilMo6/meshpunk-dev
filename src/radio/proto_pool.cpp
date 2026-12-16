@@ -97,6 +97,9 @@ void   proto_pool_free(void* p)      { pool_free(&s_shared, p); }
 size_t proto_pool_free_bytes(void) {
     return s_shared.heap ? multi_heap_free_size(s_shared.heap) : 0;
 }
+size_t proto_pool_least_free_bytes(void) {
+    return s_shared.heap ? multi_heap_minimum_free_size(s_shared.heap) : 0;
+}
 
 // ── The LoRa block ──────────────────────────────────────────────────────────
 

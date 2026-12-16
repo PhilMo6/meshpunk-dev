@@ -1511,7 +1511,8 @@ void elf_proto_unload(void* mod, const char* tag, bool own_block) {
         SLog.printf("[%s] unloaded\n", tag);
         proto_lora_block_destroy();
     } else {
-        SLog.printf("[%s] unloaded (pool %uB free)\n", tag, (unsigned)proto_pool_free_bytes());
+        SLog.printf("[%s] unloaded (pool %uB free, least free %uB since boot)\n", tag,
+                    (unsigned)proto_pool_free_bytes(), (unsigned)proto_pool_least_free_bytes());
     }
 }
 

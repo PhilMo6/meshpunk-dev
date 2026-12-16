@@ -16,6 +16,9 @@ void   proto_pool_init(void);
 void*  proto_pool_alloc(size_t size);
 void   proto_pool_free(void* p);
 size_t proto_pool_free_bytes(void);
+// The least the shared pool has had free since it was reserved: its heap's
+// low-water mark.
+size_t proto_pool_least_free_bytes(void);
 
 // The LoRa block. create: one PSRAM block that can hold `bytes` of
 // allocations; false (logged) when it cannot be made or one exists. destroy:
