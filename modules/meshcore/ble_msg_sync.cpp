@@ -142,8 +142,14 @@ void BleMsgSync::commitBatchTail() {
   commit(&_ledger[_cur], _batch_tail_offset);
 }
 
+// The ledger is the one file here that is opened through the package's own
+// storage: the shim's stdio, which takes full VFS paths. messagesDirPath()
+// is a path on the firmware's store backend, which every message read here
+// goes through. That backend's mount root is the one the package's data
+// home starts with (mcmain.cpp picks _storage from it), so it goes in front.
 String BleMsgSync::sidecarPath() {
-  return _mesh->messagesDirPath() + "/ble_sync.idx";
+  const char* root = (_mesh->_storage == &LittleFS) ? "/littlefs" : "/sd";
+  return String(root) + _mesh->messagesDirPath() + "/ble_sync.idx";
 }
 
 String BleMsgSync::fullPath(const char* name) {
