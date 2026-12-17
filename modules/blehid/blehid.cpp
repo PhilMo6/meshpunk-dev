@@ -107,6 +107,17 @@ struct BhDev {
     uint8_t  kinds;
     uint32_t t_seen;          // ms: the advertisement that started this connection
     uint32_t t_ready;         // ms: READY (t_ready - t_seen = reconnect time)
+    uint32_t t_conn;          // ms: BLE_EV_CONNECT (SECURING began)
+    bool     asked;           // SECURING: link_secure was called (the device did not ask first)
+    // What a device that does not come back is doing, for the device list
+    // (counted since this entry was made: the protocol's start or the pairing).
+    uint32_t t_adv;           // ms: its last advertisement heard; 0 = none
+    uint16_t tries;           // connection attempts started
+    uint16_t refused;         // attempts the central did not start
+    uint16_t fails;           // attempts that ended before READY, in a row
+    int32_t  last_st;         // how the last of those ended (the event's status)
+    uint8_t  ended;           // the link an attempt was given up on, + 1, until that link's
+                              // DISCONNECT is read (its reason says why the link ended); 0 = none
     BhUnit   units[BH_UNITS];
     int      nunits;
     BhReport reports[BH_REPORTS];
@@ -139,6 +150,7 @@ static bool     s_pair_running = false;    // the pairing scan runs (a connect a
 static uint32_t s_pair_seen = 0;           // ms: the app last asked for its results
 #define BH_PAIR_IDLE_MS 15000              // unread that long: the app is gone, the scan stops
 #define BH_FOUND_AGE_MS 10000              // a listed advertiser not heard that long leaves the list
+#define BH_SECURE_WAIT_MS 250              // after a connection: how long the device may ask for security first
 static bool     s_bg_scan = false;         // the reconnect scan
 static bool     s_connecting = false;      // a link_connect runs (one at a time)
 static int      s_max_devices = BH_DEV_MAX;
@@ -339,6 +351,7 @@ static void dev_drop(BhDev* d, uint8_t to) {
     dev_release(d);
     d->state = to;   // released first: merge_* skip it from here
     if (was == BH_READY) { merge_held(); merge_mods(); }
+    if (d->link >= 0) d->ended = (uint8_t)(d->link + 1);
     d->link = -1;
     d->nops = d->op = 0;
     d->passkey = 0;   // the digits belong to the attempt that ended
@@ -353,6 +366,10 @@ static void dev_fail(BhDev* d, const char* why, int32_t status) {
     H->host.log("blehid: %s: %s", d->name[0] ? d->name : "device", d->reason);
     const int link = d->link;
     const bool paired = !d->pairing;
+    if (paired) {
+        d->last_st = status;
+        if (d->fails < 0xFFFF) d->fails++;
+    }
     dev_drop(d, paired ? BH_AWAY : BH_FAILED);
     if (link >= 0) H->link_disconnect(link);
 }
@@ -391,14 +408,47 @@ static bool dev_connect(BhDev* d) {
     // link_connect stops a running discovery (ble_proto_abi.h).
     s_bg_scan = false;
     s_pair_running = false;
-    if (link < 0) return false;
+    if (link < 0) {
+        if (d->refused < 0xFFFF) d->refused++;
+        return false;
+    }
     s_connecting = true;
     d->link = (int8_t)link;
     d->state = BH_CONNECTING;
     d->reason[0] = '\0';
     d->passkey = 0;
     d->t_seen = H->host.millis32();
+    if (d->tries < 0xFFFF) d->tries++;
     return true;
+}
+
+// A paired device's attempt to come back ended before READY with status st:
+// counted and logged; the device is away again and is tried at its next
+// advertisement.
+static void reconnect_failed(BhDev* d, const char* where, int32_t st) {
+    d->last_st = st;
+    if (d->fails < 0xFFFF) d->fails++;
+    H->host.log("blehid: %s: reconnect ended at %s (%ld), %u in a row", d->name[0] ? d->name : "device",
+                where, (long)st, (unsigned)d->fails);
+}
+
+// The status of a failed encryption, or the reason a link ended, says the
+// bond's keys are of no use: the device has none for it, the two sides hold
+// different keys (the first encrypted packet fails its check and the link
+// ends), or one side ended a pairing.
+static bool keys_gone(int32_t st) {
+    const int32_t base = st & ~0xFF;
+    return st == (BLE_ST_HCI | BLE_HCI_KEY_MISSING) || st == (BLE_ST_HCI | BLE_HCI_MIC_FAILURE) ||
+           base == BLE_ST_SM_PEER || base == BLE_ST_SM_US;
+}
+
+// A paired device whose keys are of no use: it is not reconnected again by
+// itself (that would repeat for ever, each attempt waking the device).
+static void pairing_lost(BhDev* d, int32_t st) {
+    d->state = BH_FAILED;
+    snprintf(d->reason, sizeof(d->reason), "lost its pairing: remove it and add it again");
+    H->host.log("blehid: %s: its keys do not work (%ld): %s", d->name[0] ? d->name : "device", (long)st,
+                d->reason);
 }
 
 // The GATT table into units, reports and the read queue.
@@ -538,6 +588,8 @@ static void dev_next(BhDev* d) {
     if (d->state == BH_CONFIG) {
         d->state = BH_READY;
         d->pairing = false;
+        d->fails = 0;
+        d->last_st = 0;
         d->t_ready = H->host.millis32();
         char label[33];
         snprintf(label, sizeof(label), "%.20s (%s)", d->name[0] ? d->name : "Device",
@@ -628,8 +680,17 @@ static void dev_report(BhDev* d, uint16_t handle, const uint8_t* p, uint32_t n, 
 
 // Per pass for every ready device: repeats, and a keyboard's LED byte.
 static void dev_ticks(void) {
+    const uint32_t now = H->host.millis32();
     for (int i = 0; i < BH_DEV_MAX; i++) {
         BhDev* d = &s_dev[i];
+        // The device had BH_SECURE_WAIT_MS to ask for security itself (the
+        // stack answers that by pairing or encrypting, and its BLE_EV_ENC
+        // moves the device on): it did not, so the central starts it.
+        if (d->state == BH_SECURING && !d->asked && now - d->t_conn >= BH_SECURE_WAIT_MS) {
+            d->asked = true;
+            if (!H->link_secure(d->link)) dev_fail(d, "security refused", 0);
+            continue;
+        }
         if (d->state != BH_READY) continue;
         if (d->pad_unit >= 0) hid_pad_tick(&d->pad, &d->sink);
         if (d->kbd_unit >= 0) {
@@ -688,11 +749,17 @@ static void on_event(const BleEvent* e) {
             if (d->pairing)
                 H->host.log("blehid: %s: no connection (%ld): %s", d->name[0] ? d->name : "device",
                             (long)e->status, d->reason);
+            else
+                reconnect_failed(d, "the connection", e->status);
             dev_drop(d, d->pairing ? BH_FAILED : BH_AWAY);
             return;
         }
+        // The device has the first word on security (dev_ticks starts it
+        // when the device stays silent; ble_proto_abi.h link_secure says
+        // why).
         d->state = BH_SECURING;
-        if (!H->link_secure(d->link)) dev_fail(d, "security refused", 0);
+        d->t_conn = H->host.millis32();
+        d->asked = false;
         return;
     case BLE_EV_PASSKEY:
         if (d) d->passkey = e->value;
@@ -711,14 +778,18 @@ static void on_event(const BleEvent* e) {
                 const int link = d->link;
                 dev_drop(d, BH_FAILED);
                 if (link >= 0) H->link_disconnect(link);
-            } else {
-                // A paired device that no longer has the keys: it is not
-                // reconnected again by itself (that would repeat forever).
+            } else if (keys_gone(e->status)) {
                 const int link = d->link;
                 dev_drop(d, BH_FAILED);
-                snprintf(d->reason, sizeof(d->reason), "lost its pairing: remove it in Settings > Ble");
-                H->host.log("blehid: %s: encryption failed (%ld): %s", d->name, (long)e->status,
-                            d->reason);
+                pairing_lost(d, e->status);
+                if (link >= 0) H->link_disconnect(link);
+            } else {
+                // The link ended or went silent before it was encrypted (out
+                // of range, switched off, a busy radio): the keys are as they
+                // were, and the device is tried again when it advertises.
+                reconnect_failed(d, "the encryption", e->status);
+                const int link = d->link;
+                dev_drop(d, BH_AWAY);
                 if (link >= 0) H->link_disconnect(link);
             }
             return;
@@ -727,10 +798,16 @@ static void on_event(const BleEvent* e) {
         // From here the device is known by its identity address (a device
         // that advertises with a private address is bonded under it).
         BleLinkInfo li;
-        if (H->link_info(d->link, &li) && li.state == BLE_LINK_UP) {
+        const bool up = H->link_info(d->link, &li) && li.state == BLE_LINK_UP;
+        if (up) {
             memcpy(d->addr, li.id_addr, 6);
             d->addr_type = li.id_addr_type;
         }
+        H->host.log("blehid: %s: security done %lu ms after the connection, started by %s "
+                    "(link %s, encrypted %d, bonded %d, authenticated %d)",
+                    d->name[0] ? d->name : "device", (unsigned long)(H->host.millis32() - d->t_conn),
+                    d->asked ? "the board" : "the device", up ? "up" : "gone", up ? (int)li.encrypted : 0,
+                    up ? (int)li.bonded : 0, up ? (int)li.authenticated : 0);
         static const uint16_t kSvcs[3] = { 0x1812, 0x180A, 0x1800 };
         d->state = BH_DISCOVERING;
         if (!H->gatt_discover(d->link, kSvcs, 3)) dev_fail(d, "discovery refused", 0);
@@ -767,9 +844,35 @@ static void on_event(const BleEvent* e) {
         if (d) dev_report(d, e->handle, e->data, e->len, e->value);
         return;
     case BLE_EV_DISCONNECT:
-        if (!d) return;
+        // No device holds the link: its attempt was given up before the link
+        // ended (dev_fail); the reason the link gives is logged all the same.
+        // A reason that says the keys are of no use ends a paired device's
+        // reconnecting, here and below.
+        if (!d) {
+            H->host.log("blehid: link %d ended (%ld)", (int)e->link, (long)e->status);
+            for (int i = 0; i < BH_DEV_MAX; i++) {
+                BhDev* x = &s_dev[i];
+                if (x->state == BH_FREE || x->ended != e->link + 1) continue;
+                x->ended = 0;
+                x->last_st = e->status;
+                if (x->state == BH_AWAY && keys_gone(e->status)) pairing_lost(x, e->status);
+            }
+            return;
+        }
         H->host.log("blehid: %s disconnected (%ld)", d->name[0] ? d->name : "device", (long)e->status);
+        // A paired device's link that ends during its setup is a failed
+        // attempt to come back.
+        if (!d->pairing && d->state != BH_READY) {
+            if (keys_gone(e->status)) {
+                dev_drop(d, BH_FAILED);
+                d->ended = 0;
+                pairing_lost(d, e->status);
+                return;
+            }
+            reconnect_failed(d, "a disconnect", e->status);
+        }
         dev_drop(d, d->pairing ? BH_FAILED : BH_AWAY);
+        d->ended = 0;   // this event is its link's end
         return;
     case BLE_EV_BONDS:
         reload_bonds();
@@ -904,9 +1007,12 @@ static void scans_take(void) {
         const BleAdvReport* r = &s_adv[i];
         // A paired device that is away: connect to it.
         BhDev* d = dev_by_addr(r->addr);
+        if (d) d->t_adv = r->ms ? r->ms : 1;
         if (d && d->state == BH_AWAY && !s_connecting) {
             if (s_bg_scan) { H->scan_stop(); s_bg_scan = false; }
-            dev_connect(d);
+            if (dev_connect(d))
+                H->host.log("blehid: %s advertises: connecting (attempt %u)", d->name[0] ? d->name : "device",
+                            (unsigned)d->tries);
             continue;
         }
         if (!s_pair_scan) continue;
@@ -1093,7 +1199,7 @@ static int l_devices(void* Lv) {
         if (d->state == BH_FREE) continue;
         char a[18];
         addr_text(d->addr, a);
-        lua_createtable(L, 0, 10);
+        lua_createtable(L, 0, 15);
         set_str(L, "addr", a);
         set_int(L, "type", d->addr_type);
         set_str(L, "name", d->name);
@@ -1104,6 +1210,12 @@ static int l_devices(void* Lv) {
         set_int(L, "vid", d->vid);
         set_int(L, "pid", d->pid);
         set_int(L, "ready_ms", (lua_Integer)(d->state == BH_READY ? d->t_ready - d->t_seen : 0));
+        // What a device that does not come back is doing.
+        set_int(L, "adv_age", d->t_adv ? (lua_Integer)(H->host.millis32() - d->t_adv) : -1);
+        set_int(L, "tries", d->tries);
+        set_int(L, "refused", d->refused);
+        set_int(L, "fails", d->fails);
+        set_int(L, "last_status", (lua_Integer)d->last_st);
         lua_rawseti(L, -2, ++n);
     }
     return 1;

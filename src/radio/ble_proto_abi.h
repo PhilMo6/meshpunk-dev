@@ -116,6 +116,10 @@ typedef struct BleGattEntry {
 // on the base that says which side gave up.
 #define BLE_ST_NOTCONN        7        // the link ended first
 #define BLE_ST_TIMEOUT        13       // no answer in time (a connection attempt; a pairing step, 30 s)
+#define BLE_ST_HCI            0x200    // + the controller's error code (Bluetooth Core, Vol 1 Part F)
+#define BLE_HCI_KEY_MISSING   0x06     // on BLE_ST_HCI: the device has no key for this bond
+#define BLE_HCI_MIC_FAILURE   0x3D     // on BLE_ST_HCI, a DISCONNECT's reason: the two sides
+                                       // encrypt with different keys
 #define BLE_ST_SM_US          0x400    // + reason: this board ended the pairing
 #define BLE_ST_SM_PEER        0x500    // + reason: the device ended the pairing
 #define BLE_SM_REASON_PASSKEY 0x01     // the passkey entry failed or was cancelled
@@ -274,7 +278,18 @@ typedef struct BleHostApi {
     // digits typed on it; a BLE_EV_ENC ends it. A device that asks for
     // security itself as it connects is paired (or encrypted) by the stack
     // without this call; link_secure then returns true and the same
-    // BLE_EV_ENC ends it. Refused when the link is not up.
+    // BLE_EV_ENC ends it (when the link is encrypted already, that event is
+    // the one already queued or read, and nothing is started). Refused when
+    // the link is not up.
+    // Encrypting an encrypted link again is a key refresh, which some
+    // devices' radios end with a MIC failure (DISCONNECT, BLE_ST_HCI |
+    // BLE_HCI_MIC_FAILURE; the 8BitDo Ultimate 2C does). NimBLE starts one
+    // in two places: ble_gap_security_initiate does not look at the link's
+    // encryption (link_secure does, and starts nothing then), and the stack
+    // answers a device's own request for security that arrives after the
+    // link is encrypted (ble_sm_sec_req_rx). A protocol therefore gives the
+    // device the first word: it calls link_secure a moment after
+    // BLE_EV_CONNECT, not at it.
     bool (*link_secure)(int link);
     // bond_list: the stack's bonds with their owner, label and whether a
     // link holds them now; returns the count. Refused while no owner has the

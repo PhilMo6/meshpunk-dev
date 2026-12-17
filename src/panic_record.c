@@ -12,6 +12,8 @@
 #include "esp_attr.h"
 #include "esp32-hal.h"                    // set_arduino_panic_handler, arduino_panic_info_t
 #include "esp_private/panic_internal.h"   // g_exc_frames, g_panic_abort, g_panic_abort_details
+#include "esp_rom_sys.h"                  // esp_rom_install_channel_putc
+#include "esp_rom_uart.h"                 // esp_rom_output_putc
 #if CONFIG_IDF_TARGET_ARCH_XTENSA
 #include "xtensa_context.h"               // XtExcFrame
 #else
@@ -154,8 +156,85 @@ static void record_store(arduino_panic_info_t* info, void* arg) {
     s_rec.magic = PANIC_RECORD_MAGIC;
 }
 
+// ── The console's last output ───────────────────────────────────────────────
+// Both ring sizes are powers of two: a write index is masked. With the
+// record above this file keeps 5.4 KB of RTC memory (the ESP32-S3's RTC
+// slow memory is 8 KB).
+#define TAIL_MAGIC 0x4C494154u   // "TAIL"
+#define TAIL_LOG   2048
+#define TAIL_ROM   512
+
+typedef struct {
+    uint32_t magic;
+    uint32_t log_w;              // bytes written to log this boot; the next goes to log[log_w % TAIL_LOG]
+    uint32_t rom_w;              // the same for rom
+    uint32_t prev_log_n;         // text bytes in prev_log: the previous boot's log ring, oldest first
+    uint32_t prev_rom_n;         // the same for prev_rom
+    char     log[TAIL_LOG];
+    char     rom[TAIL_ROM];
+    char     prev_log[TAIL_LOG];
+    char     prev_rom[TAIL_ROM];
+} console_tail_t;
+
+// RTC memory, as the record: no check word (a ring changes with every byte);
+// after power-on the magic does not match and the rings count as empty.
+static RTC_NOINIT_ATTR console_tail_t s_tail;
+
+// A ring (size bytes, w written in all) as text into out, oldest byte first;
+// returns the text's length.
+static uint32_t ring_text(const char* ring, uint32_t size, uint32_t w, char* out) {
+    const uint32_t have = w < size ? w : size;
+    const uint32_t start = w < size ? 0 : (w & (size - 1));
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < have; i++) {
+        const char c = ring[(start + i) & (size - 1)];
+        if (c == '\r') continue;
+        out[n++] = (c == '\n' || (c >= 0x20 && c <= 0x7E)) ? c : '.';
+    }
+    return n;
+}
+
+// The ROM's character output (channel 1), in front of the ROM's own routine.
+// ets_printf runs it from tasks and from interrupt handlers, also while the
+// flash cache is off: the code is in IRAM, the ring in RTC memory.
+static void IRAM_ATTR rom_putc(char c) {
+    s_tail.rom[s_tail.rom_w++ & (TAIL_ROM - 1)] = c;
+    esp_rom_output_putc(c);
+}
+
+void panic_record_log(const char* s, size_t n) {
+    if (!s) return;
+    const uint32_t w = s_tail.log_w;
+    for (size_t i = 0; i < n; i++) s_tail.log[(w + i) & (TAIL_LOG - 1)] = s[i];
+    s_tail.log_w = w + (uint32_t)n;
+}
+
+size_t panic_record_log_tail(const char** text) {
+    *text = s_tail.prev_log;
+    return s_tail.magic == TAIL_MAGIC && s_tail.prev_log_n <= TAIL_LOG ? s_tail.prev_log_n : 0;
+}
+
+size_t panic_record_rom_tail(const char** text) {
+    *text = s_tail.prev_rom;
+    return s_tail.magic == TAIL_MAGIC && s_tail.prev_rom_n <= TAIL_ROM ? s_tail.prev_rom_n : 0;
+}
+
+void panic_record_tails_clear(void) {
+    s_tail.prev_log_n = 0;
+    s_tail.prev_rom_n = 0;
+}
+
 void panic_record_arm(void) {
     set_arduino_panic_handler(record_store, NULL);
+    // The rings as the previous boot left them become that boot's tails;
+    // this boot starts with empty rings.
+    const bool had = s_tail.magic == TAIL_MAGIC;
+    s_tail.prev_log_n = had ? ring_text(s_tail.log, TAIL_LOG, s_tail.log_w, s_tail.prev_log) : 0;
+    s_tail.prev_rom_n = had ? ring_text(s_tail.rom, TAIL_ROM, s_tail.rom_w, s_tail.prev_rom) : 0;
+    s_tail.log_w = 0;
+    s_tail.rom_w = 0;
+    s_tail.magic = TAIL_MAGIC;
+    esp_rom_install_channel_putc(1, rom_putc);
 }
 
 bool panic_record_take(char* line, size_t line_len, char* brief, size_t brief_len) {
@@ -198,5 +277,13 @@ bool panic_record_take(char* line, size_t line_len, char* brief, size_t brief_le
     (void)line; (void)line_len; (void)brief; (void)brief_len;
     return false;
 }
+
+void panic_record_log(const char* s, size_t n) { (void)s; (void)n; }
+
+size_t panic_record_log_tail(const char** text) { *text = ""; return 0; }
+
+size_t panic_record_rom_tail(const char** text) { *text = ""; return 0; }
+
+void panic_record_tails_clear(void) {}
 
 #endif

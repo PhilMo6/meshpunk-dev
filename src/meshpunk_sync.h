@@ -6,6 +6,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/queue.h>
+#include "panic_record.h"   // panic_record_log: the console's last output, kept across a restart
 
 // Shared SPI bus is used by TFT (LVGL flush), SX1262 radio, and SD card.
 // Every SPI transaction on any of those must be bracketed by SPI_LOCK/UNLOCK.
@@ -56,11 +57,14 @@ extern volatile bool g_slog_quiet;
 
 class SerialMux {
   // Atomic + non-blocking: emit the whole buffer iff it fits, else drop it.
+  // Every line also goes into the crash record's log ring (panic_record.h),
+  // whether the port takes it or not: in USB host mode the port takes none.
   size_t emit(const uint8_t* p, size_t n) {
-    if (!p || n == 0 || g_slog_quiet) return 0;
+    if (!p || n == 0) return 0;
     size_t w = 0;
     SLOG_LOCK();
-    if ((size_t)Serial.availableForWrite() >= n) w = Serial.write(p, n);
+    panic_record_log((const char*)p, n);
+    if (!g_slog_quiet && (size_t)Serial.availableForWrite() >= n) w = Serial.write(p, n);
     SLOG_UNLOCK();
     return w;
   }
@@ -79,11 +83,12 @@ public:
   template <typename... A> size_t print(A... a) { String s(a...); return emit((const uint8_t*)s.c_str(), s.length()); }
   size_t println()                   { return emit((const uint8_t*)"\r\n", 2); }
   size_t println(const char* s) {
-    if (g_slog_quiet) return 0;
     size_t sl = s ? strlen(s) : 0;
     size_t w = 0;
     SLOG_LOCK();
-    if ((size_t)Serial.availableForWrite() >= sl + 2) {   // line + CRLF as one atomic unit
+    if (sl) panic_record_log(s, sl);
+    panic_record_log("\n", 1);
+    if (!g_slog_quiet && (size_t)Serial.availableForWrite() >= sl + 2) {   // line + CRLF as one atomic unit
       if (sl) Serial.write((const uint8_t*)s, sl);
       Serial.write((const uint8_t*)"\r\n", 2);
       w = sl + 2;

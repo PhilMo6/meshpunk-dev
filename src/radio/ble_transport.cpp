@@ -814,6 +814,12 @@ bool ble_transport_link_secure(int link) {
         SLog.printf("[BLEPROTO] secure refused: link %d has no connection\n", link);
         return false;
     }
+    // The link is encrypted already (the device asked for security as it
+    // connected and the stack answered): nothing is started.
+    // ble_gap_security_initiate does not look at that: with a stored key it
+    // encrypts again, a key refresh, which some devices' radios end with a
+    // MIC failure (the 8BitDo Ultimate 2C does).
+    if (d.sec_state.encrypted) return true;
     struct ble_store_key_sec key;
     memset(&key, 0, sizeof(key));
     key.peer_addr = d.peer_id_addr;

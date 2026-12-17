@@ -7211,15 +7211,32 @@ void setup() {
           File probe = LittleFS.open("/crash_log", "r");
           size_t sz = probe ? probe.size() : 0;
           if (probe) probe.close();
-          if (sz > 4096) LittleFS.remove("/crash_log");   // bounded history
+          if (sz > 12288) LittleFS.remove("/crash_log");   // bounded history
         }
         File cl = LittleFS.open("/crash_log", "a", true);
         if (cl) {
           cl.printf("reason=%d (%s) standby=%d\n", (int)rr, rn, in_standby ? 1 : 0);
           if (have_prec) cl.printf("  %s\n", prec);
+          // What the console last showed in that boot (panic_record.h): the
+          // ROM's output (a Bluetooth controller assertion is there), then
+          // the firmware's own log.
+          const char* tail = nullptr;
+          size_t tn = panic_record_rom_tail(&tail);
+          if (tn) {
+            cl.print("  rom output before the restart:\n");
+            cl.write((const uint8_t*)tail, tn);
+            if (tail[tn - 1] != '\n') cl.print("\n");
+          }
+          tn = panic_record_log_tail(&tail);
+          if (tn) {
+            cl.print("  log before the restart, oldest first:\n");
+            cl.write((const uint8_t*)tail, tn);
+            if (tail[tn - 1] != '\n') cl.print("\n");
+          }
           cl.close();
         }
       }
+      panic_record_tails_clear();
     }
 
     // Load firmware preferences (tz, use_sd, clock_fmt)

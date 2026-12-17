@@ -13,6 +13,17 @@
 // port carries the serial console, and in USB host mode nothing receives
 // IDF's panic print; on the P4 a crash with no console attached leaves no
 // other trace. Every other build compiles stubs that never have a record.
+//
+// The console's last output is kept the same way, in two rings in RTC
+// memory: the firmware's own log lines (panic_record_log, called by SLog)
+// and what goes through the ROM's character output (ets_printf: the ROM's
+// messages and the Bluetooth controller's, its assertions among them),
+// copied by a hook panic_record_arm() installs in front of the ROM's own
+// routine. A controller assertion halts inside its interrupt handler and
+// ends as an interrupt watchdog reset; its text is in the ROM ring.
+// panic_record_arm() first sets the previous boot's rings aside (in RTC
+// memory too), so this boot's output does not overwrite them before the
+// reset-reason block writes them to L:/crash_log.
 #pragma once
 
 #include <stdbool.h>
@@ -32,6 +43,22 @@ void panic_record_arm(void);
 // notification ("LoadProhibited at 0x...").
 // False when the last boot did not end in a recorded panic.
 bool panic_record_take(char* line, size_t line_len, char* brief, size_t brief_len);
+
+// Appends n bytes of console output to this boot's log ring. From any task,
+// not from an interrupt handler. Callers are not locked against each other
+// here (SLog calls it under its own lock): where two write at once a byte
+// may be lost.
+void panic_record_log(const char* s, size_t n);
+
+// The previous boot's rings as text, oldest byte first: sets *text (not
+// NUL-terminated) and returns its length, 0 when that boot left none. A
+// carriage return is left out; any other control byte but a line feed, and
+// a byte above 0x7E, reads as '.'. The log ring holds the last 2,048 bytes,
+// the ROM ring the last 512. Valid until panic_record_tails_clear(), which
+// the reset-reason block calls at every boot.
+size_t panic_record_log_tail(const char** text);
+size_t panic_record_rom_tail(const char** text);
+void   panic_record_tails_clear(void);
 
 #ifdef __cplusplus
 }
