@@ -70,7 +70,10 @@ function build_page(items, category)
         -- screen; the plain Object would otherwise get the opaque card style.
         border_width = 0, pad_all = 4, bg_opa = 0,
     })
-    nav.replace(body)
+    -- Back on the home page does nothing: its "X" buttons close background
+    -- apps, and Back would press the first one. A category page's Back button
+    -- takes Back there.
+    nav.replace(body, { back = category == nil and function() end or nil })
     topbar.raise()
     -- Redraw the wallpaper if an app freed it (no-op when already present, e.g.
     -- category page swaps that never left the launcher).

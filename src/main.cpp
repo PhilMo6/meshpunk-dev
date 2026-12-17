@@ -1403,10 +1403,15 @@ static int l_screen_hold(lua_State* L) {
 // clobber itself — this replaces both. `armed` tracks whether gridnav is
 // currently added to the top container (touch removes it so the finger can
 // scroll; trackball re-adds it), exactly as the old `nav_gridnav_active` did.
+// `back_ref` is the scope's declared back action (nav.push / nav.replace
+// { back = fn }, run by dispatch_back): a reference in the Lua registry,
+// always > 0 (luaL_ref); 0 = none. Every way a scope leaves the stack
+// releases it (nav_back_release); luaTearDown drops them all with the state.
 struct NavScope {
     lv_obj_t *cont;
     lv_gridnav_ctrl_t flags;
     bool armed;
+    int back_ref;
 };
 #define NAV_STACK_MAX 6
 static NavScope nav_stack[NAV_STACK_MAX];
@@ -1415,6 +1420,19 @@ static lv_obj_t *pending_gridnav_remove = NULL;
 
 static inline NavScope *nav_top() {
     return nav_depth > 0 ? &nav_stack[nav_depth - 1] : NULL;
+}
+
+static void nav_back_release(NavScope *s) {
+    if (s->back_ref > 0 && L) luaL_unref(L, LUA_REGISTRYINDEX, s->back_ref);
+    s->back_ref = 0;
+}
+
+// The declared back passed to _nav_setup / _nav_push at stack index `idx`:
+// a function, or nothing.
+static int nav_back_ref_arg(lua_State *Ls, int idx) {
+    if (!lua_isfunction(Ls, idx)) return 0;
+    lua_pushvalue(Ls, idx);
+    return luaL_ref(Ls, LUA_REGISTRYINDEX);
 }
 
 static void flush_pending_gridnav() {
@@ -1434,8 +1452,11 @@ static void nav_check_valid() {
     for (int i = 0; i < nav_depth; i++) {
         if (nav_stack[i].cont && lv_obj_is_valid(nav_stack[i].cont)) {
             nav_stack[w++] = nav_stack[i];
+        } else {
+            nav_back_release(&nav_stack[i]);
         }
     }
+    for (int i = w; i < nav_depth; i++) nav_stack[i].back_ref = 0;   // moved down
     nav_depth = w;
 }
 
@@ -1510,6 +1531,7 @@ static int lua_nav_reset(lua_State *L) {
         }
         nav_stack[i].cont = NULL;
         nav_stack[i].armed = false;
+        nav_back_release(&nav_stack[i]);
     }
     nav_depth = 0;
     return 0;
@@ -6112,12 +6134,15 @@ void setupLuaVGL() {
   // Navigation controller: a stack of navigable scopes (gridnav + touch/trackball
   // switching). _nav_setup replaces the TOP scope (back-compat with the old
   // single-container model: existing apps stay at stack depth 1); _nav_push /
-  // _nav_pop add real nesting for popups and row-select lists.
+  // _nav_pop add real nesting for popups and row-select lists. Both take the
+  // scope's declared back as their last, optional argument (dispatch_back).
+  // Args: cont, [flags], [preserve_scroll], [back].
   lua_register(L, "_nav_setup", [](lua_State *L) -> int {
     luavgl_obj_t *lobj = (luavgl_obj_t *)lua_touserdata(L, 1);
     if (!lobj || !lobj->obj) return 0;
     int flags = luaL_optinteger(L, 2, LV_GRIDNAV_CTRL_ROLLOVER);
     bool preserve_scroll = lua_toboolean(L, 3);
+    int back_ref = nav_back_ref_arg(L, 4);
 
     nav_check_valid();
     NavScope *top = nav_top();
@@ -6135,9 +6160,11 @@ void setupLuaVGL() {
     }
 
     if (!top) { nav_depth = 1; top = &nav_stack[0]; }
+    nav_back_release(top);
     top->cont = lobj->obj;
     top->flags = (lv_gridnav_ctrl_t)flags;
     top->armed = false;
+    top->back_ref = back_ref;
     nav_install(top, preserve_scroll);
 
     // No nav_delete_cb registration — gridnav's own LV_EVENT_DELETE handler
@@ -6152,13 +6179,15 @@ void setupLuaVGL() {
   // Open a nested scope over the current one (a popup, or a row-select list over
   // its controls). Suspends the parent (drops it from the focus group, defers
   // removing its gridnav) and makes `cont` the active scope. Args: cont, [flags],
-  // [focus child], [preserve_scroll]. Pop with _nav_pop to resume the parent.
+  // [focus child], [preserve_scroll], [back]. Pop with _nav_pop to resume the
+  // parent.
   lua_register(L, "_nav_push", [](lua_State *L) -> int {
     luavgl_obj_t *lobj = (luavgl_obj_t *)lua_touserdata(L, 1);
     if (!lobj || !lobj->obj) return 0;
     int flags = luaL_optinteger(L, 2, LV_GRIDNAV_CTRL_ROLLOVER);
     luavgl_obj_t *fobj = (luavgl_obj_t *)lua_touserdata(L, 3);  // optional focus
     bool preserve_scroll = lua_toboolean(L, 4);
+    int back_ref = nav_back_ref_arg(L, 5);
 
     nav_check_valid();
     NavScope *top = nav_top();
@@ -6168,11 +6197,15 @@ void setupLuaVGL() {
       lv_group_remove_obj(top->cont);
       top->armed = false;
     }
-    if (nav_depth >= NAV_STACK_MAX) nav_depth = NAV_STACK_MAX - 1;  // overflow guard
+    if (nav_depth >= NAV_STACK_MAX) {                         // overflow guard
+      nav_depth = NAV_STACK_MAX - 1;
+      nav_back_release(&nav_stack[nav_depth]);
+    }
     NavScope *s = &nav_stack[nav_depth++];
     s->cont = lobj->obj;
     s->flags = (lv_gridnav_ctrl_t)flags;
     s->armed = false;
+    s->back_ref = back_ref;
     nav_install(s, preserve_scroll);
     if (fobj && fobj->obj && lv_obj_is_valid(fobj->obj))
       lv_gridnav_set_focused(s->cont, fobj->obj, LV_ANIM_OFF);
@@ -6195,6 +6228,7 @@ void setupLuaVGL() {
       if (top->cont && lv_obj_is_valid(top->cont)) lv_group_remove_obj(top->cont);
       top->cont = NULL;
       top->armed = false;
+      nav_back_release(top);
       nav_depth--;
     }
     NavScope *below = nav_top();
@@ -6907,6 +6941,8 @@ void luaTearDown() {
   if (!L) return;
   lua_State *dead = L;
   L = NULL;
+  // The nav scopes' declared backs are references into the dying state.
+  for (int i = 0; i < NAV_STACK_MAX; i++) nav_stack[i].back_ref = 0;
   // Every protocol drops its lua_State references before the state dies.
   proto_slot_lua_close_all();
   // The only reader of the capture ring dies with Lua; free it here so an
@@ -7601,6 +7637,163 @@ static void dispatch_home_shortcut() {
   }
 }
 
+// ── Back (input_ui_take_back: Esc, or Shift+Backspace on the board's own
+// keyboard) ──
+// Gives the active window its back, the first of these that applies:
+//  1. the on-screen keyboard is open (lib/osk, not a nav scope): close it;
+//  2. a dropdown in the window has its list open: send it Esc, which puts
+//     back the selection it opened with and closes the list (lv_dropdown.c);
+//  3. the top scope declared a back action (nav.push / nav.replace
+//     { back = fn }): run it;
+//  4. a back button in the window: press it as a tap does. A button marked
+//     with LV_OBJ_FLAG_USER_1 (nav.back_button) first, else the first button
+//     whose label reads, in rank order, one of k_back_labels;
+//  5. nothing applies: one console line naming the app.
+// The window is the top scope's container widened to the highest object that
+// holds it below the screen without also holding the scope beneath: a popup's
+// whole box, or the app's root for its view. With no scope on the stack (an
+// app that never set one), the window is the screen.
+static const char *const k_back_labels[] = {
+  "Back", "Close", "Cancel", "<", "X", "Home", "Quit", "Exit",
+};
+#define BACK_LABELS ((int)(sizeof(k_back_labels) / sizeof(k_back_labels[0])))
+
+struct BackFind {
+  lv_obj_t *button;     // the pick so far
+  int       rank;       // 0 = marked, 1 + k_back_labels index, BACK_LABELS + 1 = none
+  lv_obj_t *dropdown;   // a dropdown with its list open
+};
+
+// A button's label: its first child that is a label.
+static const char *back_label_of(lv_obj_t *btn) {
+  uint32_t n = lv_obj_get_child_count(btn);
+  for (uint32_t i = 0; i < n; i++) {
+    lv_obj_t *c = lv_obj_get_child(btn, i);
+    if (lv_obj_check_type(c, &lv_label_class)) return lv_label_get_text(c);
+  }
+  return NULL;
+}
+
+// Walks `obj` and everything in it, in child order. A hidden object and all it
+// holds are passed over; a disabled one is never picked. At equal rank the
+// first found wins.
+static void back_find(lv_obj_t *obj, BackFind *f) {
+  if (lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN)) return;
+  if (!lv_obj_has_state(obj, LV_STATE_DISABLED)) {
+    if (lv_obj_has_flag(obj, LV_OBJ_FLAG_USER_1)) {
+      if (f->rank > 0) { f->button = obj; f->rank = 0; }
+    } else if (f->rank > 1 && lv_obj_has_class(obj, &lv_button_class)) {
+      const char *t = back_label_of(obj);
+      for (int i = 0; t && i + 1 < f->rank; i++) {
+        if (strcmp(t, k_back_labels[i]) == 0) { f->button = obj; f->rank = i + 1; break; }
+      }
+    }
+    if (!f->dropdown && lv_obj_has_class(obj, &lv_dropdown_class) &&
+        lv_dropdown_is_open(obj)) {
+      f->dropdown = obj;
+    }
+  }
+  uint32_t n = lv_obj_get_child_count(obj);
+  for (uint32_t i = 0; i < n; i++) back_find(lv_obj_get_child(obj, i), f);
+}
+
+// Whether `obj` is `anc` or lies inside it.
+static bool obj_inside(lv_obj_t *obj, lv_obj_t *anc) {
+  for (; obj; obj = lv_obj_get_parent(obj))
+    if (obj == anc) return true;
+  return false;
+}
+
+// The window of the scope at stack index `idx` (above).
+static lv_obj_t *back_window(int idx) {
+  lv_obj_t *w = nav_stack[idx].cont;
+  lv_obj_t *below = idx > 0 ? nav_stack[idx - 1].cont : NULL;
+  for (;;) {
+    lv_obj_t *p = lv_obj_get_parent(w);
+    if (!p || !lv_obj_get_parent(p)) break;     // p is a screen or a layer
+    if (below && obj_inside(below, p)) break;   // p holds the scope beneath
+    w = p;
+  }
+  return w;
+}
+
+// The events a tap sends (lv_indev.c), in order. A handler may delete the
+// button, and the rest are not sent then.
+static void back_press(lv_obj_t *btn) {
+  static const lv_event_code_t seq[] = {
+    LV_EVENT_PRESSED, LV_EVENT_RELEASED, LV_EVENT_SHORT_CLICKED, LV_EVENT_CLICKED,
+  };
+  for (lv_event_code_t c : seq) {
+    if (!lv_obj_is_valid(btn)) return;
+    if (lv_obj_send_event(btn, c, NULL) == LV_RESULT_INVALID) return;
+  }
+}
+
+static void dispatch_back() {
+  if (!input_ui_take_back()) return;
+  if (!L) return;
+
+  if (input_ui_osk_active()) {
+    lua_getglobal(L, "require");
+    lua_pushstring(L, "lib/osk");
+    if (lua_pcall(L, 1, 1, 0) != LUA_OK) {
+      SLog.printf("[NAV] back: lib/osk error: %s\n", lua_tostring(L, -1));
+      lua_pop(L, 1);
+      return;
+    }
+    lua_getfield(L, -1, "close");
+    lua_remove(L, -2);   // drop the module table
+    if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
+      SLog.printf("[NAV] back: osk.close error: %s\n", lua_tostring(L, -1));
+      lua_pop(L, 1);
+      return;
+    }
+    SLog.println("[NAV] back: closed the on-screen keyboard");
+    return;
+  }
+
+  nav_check_valid();
+  NavScope *top = nav_top();
+  BackFind f = { NULL, BACK_LABELS + 1, NULL };
+  back_find(top ? back_window(nav_depth - 1) : lv_screen_active(), &f);
+
+  if (f.dropdown) {
+    SLog.println("[NAV] back: closed a dropdown list");
+    uint32_t key = LV_KEY_ESC;
+    lv_obj_send_event(f.dropdown, LV_EVENT_KEY, &key);
+    return;
+  }
+  if (top && top->back_ref > 0) {
+    SLog.printf("[NAV] back: the scope's own back (depth %d)\n", nav_depth);
+    lua_rawgeti(L, LUA_REGISTRYINDEX, top->back_ref);
+    if (lua_pcall(L, 0, 0, 0) != LUA_OK) {
+      SLog.printf("[NAV] back: scope back error: %s\n", lua_tostring(L, -1));
+      lua_pop(L, 1);
+    }
+    return;
+  }
+  if (f.button) {
+    if (f.rank > 0) {
+      SLog.printf("[NAV] back: pressed \"%s\" (depth %d)\n", k_back_labels[f.rank - 1], nav_depth);
+    } else {
+      const char *t = back_label_of(f.button);
+      SLog.printf("[NAV] back: pressed the marked button%s%s%s (depth %d)\n",
+                  t ? " \"" : "", t ? t : "", t ? "\"" : "", nav_depth);
+    }
+    back_press(f.button);
+    return;
+  }
+
+  // Nothing to do: name the app (lib/apps' current; nil = the launcher).
+  lua_getglobal(L, "require");
+  lua_pushstring(L, "lib/apps");
+  int ok = lua_pcall(L, 1, 1, 0) == LUA_OK;
+  if (ok) lua_getfield(L, -1, "current");
+  const char *app = !ok ? "?" : lua_isstring(L, -1) ? lua_tostring(L, -1) : "launcher";
+  SLog.printf("[NAV] back: nothing to press in %s (depth %d)\n", app, nav_depth);
+  lua_pop(L, ok ? 2 : 1);
+}
+
 // Auto-enable legacy ASCII keyboard mode when the backend's detection
 // heuristic (input_tdeck.cpp, run from the UI keyboard poll) flagged old
 // keyboard-MCU firmware. Runs here so the prefs flash write happens outside
@@ -8251,6 +8444,9 @@ void loop() {
 
   // Alt+backspace home chord (same flag pattern).
   dispatch_home_shortcut();
+
+  // Back: Esc, or Shift+Backspace on the board's keyboard (same flag pattern).
+  dispatch_back();
 
   // Old-keyboard-firmware auto-switch (flag set by the keyboard reader).
   dispatch_kb_legacy_autoswitch();

@@ -927,6 +927,18 @@
 //                  app }); `_proto_slots()` reports `live` true for every
 //                  slot and gains `needs`; `_proto_launch_pause` refuses
 //                  the LoRa slot (docs/PROTOCOL_ABI.md).
+//                  ALSO this level: Back. Esc on any keyboard, and
+//                  Shift+Backspace on the board's own keyboard, give the
+//                  active window its back (main.cpp dispatch_back) and are
+//                  not passed on as keys: the on-screen keyboard closes,
+//                  else an open dropdown list closes, else the top nav
+//                  scope's declared back runs, else the back button of its
+//                  window is pressed (the one marked with
+//                  LV_OBJ_FLAG_USER_1, else the first labelled Back, Close,
+//                  Cancel, "<", "X", Home, Quit or Exit). `_nav_setup` and
+//                  `_nav_push` take the declared back as one more optional
+//                  argument (lib/nav: the `back` option of nav.replace and
+//                  nav.push, and nav.back_button).
 #define MESHPUNK_FW_API 17
 
 // BLE companion protocol identity (reported in the DEVICE_INFO frame — see

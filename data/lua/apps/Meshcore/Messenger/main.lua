@@ -748,8 +748,8 @@ local function show_nav_help()
 
     box:Label { text = "-- Navigation Help --", w = lvgl.PCT(100) }
     box:Label {
-        text = "When navigating with the trackball or keyboard, press Q to " ..
-               "back out of a selected list or message and return focus to " ..
+        text = "When navigating with the trackball or keyboard, press Q or Esc " ..
+               "to back out of a selected list or message and return focus to " ..
                "the buttons.",
         w = lvgl.PCT(100),
     }
@@ -760,6 +760,7 @@ local function show_nav_help()
         nav.pop()
         overlay:delete()
     end)
+    nav.back_button(close_btn)
 end
 
 -- ── Periodic header refresh ─────────────────────────────────────
@@ -1157,6 +1158,20 @@ local function build_chat(target)
         if on_scroll_settle then on_scroll_settle() end
     end)
 
+    -- Leave message selection: Back (the selection scope's own back) and 'q'.
+    local function exit_msg_select()
+        if not in_msg_select then return end
+        in_msg_select = false
+        pcall(_gridnav_edge_lock, false)
+        nav.pop()
+        -- Selection suppressed any status re-bakes (never mutate the window mid-
+        -- select); it's safe now, so run whatever queued up.
+        if run_rebake and next(rebake_dirty) and not rebake_scheduled then
+            rebake_scheduled = true
+            apps.add_timer { period = 1, cb = function(t) t:delete(); run_rebake() end }
+        end
+    end
+
     bind_msg(msg_list, function()
         if context_menu_open then return end
         if in_msg_select then return end
@@ -1165,23 +1180,13 @@ local function build_chat(target)
         -- trackball STAYS on the edge bubble — it neither wraps to the far end nor
         -- (via the gridnav edge-lock) walks focus out to the Home/Send buttons.
         pcall(_gridnav_edge_lock, true)
-        nav.push(msg_list, { flags = nav.NONE, preserve = true })
+        nav.push(msg_list, { flags = nav.NONE, preserve = true, back = exit_msg_select })
     end)
 
     msg_list:onevent(lvgl.EVENT.KEY, function()
         local indev = lvgl.indev.get_act()
         local key = indev:get_key()
-        if key == 113 then -- 'q' exits message selection
-            in_msg_select = false
-            pcall(_gridnav_edge_lock, false)
-            nav.pop()
-            -- Selection suppressed any status re-bakes (never mutate the window mid-
-            -- select); it's safe now, so run whatever queued up.
-            if run_rebake and next(rebake_dirty) and not rebake_scheduled then
-                rebake_scheduled = true
-                apps.add_timer { period = 1, cb = function(t) t:delete(); run_rebake() end }
-            end
-        end
+        if key == 113 then exit_msg_select() end
     end)
 
     -- Build the live bubble (Object + header + body labels) in `parent`, at

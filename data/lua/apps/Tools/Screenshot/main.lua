@@ -19,6 +19,7 @@
 
 local lvgl  = require("lvgl")
 local apps  = require("lib/apps")
+local nav   = require("lib/nav")
 local utils = require("lib/utils")
 
 local W, H = lvgl.HOR_RES(), lvgl.VER_RES()
@@ -248,7 +249,8 @@ end)
 
 button("Capture this screen", function() shoot(refresh) end)
 
-button("Run in background", function() apps.go_background("screenshot") end)
+-- Back runs it in the background: the overlay stays, as with the home chord.
+nav.back_button(button("Run in background", function() apps.go_background("screenshot") end))
 
 button("Quit (removes overlay)", function()
     apps.close_background("screenshot")

@@ -1,6 +1,7 @@
 local lvgl = require("lvgl")
 local sound = require("lib/sound")
 local apps = require("lib/apps")
+local nav = require("lib/nav")
 
 -- Receive app directory from launcher (e.g. "L:/lua/apps/Games/Flappy Bird")
 local app_dir = ...
@@ -371,14 +372,15 @@ local function on_tap()
 end
 
 -- Any key flaps except the trackball's arrow keys (nudging the trackball must
--- not count as a tap). Trackball click arrives as PRESSED, not KEY.
+-- not count as a tap). Trackball click arrives as PRESSED, not KEY. Esc never
+-- arrives: it is Back, which presses the quit button of the menu and the
+-- game-over board.
 local function on_key()
     if not game.running then return end
     local indev = lvgl.indev.get_act()
     local key = indev and indev:get_key() or 0
     if key == lvgl.KEY.UP or key == lvgl.KEY.DOWN
-       or key == lvgl.KEY.LEFT or key == lvgl.KEY.RIGHT
-       or key == lvgl.KEY.ESC then
+       or key == lvgl.KEY.LEFT or key == lvgl.KEY.RIGHT then
         return
     end
     on_tap()
@@ -409,6 +411,7 @@ enter_menu = function()
 
     local quit = image_button(cont, atlas.button_quit, quit_app)
     quit:set{ align = { type = lvgl.ALIGN.TOP_RIGHT } }
+    nav.back_button(quit)
 
     arm_overlay(cont)
 end
@@ -527,6 +530,7 @@ enter_over = function()
     restart:set{ align = { type = lvgl.ALIGN.BOTTOM_MID, x_ofs = -45, y_ofs = -2 } }
     local quit = image_button(cont, atlas.button_quit, quit_app)
     quit:set{ align = { type = lvgl.ALIGN.BOTTOM_MID, x_ofs = 55, y_ofs = -6 } }
+    nav.back_button(quit)
 
     arm_overlay(cont)
 

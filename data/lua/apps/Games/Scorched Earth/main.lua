@@ -1,5 +1,6 @@
 local lvgl = require("lvgl")
 local apps = require("lib/apps")
+local nav = require("lib/nav")
 
 local app_dir = ...
 
@@ -785,6 +786,7 @@ showGameOver = function(winner)
     }
     exitBtn:clear_flag(lvgl.FLAG.SCROLLABLE)
     exitBtn:add_flag(lvgl.FLAG.CLICKABLE)
+    nav.back_button(exitBtn)   -- an Object, not a button: Back finds it by this mark
     exitBtn:Label{
         text = "Exit",
         text_font = lvgl.BUILTIN_FONT.MONTSERRAT_14,
@@ -884,6 +886,7 @@ local function showMenu(scr)
     }
     exitBtn:clear_flag(lvgl.FLAG.SCROLLABLE)
     exitBtn:add_flag(lvgl.FLAG.CLICKABLE)
+    nav.back_button(exitBtn)   -- an Object, not a button: Back finds it by this mark
     exitBtn:Label{
         text = "Exit",
         text_font = lvgl.BUILTIN_FONT.MONTSERRAT_14,

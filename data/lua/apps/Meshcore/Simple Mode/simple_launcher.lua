@@ -492,21 +492,23 @@ show_chat = function(target)
     -- touch drag scrolls instead — nav.tap) pushes a nav scope onto it, so
     -- the trackball steps bubble to bubble and gridnav scrolls each into
     -- view. NONE + the edge lock keep focus on the edge bubble: no wrap, no
-    -- escape to the Back/Send buttons. 'q' returns to the controls.
+    -- escape to the Back/Send buttons. Back (the scope's own back) and 'q'
+    -- return to the controls.
     local in_msg_select = false
+    local function exit_msg_select()
+        if not in_msg_select then return end
+        in_msg_select = false
+        pcall(_gridnav_edge_lock, false)
+        nav.pop()
+    end
     bind_tap(msg_list, function()
         if in_msg_select then return end
         in_msg_select = true
         pcall(_gridnav_edge_lock, true)
-        nav.push(msg_list, { flags = nav.NONE, preserve = true })
+        nav.push(msg_list, { flags = nav.NONE, preserve = true, back = exit_msg_select })
     end)
     msg_list:onevent(lvgl.EVENT.KEY, function()
-        local indev = lvgl.indev.get_act()
-        if indev:get_key() == 113 and in_msg_select then   -- 'q'
-            in_msg_select = false
-            pcall(_gridnav_edge_lock, false)
-            nav.pop()
-        end
+        if lvgl.indev.get_act():get_key() == 113 then exit_msg_select() end   -- 'q'
     end)
 
     local status_labels = {}   -- own msg table -> its header label (ack updates)

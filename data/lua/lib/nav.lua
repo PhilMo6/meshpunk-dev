@@ -10,11 +10,21 @@
 --   nav.list(list, opts)     -- wire a scroll list's tap→row-select, 'q'→back
 --   nav.tap(obj, fn)         -- tap-not-swipe activation for any widget
 --   nav.scroll_aware(list, on_settle) -> binder(row, fn) -- scroll-aware row taps
+--   nav.back_button(btn)     -- mark the button Back presses in its window
 --
--- opts = { flags = nav.ROLLOVER (default), focus = <child>, preserve = <bool> }.
--- `preserve` keeps a scrolled list's position and focuses the first on-screen
--- row instead of snapping to the top. All calls are safe from inside an event
--- handler — the controller defers the unsafe gridnav bits to a safe point.
+-- opts = { flags = nav.ROLLOVER (default), focus = <child>, preserve = <bool>,
+-- back = <fn> }. `preserve` keeps a scrolled list's position and focuses the
+-- first on-screen row instead of snapping to the top. All calls are safe from
+-- inside an event handler — the controller defers the unsafe gridnav bits to a
+-- safe point.
+--
+-- Back (Esc, or Shift+Backspace on the board's own keyboard) is resolved by
+-- the controller (main.cpp dispatch_back) for the top scope: it runs the
+-- scope's `back` when one was given, else presses the button marked with
+-- nav.back_button in the scope's window, else the first button there labelled
+-- Back, Close, Cancel, "<", "X", Home, Quit or Exit, in that order. `back` is
+-- for a scope with no such button (a list in row-select, a game's pause), or
+-- where Back must do something other than press a button.
 --
 -- Why a stack: a single global container could not represent nesting (a popup
 -- over a view, a row-select list over its controls), so apps hand-rolled a
@@ -35,14 +45,20 @@ nav.NONE         = GRIDNAV_NONE
 -- caller (e.g. apps.delete_view) — nav does not delete it.
 function nav.replace(cont, opts)
     opts = opts or {}
-    _nav_setup(cont, opts.flags or nav.ROLLOVER, opts.preserve)
+    _nav_setup(cont, opts.flags or nav.ROLLOVER, opts.preserve, opts.back)
 end
 
 -- Open a nested scope over the current one. The parent is suspended (dropped
 -- from the focus group; its gridnav deferred-removed) and restored on pop.
 function nav.push(cont, opts)
     opts = opts or {}
-    _nav_push(cont, opts.flags or nav.ROLLOVER, opts.focus, opts.preserve)
+    _nav_push(cont, opts.flags or nav.ROLLOVER, opts.focus, opts.preserve, opts.back)
+end
+
+-- Mark `btn` as the button Back presses in its window, where the label rule
+-- (top of file) would pick another or none.
+function nav.back_button(btn)
+    btn:add_flag(lvgl.FLAG.USER_1)
 end
 
 -- Close the top scope and resume the one beneath it. Delete the closing
@@ -66,16 +82,16 @@ end
 
 -- Wire a scroll list for the touch + trackball/keyboard idiom: a tap (or click)
 -- enters row-select (pushes a scope onto the list so arrows/trackball step
--- through rows), and 'q' returns focus to the controls beneath. Row activation
--- itself is bound by the caller per row (e.g. via a scroll-aware tap binder);
--- this only manages the scope transitions. Returns a function that force-exits
--- row-select (call it before rebuilding the list's rows).
+-- through rows), and 'q' or Back returns focus to the controls beneath. Row
+-- activation itself is bound by the caller per row (e.g. via a scroll-aware tap
+-- binder); this only manages the scope transitions. Returns a function that
+-- force-exits row-select (call it before rebuilding the list's rows).
 function nav.list(list, opts)
     opts = opts or {}
     local entered = false
     -- Leave row-select and resume the controls beneath. No-op when not in select
     -- mode. Returned so a row's own action (e.g. "item chosen") can exit too, not
-    -- just the 'q' key.
+    -- just the 'q' key and Back.
     local function exit_select()
         if not entered then return end
         entered = false
@@ -85,7 +101,8 @@ function nav.list(list, opts)
     list:onevent(lvgl.EVENT.RELEASED, function()
         if entered then return end
         entered = true
-        nav.push(list, { flags = opts.flags or nav.ROLLOVER, preserve = true })
+        nav.push(list, { flags = opts.flags or nav.ROLLOVER, preserve = true,
+                         back = exit_select })
     end)
     list:onevent(lvgl.EVENT.KEY, function()
         if lvgl.indev.get_act():get_key() == 113 then exit_select() end

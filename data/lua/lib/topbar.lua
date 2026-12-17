@@ -164,7 +164,7 @@ local function open_panel()
         pad_all = 4,
         flex = { flex_direction = "column", flex_wrap = "nowrap" },
     }
-    nav.push(panel)
+    nav.push(panel, { back = close_panel })   -- Back closes it, as a tap on the dim area does
 
     panel:Label { text = "Notifications", w = lvgl.PCT(100), h = 20 }
 
@@ -288,7 +288,7 @@ local function open_power_panel()
         pad_all = 4,
         flex = { flex_direction = "column", flex_wrap = "nowrap" },
     }
-    nav.push(panel)
+    nav.push(panel, { back = close_power_panel })   -- Back closes it, as a tap on the dim area does
 
     panel:Label { text = "Power", w = lvgl.PCT(100), h = 20 }
 

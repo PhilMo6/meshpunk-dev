@@ -41,16 +41,22 @@ void input_ui_set_legacy(bool on, bool save);
 bool input_ui_take_topbar_shortcut(void);
 bool input_ui_take_emoji_popup(void);
 bool input_ui_take_home_shortcut(void);
+// Back: Esc from any keyboard, or Shift+Backspace on the board's own keyboard
+// (it has no Esc key); main.cpp's dispatch_back() gives it to the active
+// window. The key is not reported to LVGL.
+bool input_ui_take_back(void);
 
 // ── On-screen keyboard trigger ─────────────────────────────────────────────
 // take: pending-open flag (textarea focused/re-tapped; suppressed while the
 // touch-input mode is OFF). target: the captured textarea — consumers MUST
 // re-validate (lv_obj_is_valid + class check) before every use. set_active
-// guards re-triggering while the OSK is up; release drops the pointer.
+// guards re-triggering while the OSK is up; release drops the pointer;
+// active: the OSK is up.
 bool      input_ui_take_osk(void);
 lv_obj_t* input_ui_osk_target(void);
 void      input_ui_osk_set_active(bool on);
 void      input_ui_osk_release(void);
+bool      input_ui_osk_active(void);
 
 // ── Touch input mode ───────────────────────────────────────────────────────
 // One runtime state shared by the Lua and ELF worlds: what the touchscreen

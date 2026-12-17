@@ -143,10 +143,11 @@ function M.open(root, opts)
         if #disp > 36 then disp = "..." .. disp:sub(-33) end
         c:Label { text = disp, w = lvgl.PCT(100), h = 16 }
 
-        tool(c, "Up", 46, function()
+        -- Back goes up a folder, then to the drives, whose Cancel it presses.
+        nav.back_button(tool(c, "Up", 46, function()
             local p = fileman.parent(cur)
             if p then show_folder(p) else show_drives() end
-        end)
+        end))
         tool(c, "Drives", 60, show_drives)
         tool(c, "Cancel", 60, cancel)
         if mode == "dir" then

@@ -53,6 +53,7 @@ local function open(message, refusal)
         overlay:delete()
     end
     later:onClicked(close)
+    nav.back_button(later)
 
     now:onClicked(function()
         close()

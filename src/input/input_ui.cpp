@@ -245,6 +245,13 @@ static uint32_t s_home_chord_start   = 0;      // 0 = chord not held
 static bool     s_home_chord_fired   = false;  // fired once for this hold
 static bool     s_home_shortcut_pending = false;
 
+// Back (input_ui.h): Esc from any keyboard, or Shift+Backspace on the board's
+// own keyboard, the key modules take as Esc (elf_host.cpp). One Back per
+// press. The key is not reported to LVGL or the _kb_* pollers until it is
+// released, so a Backspace still held after Shift is let go deletes nothing.
+static bool    s_back_pending = false;
+static uint8_t s_back_key     = 0;   // the key that fired Back, until released
+
 bool input_ui_take_topbar_shortcut(void) {
   if (!s_topbar_shortcut_pending) return false;
   s_topbar_shortcut_pending = false;
@@ -260,6 +267,12 @@ bool input_ui_take_emoji_popup(void) {
 bool input_ui_take_home_shortcut(void) {
   if (!s_home_shortcut_pending) return false;
   s_home_shortcut_pending = false;
+  return true;
+}
+
+bool input_ui_take_back(void) {
+  if (!s_back_pending) return false;
+  s_back_pending = false;
   return true;
 }
 
@@ -477,6 +490,7 @@ static void keyboard_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
   // Enter/Backspace positions arrive as base==0x0D/0x08; the mic key is
   // {0,'0'} so its bare press stays dead (ch==0) while sym+mic types '0'.
   uint32_t resolved_key = 0;
+  bool board_bksp = false;   // the board's own keyboard holds Backspace
 
   InputKeyEv evs[INPUT_DEV_KEYS_MAX];
   int ev_n = input_dev_kbd_decode(evs, INPUT_DEV_KEYS_MAX);
@@ -486,6 +500,7 @@ static void keyboard_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
       ch = 0x0D;
     } else if (evs[i].base == 0x08) {
       ch = 0x08;
+      board_bksp = true;
     } else {
       ch = kb_sym_active ? evs[i].sym : evs[i].base;
       if (ch == 0) continue;
@@ -563,6 +578,31 @@ static void keyboard_read_cb(lv_indev_t *indev, lv_indev_data_t *data) {
         else if (z == 0x08) resolved_key = LV_KEY_BACKSPACE;
         else                resolved_key = z;
       }
+    }
+  }
+
+  // ── Back: Esc, or Shift+Backspace on the board's own keyboard ──
+  // Not while the Gamepad app's capture is armed: it takes any key, Esc
+  // included. The key that fired Back stays out of kb_key_state and the
+  // resolved slot until it is released (s_back_key).
+  {
+    if (s_back_key && !kb_key_state[s_back_key]) s_back_key = 0;
+    if (!s_back_key && !s_input_capture_armed) {
+      if (kb_key_state[0x1B] && !kb_key_prev[0x1B]) {
+        s_back_key = 0x1B;
+      } else if (board_bksp && (kb_lshift_active || kb_rshift_active) &&
+                 kb_key_state[0x08] && !kb_key_prev[0x08]) {
+        s_back_key = 0x08;
+      }
+      if (s_back_key) {
+        s_back_pending = true;
+        firmware_note_activity();
+        firmware_wake_restore();
+      }
+    }
+    if (s_back_key) {
+      kb_key_state[s_back_key] = false;
+      if (resolved_key == s_back_key) resolved_key = 0;
     }
   }
 
@@ -1185,6 +1225,7 @@ bool input_ui_take_osk(void) {
 lv_obj_t* input_ui_osk_target(void) { return s_osk_target; }
 void input_ui_osk_set_active(bool on) { s_osk_active = on; }
 void input_ui_osk_release(void) { s_osk_target = NULL; }
+bool input_ui_osk_active(void) { return s_osk_active; }
 
 // ── Touch input mode (contract: input_ui.h) ────────────────────────────────
 static uint8_t s_touch_mode = TOUCH_MODE_OFF;

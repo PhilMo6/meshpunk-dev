@@ -532,7 +532,8 @@ show_main = function()
             show_main()
         end))
 
-        header(tool(content, "Home", lvgl.PCT(18), function() apps.go_home() end))
+        local home_lbl = header(tool(content, "Home", lvgl.PCT(18), function() apps.go_home() end))
+        nav.back_button(home_lbl:get_parent())   -- Back leaves the app, not the page "<"
 
         header(tool(content, "<", lvgl.PCT(12), function() go_page(page - 1) end))
 

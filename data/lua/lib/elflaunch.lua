@@ -71,6 +71,7 @@ local function prompt(title, text, yes_text, on_yes, on_no)
         close()
         if on_no then on_no() end
     end)
+    nav.back_button(no)   -- the popup's dismiss, "OK" included
 end
 
 -- args' -stackkb set to stack_kb's entry for this CPU, when it has one.

@@ -162,10 +162,11 @@ show_browser = function(path)
             return b
         end
 
-        tool("Up", 44, function()
+        -- Back goes up a folder, then to the drives, whose Quit it presses.
+        nav.back_button(tool("Up", 44, function()
             local p = fileman.parent(cur_path)
             if p then show_browser(p) else show_drives() end
-        end)
+        end))
         tool("Drives", 60, show_drives)
         tool("Quit", 50, quit_app)
 
@@ -280,15 +281,15 @@ show_bar = function(keyscope)
     item("Back", 52, back_to_browser)
     item("X", 34, quit_app)
 
-    nav.push(bar)
-    -- ESC closes the toolbar rather than the app: the bar owns the focus while
-    -- it is up, so the viewer's own key handler never sees the press.
+    -- Back and 'q' close the toolbar rather than the app: the bar owns the
+    -- focus while it is up, so the viewer's own key handler never sees 'q'.
+    local function close_bar()
+        hide_bar()
+        lvgl.group.focus_obj(keyscope)
+    end
+    nav.push(bar, { back = close_bar })
     bar:onevent(lvgl.EVENT.KEY, function()
-        local key = lvgl.indev.get_act():get_key()
-        if key == lvgl.KEY.ESC or key == 27 or key == 113 then
-            hide_bar()
-            lvgl.group.focus_obj(keyscope)
-        end
+        if lvgl.indev.get_act():get_key() == 113 then close_bar() end
     end)
 end
 
@@ -306,7 +307,8 @@ show_viewer = function(n)
         }
         keyscope:clear_flag(lvgl.FLAG.SCROLLABLE)
         keyscope:clear_flag(lvgl.FLAG.CLICKABLE)
-        nav.replace(keyscope, { flags = nav.NONE })
+        -- Back returns to the browser, as 'q' does (the toolbar is hidden).
+        nav.replace(keyscope, { flags = nav.NONE, back = back_to_browser })
 
         view:enable_drag(function() show_bar(keyscope) end)
 
@@ -333,7 +335,7 @@ show_viewer = function(n)
                 view:center()
             elseif key == 109 then                                -- m
                 show_bar(keyscope)
-            elseif key == lvgl.KEY.ESC or key == 27 or key == 113 then
+            elseif key == 113 then                                -- q
                 back_to_browser()
             end
         end)

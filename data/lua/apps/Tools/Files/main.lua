@@ -470,10 +470,11 @@ show_browser = function(path)
             return b
         end
 
-        tool("Up", 40, function()
+        -- Back goes up a folder, then to the drives, whose Quit it presses.
+        nav.back_button(tool("Up", 40, function()
             local p = fileman.parent(cur_path)
             if p then show_browser(p) else show_drives() end
-        end)
+        end))
         tool("New", 46, new_menu)
         tool(clip and "Paste*" or "Paste", 58, do_paste)
         tool(select_mode and "Sel:ON" or "Sel", 52, function()
