@@ -125,8 +125,9 @@ uint16_t power_dev_battery_mv(void) {
 // Host mode makes the USB-C port a Type-C source. The AW35615 toggles in SRC
 // mode (Rp at default USB current) and stops on a sink's Rd; only then, and
 // only while VBUS is below 4.0 V (nothing else is powering it), OTG_EN
-// (expander P13) switches 5 V onto VBUS. The measured CC pin rising above
-// 1.6 V means the sink's Rd is gone: OTG_EN goes low and VBUS is discharged.
+// (expander P13) switches 5 V onto VBUS. The measured CC pin above 1.6 V for
+// USB_SRC_DETACH_MS (the Type-C detach debounce) means the sink's Rd is gone:
+// OTG_EN goes low and VBUS is discharged.
 // Outside host mode the chip is at its reset defaults, Rd on both CC pins: a
 // sink, which is what a charger needs before it supplies the board. The chip
 // keeps its registers across an ESP32 reset, so boot and power-off reset it.
@@ -305,22 +306,47 @@ static void usb_src_armed(void) {
   usbc_log("device attached (CC%u): 5 V on, VBUS up in %d ms", (unsigned)cc, up_ms);
 }
 
+// The Type-C detach debounce (tPDDebounce, 10 to 20 ms): the CC pin above the
+// threshold counts as the sink's Rd gone only when it stays there this long.
+#define USB_SRC_DETACH_MS 20
+
 static void usb_src_sourcing(void) {
-  bool vbus = true;
-  bool open = false;
-  if (!aw35615_status(&vbus, &open)) {
+  bool    vbus = true;
+  bool    open = false;
+  uint8_t s0   = 0;
+  if (!aw35615_status(&vbus, &open, &s0)) {
     usb_src_fail("AW35615 read (STATUS0)");
     return;
   }
   if (open) {
     unsigned cc = s_usb_cc;
+    // The pin is read again every 2 ms. Back below the threshold within
+    // USB_SRC_DETACH_MS, the device stays powered, and the line says how
+    // long it took and gives STATUS0 as first read and as read back.
+    uint32_t t0 = millis();
+    for (;;) {
+      delay(2);
+      bool    still = true;
+      uint8_t s1    = 0;
+      if (!aw35615_status(nullptr, &still, &s1)) {
+        usb_src_fail("AW35615 read (STATUS0)");
+        return;
+      }
+      uint32_t t = millis() - t0;
+      if (!still) {
+        usbc_log("CC%u above 1.6 V, back below within %lu ms (STATUS0 %02X, then %02X): device kept",
+                 cc, (unsigned long)t, s0, s1);
+        return;
+      }
+      if (t >= USB_SRC_DETACH_MS) break;
+    }
     int ms = usb_vbus_off();
     if (ms >= 0)
-      usbc_log("device removed (CC%u): 5 V off, VBUS below 4.0 V in %d ms", cc, ms);
+      usbc_log("device removed (CC%u, STATUS0 %02X): 5 V off, VBUS below 4.0 V in %d ms", cc, s0, ms);
     else if (ms == -1)
-      usbc_log("device removed (CC%u): 5 V off, VBUS still 4.0 V+ after 500 ms", cc);
+      usbc_log("device removed (CC%u, STATUS0 %02X): 5 V off, VBUS still 4.0 V+ after 500 ms", cc, s0);
     else
-      usbc_log("device removed (CC%u): 5 V off; AW35615 read failed in discharge", cc);
+      usbc_log("device removed (CC%u, STATUS0 %02X): 5 V off; AW35615 read failed in discharge", cc, s0);
     usb_src_rearm();
     return;
   }

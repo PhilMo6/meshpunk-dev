@@ -124,11 +124,12 @@ bool aw35615_source_hold(uint8_t cc) {
          wr(REG_CONTROL2, CTL2_MANUAL);
 }
 
-bool aw35615_status(bool* vbus_ok, bool* cc_above) {
+bool aw35615_status(bool* vbus_ok, bool* cc_above, uint8_t* raw) {
   uint8_t s0 = 0;
   if (!rd(REG_STATUS0, &s0)) return false;
   if (vbus_ok)  *vbus_ok  = (s0 & STATUS0_VBUSOK) != 0;
   if (cc_above) *cc_above = (s0 & STATUS0_COMP) != 0;
+  if (raw)      *raw      = s0;
   return true;
 }
 

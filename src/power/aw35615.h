@@ -41,8 +41,9 @@ bool aw35615_source_hold(uint8_t cc);
 
 // STATUS0: *vbus_ok = VBUSOK (VBUS at or above 4.0 V); *cc_above = COMP (the
 // measured CC pin above the MDAC threshold — while holding, the sink's Rd is
-// gone). Either pointer may be null.
-bool aw35615_status(bool* vbus_ok, bool* cc_above);
+// gone); *raw = the byte (bit 7 VBUSOK, 5 COMP, 1:0 BC_LVL). Any pointer may
+// be null.
+bool aw35615_status(bool* vbus_ok, bool* cc_above, uint8_t* raw = nullptr);
 
 // VBUS discharge through the 660 ohm resistor (CONTROL5 VBUS_DIS_SEL 01,
 // written with CONTROL4 EN_PAR_CFG set); off clears both registers.
