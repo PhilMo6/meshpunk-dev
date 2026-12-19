@@ -881,6 +881,13 @@
 //                  around a write; transfers stay in flight across it. A
 //                  driver built for an earlier level-17 core with all three
 //                  NULL was never paused there either.
+//                  ALSO this level, a driver's own files: the driver ABI's
+//                  `file_open` and `file_create` take a bare file name for
+//                  a file in the driver's own folder, on the drive it is
+//                  installed on (L:/usb_drivers/<driver> or
+//                  S:/meshpunk/usb_drivers/<driver>). Paths an app gives a
+//                  driver are as before: "S:/..." or "L:/..." to read,
+//                  "S:/..." to create.
 //                  ALSO this level, plugin ABI 4 (src/plugin/plugin_abi.h):
 //                  the screen copy for plugins, `screen_open`,
 //                  `screen_close`, `screen_info`, `screen_take` and

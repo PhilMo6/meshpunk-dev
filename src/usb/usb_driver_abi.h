@@ -233,9 +233,12 @@ typedef struct UsbHostApi {
     uint32_t (*command)(const void* self, uint8_t* buf, uint32_t cap, uint32_t* seq);
 
     // ── File access ─────────────────────────────────────────────────────────
-    // One open file per driver. file_open (reading, "S:/..." or "L:/...")
-    // and file_create (writing, truncating; "S:/..." only) each close a file
-    // the driver already has open; the core
+    // One open file per driver. A bare file name (no drive, no folder) is a
+    // file in the driver's own folder, on the drive it is installed on
+    // (L:/usb_drivers/<driver> or S:/meshpunk/usb_drivers/<driver>): file_open
+    // (reading) and file_create (writing, truncating) both take one. A path
+    // an app gave the driver: file_open "S:/..." or "L:/...", file_create
+    // "S:/..." only. Each closes a file the driver already has open; the core
     // closes it when the driver unloads. file_read returns the bytes read,
     // 0 at end of file, -1 on error; file_write returns the bytes written or
     // -1. usb_task context.

@@ -41,8 +41,7 @@
 // game's task stack is taken from: the L2's largest internal block was
 // 31,732 B with host mode off.
 //
-// Every function here runs in usb_task. The traffic is bulk only, so the
-// driver is flash-guard-exempt (busy/park/resume NULL).
+// Every function here runs in usb_task. The traffic is bulk only.
 
 #include <stdint.h>
 #include <string.h>
@@ -390,14 +389,15 @@ static void edid_parse(void) {
     }
 }
 
+// edid.bin in the driver's own folder, on the drive it is installed on.
 static void edid_save(void) {
-    if (!s_hapi->file_create(&usbdrv_ops, "S:/meshpunk/udl_edid.bin")) {
-        ulog("udl: EDID not saved (no SD card)");
+    if (!s_hapi->file_create(&usbdrv_ops, "edid.bin")) {
+        ulog("udl: EDID not saved (the driver's folder took no file)");
         return;
     }
     s_hapi->file_write(&usbdrv_ops, s_edid, s_edid_len);
     s_hapi->file_close(&usbdrv_ops);
-    ulog("udl: EDID saved to S:/meshpunk/udl_edid.bin (%u bytes)", (unsigned)s_edid_len);
+    ulog("udl: EDID saved to edid.bin in the driver's folder (%u bytes)", (unsigned)s_edid_len);
 }
 
 static void edid_restart(void) {
@@ -1073,7 +1073,7 @@ extern "C" const UsbDriverDesc usbdrv_ops = {
     0,                                    // want: whenever probed
     &udl_start,
     &udl_stop,
-    0, 0, 0,                              // bulk only: flash-guard-exempt
+    0, 0, 0,                              // busy, park, resume
     &udl_tick,
     &udl_status,
 };

@@ -2001,17 +2001,39 @@ static uint32_t api_command(const void* self, uint8_t* buf, uint32_t cap, uint32
     return n;
 }
 
-// ── Driver file access (read-only; usb_task) ─────────────────────────────────
+// ── Driver file access (usb_task) ────────────────────────────────────────────
+
+// A driver's file path as a VFS path in out. "S:/..." is the SD card,
+// "L:/..." the internal drive (only when internal_ok); a bare file name (no
+// drive, no folder) is the driver's own folder on the drive it is installed
+// on: base/dir, L:/usb_drivers/<dir> or S:/meshpunk/usb_drivers/<dir> (a
+// built-in driver has none). *sd: the file is on the SD card (the SPI lock).
+static bool drv_file_path(const DrvSlot* s, const char* path, bool internal_ok,
+                          char* out, size_t n, bool* sd) {
+    if (!path || !path[0]) return false;
+    int len;
+    if (strncmp(path, "S:/", 3) == 0) {
+        *sd = true;
+        len = snprintf(out, n, "/sd/%s", path + 3);
+    } else if (strncmp(path, "L:/", 3) == 0) {
+        if (!internal_ok) return false;
+        *sd = false;
+        len = snprintf(out, n, "/littlefs/%s", path + 3);
+    } else {
+        if (strchr(path, ':') || strchr(path, '/') || !s->base || !s->dir[0]) return false;
+        *sd = strncmp(s->base, "S:/", 3) == 0;
+        len = snprintf(out, n, "%s%s/%s/%s", *sd ? "/sd/" : "/littlefs/", s->base + 3, s->dir, path);
+    }
+    return len > 0 && (size_t)len < n;
+}
 
 static bool api_file_open(const void* self, const char* path) {
     DrvSlot* s = slot_by_desc(self);
-    if (!s || !path) return false;
-    slot_file_close(s);
+    if (!s) return false;
     char p[192];
     bool sd;
-    if (strncmp(path, "S:/", 3) == 0)      { sd = true;  snprintf(p, sizeof(p), "/sd/%s", path + 3); }
-    else if (strncmp(path, "L:/", 3) == 0) { sd = false; snprintf(p, sizeof(p), "/littlefs/%s", path + 3); }
-    else return false;
+    if (!drv_file_path(s, path, true, p, sizeof(p), &sd)) return false;
+    slot_file_close(s);
     if (sd) sd_spi_take();
     FILE* f = fopen(p, "rb");
     long size = -1;
@@ -2057,24 +2079,26 @@ static void api_file_close(const void* self) {
     if (s) slot_file_close(s);
 }
 
-// SD only: see the ABI header.
+// A bare file name (the driver's own folder) or "S:/..." (a path an app
+// chose): see the ABI header.
 static bool api_file_create(const void* self, const char* path) {
     DrvSlot* s = slot_by_desc(self);
-    if (!s || !path || strncmp(path, "S:/", 3) != 0) return false;
-    slot_file_close(s);
+    if (!s) return false;
     char p[192];
-    snprintf(p, sizeof(p), "/sd/%s", path + 3);
-    sd_spi_take();
+    bool sd;
+    if (!drv_file_path(s, path, false, p, sizeof(p), &sd)) return false;
+    slot_file_close(s);
+    if (sd) sd_spi_take();
     FILE* f = fopen(p, "wb");
     int err = errno;
     if (f) setvbuf(f, NULL, _IOFBF, 4096);
-    sd_spi_release();
+    if (sd) sd_spi_release();
     if (!f) {
         ulog("drv file create %s: %s", path, strerror(err));
         return false;
     }
     s->file      = f;
-    s->file_sd   = true;
+    s->file_sd   = sd;
     s->file_size = 0;
     return true;
 }
