@@ -15,6 +15,8 @@ local body = [[
 
 - Alt + Backspace (hold ~1.5s): quit to home - closes the current app and returns to the launcher home page. The same chord quits a running native game (Doom, GameBoy, PICO-8, DOS).
 
+- Q, E, Z, X (in a game with a d-pad): diagonals - each presses two directions at once: up-left, up-right, down-left, down-right (in Doom, forward or backward with a strafe). Change them in the game's Controls.
+
 - Esc, or Shift + Backspace on a built-in keyboard: Back - closes the on-screen keyboard, the popup or panel that is open, or the screen you are on, as its own Back, Close or Cancel button would. On an app's main screen it presses the app's own Home or Quit.
 
 - q: backs out of selection modes - message selection in a chat, row-select lists, and the Map app.

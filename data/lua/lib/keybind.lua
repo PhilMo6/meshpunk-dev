@@ -15,6 +15,8 @@
 --       on_back = function() create_main_screen() end,
 --       on_save = function() save_config() end,
 --       trackball = { momentum=true, impulse=15, friction=82, thresh=4 },
+--       diagonals = { up="fwd", down="back", left="sleft", right="sright" },
+--                      -- optional: the moves' ids when not up/down/left/right
 --   }
 --   kb:open()              -- Controls screen
 --   kb:keymap_string()     -- "AD=77+81,..." for -keymap (nil when nothing bound)
@@ -161,6 +163,32 @@ function M.new(opts)
             def1 = key_code(a.key1), def2 = key_code(a.key2),
         }
     end
+    -- The diagonals: one key presses two moves at once. Appended to every
+    -- launcher that has the four moves, after its own actions (ids up, down,
+    -- left and right, or the ones opts.diagonals names; opts.diagonals =
+    -- false: none), with keys around WASD: q e z x. A diagonal has `pair`,
+    -- the two moves' ids, instead of an out: its outputs are theirs, taken
+    -- when the keymap string is built (the firmware's keymap gives one key
+    -- both).
+    if opts.diagonals ~= false then
+        local dg = type(opts.diagonals) == "table" and opts.diagonals
+                   or { up = "up", down = "down", left = "left", right = "right" }
+        local by = {}
+        for _, a in ipairs(self.actions) do by[a.id] = a end
+        local u, d, l, r = by[dg.up], by[dg.down], by[dg.left], by[dg.right]
+        if u and d and l and r then
+            local DIAG = {
+                { "up_left",    u, l, "q" }, { "up_right",   u, r, "e" },
+                { "down_left",  d, l, "z" }, { "down_right", d, r, "x" },
+            }
+            for _, g in ipairs(DIAG) do
+                self.actions[#self.actions + 1] = {
+                    id = g[1], label = g[2].label .. " + " .. g[3].label,
+                    pair = { g[2].id, g[3].id }, def1 = M.KEYS[g[4]],
+                }
+            end
+        end
+    end
     -- Appended here rather than by each launcher, so every module gains the
     -- same exit and none can drift out of having one. 'y' is deliberately far
     -- from WASD.
@@ -192,11 +220,35 @@ function M.new(opts)
     return self
 end
 
+-- A diagonal's key that one of the other actions also holds (a launcher
+-- default, or a binding saved before the diagonals existed) is taken off the
+-- diagonal: a key belongs to one action (Kb:pick). Run when the defaults are
+-- set, when the Controls screen opens and when the keymap string is built
+-- (the bindings may have come from a saved file in between).
+function Kb:free_diagonal_keys()
+    local taken = {}
+    for _, a in ipairs(self.actions) do
+        local b = self.bind[a.id]
+        if not a.pair then
+            if b.key1 then taken[b.key1] = true end
+            if b.key2 then taken[b.key2] = true end
+        end
+    end
+    for _, a in ipairs(self.actions) do
+        local b = self.bind[a.id]
+        if a.pair then
+            if b.key1 and taken[b.key1] then b.key1 = nil end
+            if b.key2 and taken[b.key2] then b.key2 = nil end
+        end
+    end
+end
+
 function Kb:reset_defaults()
     self.bind = {}
     for _, a in ipairs(self.actions) do
         self.bind[a.id] = { key1 = a.def1, key2 = a.def2 }
     end
+    self:free_diagonal_keys()
     if self.trk_def then
         self.trk = {
             momentum = self.trk_def.momentum,
@@ -216,39 +268,54 @@ function Kb:get(id) return self.bind[id] end
 
 -- ── launch arguments ────────────────────────────────────────────────────────
 
--- "OUT=IN[+ALT_IN],..." — the firmware keymap is a pure remapper (unmapped
--- codes pass through unchanged), so only real bindings are emitted. nil when
--- nothing is bound: the caller then omits -keymap entirely.
+-- "OUT[/OUT2]=IN[+ALT_IN],..." — the firmware keymap is a pure remapper
+-- (unmapped codes pass through unchanged), so only real bindings are
+-- emitted. A diagonal is OUT/OUT2: its two moves' outs. Diagonals come last:
+-- a firmware that does not read the /OUT2 form stops at the first one and
+-- keeps every other binding. nil when nothing is bound: the caller then
+-- omits -keymap entirely.
 --
 -- opts (optional): opts.outs = { [action id] = out code } replaces those
 -- actions' outs for this launch, and opts.skip = { [key code] = true } leaves
 -- those keys unbound on the actions opts.outs names, so they reach the module
--- as themselves.
+-- as themselves. A diagonal follows its moves: their replaced outs, and the
+-- skip when either of them is named.
 function Kb:keymap_string(opts)
+    self:free_diagonal_keys()
     local outs = opts and opts.outs or {}
     local skip = opts and opts.skip or {}
-    local parts = {}
+    local by = {}
+    for _, a in ipairs(self.actions) do by[a.id] = a end
+    local function out_of(id) return outs[id] or by[id].out end
+    local parts, diag = {}, {}
     for _, a in ipairs(self.actions) do
         local b = self.bind[a.id]
         local k1, k2 = b and b.key1, b and b.key2
-        local out = outs[a.id]
-        if out then
+        local swapped, out_text
+        if a.pair then
+            swapped = outs[a.pair[1]] ~= nil or outs[a.pair[2]] ~= nil
+            out_text = string.format("%02X/%02X", out_of(a.pair[1]), out_of(a.pair[2]))
+        else
+            swapped = outs[a.id] ~= nil
+            out_text = string.format("%02X", out_of(a.id))
+        end
+        if swapped then
             if k1 and skip[k1] then k1 = nil end
             if k2 and skip[k2] then k2 = nil end
-        else
-            out = a.out
         end
         if k1 or k2 then
-            local s = string.format("%02X=", out)
+            local s = out_text .. "="
             if k1 then
                 s = s .. string.format("%02X", k1)
                 if k2 then s = s .. string.format("+%02X", k2) end
             else
                 s = s .. string.format("%02X", k2)
             end
-            parts[#parts + 1] = s
+            local list = a.pair and diag or parts
+            list[#list + 1] = s
         end
     end
+    for _, s in ipairs(diag) do parts[#parts + 1] = s end
     if #parts == 0 then return nil end
     return table.concat(parts, ",")
 end
@@ -321,6 +388,7 @@ end
 
 -- Controls overview: one label + two key buttons per action.
 function Kb:open()
+    self:free_diagonal_keys()
     self.show_screen(function(c)
         self:heading(c, self.title)
 

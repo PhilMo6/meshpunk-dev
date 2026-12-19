@@ -162,8 +162,8 @@ static volatile bool  s_input_task_run = false;
 // vice-versa on the read side), which matters with the ends on different cores.
 static portMUX_TYPE s_kq_mux = portMUX_INITIALIZER_UNLOCKED;
 
-static void kq_push(unsigned char key, int pressed) {
-    portENTER_CRITICAL(&s_kq_mux);
+// The push itself; the caller holds s_kq_mux.
+static void kq_push_locked(unsigned char key, int pressed) {
     int next = (kq_head + 1) % KEY_QUEUE_SIZE;
     if (next != kq_tail) {      // else full: drop
         key_queue[kq_head].key = key;
@@ -171,6 +171,46 @@ static void kq_push(unsigned char key, int pressed) {
         __sync_synchronize();   // publish the slot before advancing head
         kq_head = next;
     }
+}
+
+// Module key codes held, by how many sources hold each: board keys (one or
+// two codes each through the keymap), injected keys (USB and Bluetooth
+// keyboards, the gamepads) and touch zones. out_edge sends a code's press
+// when the first source takes it and its release when the last one lets go,
+// so a key released while another still holds the same code (W and Q both
+// on Up) does not release it. A release with no source holding the code
+// sends nothing: the module never saw its press. Under s_kq_mux, with the
+// push, so two producers cannot reorder a press and its release.
+static uint8_t s_out_held[256];
+
+static void out_edge(uint8_t out, bool pressed) {
+    portENTER_CRITICAL(&s_kq_mux);
+    if (pressed) {
+        if (s_out_held[out] == 0) kq_push_locked(out, 1);
+        if (s_out_held[out] < 255) s_out_held[out]++;
+    } else if (s_out_held[out] > 0) {
+        if (--s_out_held[out] == 0) kq_push_locked(out, 0);
+    }
+    portEXIT_CRITICAL(&s_kq_mux);
+}
+
+// Every held code released to the module and the counts cleared.
+static void out_release_all(void) {
+    portENTER_CRITICAL(&s_kq_mux);
+    for (int o = 0; o < 256; o++) {
+        if (!s_out_held[o]) continue;
+        s_out_held[o] = 0;
+        kq_push_locked((unsigned char)o, 0);
+    }
+    portEXIT_CRITICAL(&s_kq_mux);
+}
+
+// An empty queue and nothing held: a module's start.
+static void kq_reset(void) {
+    portENTER_CRITICAL(&s_kq_mux);
+    kq_head = 0;
+    kq_tail = 0;
+    memset(s_out_held, 0, sizeof(s_out_held));
     portEXIT_CRITICAL(&s_kq_mux);
 }
 
@@ -350,38 +390,49 @@ int host_key_mods(void) { return s_key_mods; }
 // PURE REMAPPER: a zero entry means "no remap" and the key passes through
 // unchanged (modules ignore codes they don't know). Only mapped keys are
 // translated. Default is passthrough mode (no table lookup at all).
+// keymap_table2: a second code the same key presses with the first (a
+// diagonal: one key, two directions); 0 = none.
 // ---------------------------------------------------------------------------
 static uint8_t keymap_table[INPUT_STATE_SIZE];
+static uint8_t keymap_table2[INPUT_STATE_SIZE];
 static bool keymap_passthrough = true;   // default: all keys pass through as-is
 
-// Parse a keymap string: "AD=77+81,AF=73+82,A0=61,..."
-// Format: OUTPUT_HEX=INPUT_HEX[+ALT_INPUT_HEX], comma-separated.
+// Parse a keymap string: "AD=77+81,AF=73+82,AD/AF=71,..."
+// Format: OUTPUT_HEX[/OUTPUT2_HEX]=INPUT_HEX[+ALT_INPUT_HEX], comma-
+// separated, two hex digits each. A key named in two entries keeps the
+// last one. Reading stops at the first entry not in this form.
 static void parse_keymap_arg(const char* str) {
     memset(keymap_table, 0, sizeof(keymap_table));
+    memset(keymap_table2, 0, sizeof(keymap_table2));
     if (!str || !*str) return;
 
     const char* p = str;
     while (*p) {
-        // Parse output keycode and primary input key (2 hex digits each)
-        unsigned out = 0, key1 = 0, key2 = 0;
-        if (sscanf(p, "%2x=%2x", &out, &key1) < 2) break;
-        if (key1 < INPUT_STATE_SIZE)
-            keymap_table[key1] = (uint8_t)out;
-
-        // Advance past "OO=KK"
-        const char* plus = strchr(p, '+');
-        const char* comma = strchr(p, ',');
-
-        // Check for +ALT before the next comma (or end of string)
-        if (plus && (!comma || plus < comma)) {
-            if (sscanf(plus + 1, "%2x", &key2) == 1) {
-                if (key2 < INPUT_STATE_SIZE)
-                    keymap_table[key2] = (uint8_t)out;
-            }
+        unsigned out = 0, out2 = 0, key1 = 0, key2 = 0;
+        bool has2 = false;
+        int n = 0;
+        if (sscanf(p, "%2x%n", &out, &n) < 1) break;
+        p += n;
+        if (*p == '/') {
+            if (sscanf(p + 1, "%2x%n", &out2, &n) < 1) break;
+            p += 1 + n;
+        }
+        if (*p != '=') break;
+        if (sscanf(p + 1, "%2x%n", &key1, &n) < 1) break;
+        p += 1 + n;
+        if (*p == '+') {
+            if (sscanf(p + 1, "%2x%n", &key2, &n) < 1) break;
+            p += 1 + n;
+            has2 = true;
+        }
+        keymap_table[key1]  = (uint8_t)out;
+        keymap_table2[key1] = (uint8_t)out2;
+        if (has2) {
+            keymap_table[key2]  = (uint8_t)out;
+            keymap_table2[key2] = (uint8_t)out2;
         }
 
-        // Advance to next entry
-        if (comma) p = comma + 1;
+        if (*p == ',') p++;
         else break;
     }
 }
@@ -671,10 +722,11 @@ static void poll_input(bool kb_only = false) {
     // The mice's right button is key 0x95 in every mode, sampled every tick.
     if (input_pointer_buttons() & INPUT_POINTER_RIGHT) cur_state[0x95] = true;
 
-    // ALT+ENTER (rising edge) flips the binding layer. Anything held across
-    // the flip is released under the OLD mapping first, or the guest would
-    // get a release for a key it never saw pressed and latch it down; the
-    // edge loop below then re-presses it under the new mapping.
+    // ALT+ENTER (rising edge) flips the binding layer. Every code held
+    // across the flip is released first (out_release_all), or the guest
+    // would keep a code down that no key releases under the new mapping; the
+    // edge loop below then re-presses the board keys still held under the
+    // new mapping.
     // Rising edge, plus a debounce window. The matrix is a polled LEVEL so it
     // does not suffer the trackball's every-falling-edge problem -- but a key
     // that bounces across two 10ms polls, or a single dropped I2C matrix read
@@ -691,12 +743,7 @@ static void poll_input(bool kb_only = false) {
         && !keymap_passthrough
         && (uint32_t)(millis() - alt_enter_last_ms) >= 300) {
         alt_enter_last_ms = millis();
-        for (int i = 0; i < INPUT_STATE_SIZE; i++) {
-            if (!prev_key_state[i]) continue;
-            uint8_t out = s_kb_layer_on ? keymap_table[i] : 0;
-            if (!out) out = (uint8_t)i;
-            kq_push(out, 0);
-        }
+        out_release_all();
         memset(prev_key_state, 0, INPUT_STATE_SIZE);
         s_kb_layer_on = !s_kb_layer_on;
         host_kb_blink();        // one blink acknowledges the flip
@@ -706,15 +753,18 @@ static void poll_input(bool kb_only = false) {
 
     // Edge detection: generate press/release events for changed keys.
     // In passthrough mode (default), all keys are pushed as-is. In keymap
-    // mode the table is a pure remapper: mapped keys translate, everything
-    // else passes through unchanged (unknown codes are ignored by modules).
+    // mode the table is a pure remapper: mapped keys translate (to one code,
+    // or two for a key with a second), everything else passes through
+    // unchanged (unknown codes are ignored by modules). Codes go out
+    // counted (out_edge).
     for (int i = 0; i < INPUT_STATE_SIZE; i++) {
         if (cur_state[i] != prev_key_state[i]) {
-            uint8_t out;
+            uint8_t out, out2 = 0;
             if (keymap_passthrough || !s_kb_layer_on) {
                 out = (uint8_t)i;  // pass through as-is
             } else {
-                out = keymap_table[i];
+                out  = keymap_table[i];
+                out2 = keymap_table2[i];
                 if (!out) out = (uint8_t)i;   // unmapped: pass through
             }
             // Quit binding: swallowed on BOTH edges, so no module ever sees a
@@ -731,8 +781,8 @@ static void poll_input(bool kb_only = false) {
                 if (cur_state[i]) s_shot_requested = true;
                 continue;
             }
-            if (out)
-                kq_push(out, cur_state[i] ? 1 : 0);
+            if (out)  out_edge(out, cur_state[i]);
+            if (out2) out_edge(out2, cur_state[i]);
         }
     }
     memcpy(prev_key_state, cur_state, INPUT_STATE_SIZE);
@@ -811,7 +861,7 @@ static void poll_input(bool kb_only = false) {
                 } else if (s_osk_hover) {
                     uint8_t k = s_osk_hover; // the key it lifted on
                     s_osk_hover = 0;
-                    if (zone_out_is_key(k)) { kq_push(k, 1); kq_push(k, 0); }
+                    if (zone_out_is_key(k)) { out_edge(k, true); out_edge(k, false); }
                 }
             } else {
                 // Controller: diff the held SET so a direction and a button
@@ -823,14 +873,14 @@ static void poll_input(bool kb_only = false) {
                     uint8_t o = s_zone_prev[i];
                     bool still = false;
                     for (int j = 0; j < cn && !still; j++) still = (cur[j] == o);
-                    if (!still && zone_out_is_key(o)) kq_push(o, 0);
+                    if (!still && zone_out_is_key(o)) out_edge(o, false);
                 }
                 for (int j = 0; j < cn; j++) {
                     uint8_t o = cur[j];
                     bool was = false;
                     for (int i = 0; i < s_zone_prev_n && !was; i++)
                         was = (s_zone_prev[i] == o);
-                    if (!was && zone_out_is_key(o)) kq_push(o, 1);
+                    if (!was && zone_out_is_key(o)) out_edge(o, true);
                 }
                 s_zone_prev_out = cn > 0 ? cur[0] : 0;
             }
@@ -865,7 +915,7 @@ static void poll_input(bool kb_only = false) {
             if (!host_osk_active()) {
                 for (int i = 0; i < s_zone_prev_n; i++)   // release every held
                     if (zone_out_is_key(s_zone_prev[i]))
-                        kq_push(s_zone_prev[i], 0);        // across table swaps
+                        out_edge(s_zone_prev[i], false);   // across table swaps
             }
             s_zone_prev_out = 0;
             s_zone_prev_n   = 0;
@@ -927,7 +977,7 @@ static void elf_input_task_body(void* param) {
 // runs; idempotent if already running.
 static void elf_input_start() {
     if (s_input_task) return;
-    kq_head = kq_tail = 0;
+    kq_reset();
     memset(prev_key_state, 0, INPUT_STATE_SIZE);
     esc_held = false;
     s_usb_bs_down = false;
@@ -1040,14 +1090,15 @@ void elf_input_inject(unsigned char key, int pressed) {
     if (key == 0x08) s_usb_bs_down  = (pressed != 0);  // exit-hold, pre-keymap
     if (key == 0x8C) s_usb_alt_down = (pressed != 0);  // exit-hold Alt (USB kbd)
     if (!s_input_task_run) return;
-    uint8_t out;
+    uint8_t out, out2 = 0;
     // !s_kb_layer_on mirrors poll_input: with the binding layer off a USB
     // keyboard types raw too, so a bound key (quit included) cannot fire while
     // the user is at a prompt.
     if (keymap_passthrough || !s_kb_layer_on) {
         out = key;
     } else {
-        out = keymap_table[key];
+        out  = keymap_table[key];
+        out2 = keymap_table2[key];
         if (!out) out = key;    // unmapped: pass through (as poll_input)
     }
     if (out == HOST_KEY_QUIT) {
@@ -1058,7 +1109,8 @@ void elf_input_inject(unsigned char key, int pressed) {
         if (pressed) s_shot_requested = true;
         return;
     }
-    if (out) kq_push(out, pressed ? 1 : 0);
+    if (out)  out_edge(out, pressed != 0);
+    if (out2) out_edge(out2, pressed != 0);
 }
 
 // ── Dynamic USB driver modules (loaded by usb_core at device attach) ────────
@@ -3407,7 +3459,7 @@ int elf_host_run_pending(void) {
 
     // Reset input state and load keymap
     memset(prev_key_state, 0, INPUT_STATE_SIZE);
-    kq_head = kq_tail = 0;
+    kq_reset();
     esc_held = false;
     s_kb_toggle_enabled = false;   // opt-in: set below by -kbtoggle
     s_kb_layer_on = true;
