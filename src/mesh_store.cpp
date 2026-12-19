@@ -18,7 +18,7 @@ extern "C" {
 #include <stdarg.h>
 
 #include "meshpunk_sync.h"   // SLog, sd_spi_take / sd_spi_release, SPI lock, meshpunk_gps_last_fix
-#include "usb_manager.h"     // UsbFlashGuardIf, usbdrive_active
+#include "usb_manager.h"     // usbdrive_active
 #include "notify.h"          // notify_post: the bell notice of a failed write
 
 // Declared here, not through emoji_font.h: that header includes lvgl.h.
@@ -594,7 +594,6 @@ static void append_msg_text(fs::FS* storage, const String& prefix,
                             const String& fpath, const StoredMsg& m, int cap) {
     if (!storage) return;
     bool is_sd = (storage != &LittleFS);
-    UsbFlashGuardIf _g(!is_sd);   // LittleFS backend: internal-flash write
     if (is_sd) sd_spi_take();
     if (!wb_put(storage, fpath, WB_MSGLOG, true, fill_msg, &m)) {
         ensure_messages_dir(storage, prefix);
@@ -672,7 +671,6 @@ static void append_path_record(fs::FS* storage, const String& msg_log_path,
                                const uint8_t* hash, const ObservedPath& op) {
     if (!storage) return;
     bool is_sd = (storage != &LittleFS);
-    UsbFlashGuardIf _g(!is_sd);   // LittleFS backend: internal-flash write
     if (is_sd) sd_spi_take();
     String spath = paths_sidecar_for(msg_log_path);
     PathRec pr = { hash, &op };
@@ -986,7 +984,6 @@ static bool append_routing_record(fs::FS* storage, const String& prefix,
     String logpath = route_dir(prefix) + "/" + datestr + ".log";
 
     bool is_sd = (storage != &LittleFS);
-    UsbFlashGuardIf _g(!is_sd);   // LittleFS backend: internal-flash write
     if (is_sd) sd_spi_take();
     bool new_day = false;
     RouteRec rr = { rec, len };
@@ -1405,7 +1402,6 @@ void set_namespace(const char* ns) {
     SS().prune_due = true;
     if (!SS().storage) return;
     const bool is_sd = (SS().storage != &LittleFS);
-    UsbFlashGuardIf _g(!is_sd);   // LittleFS backend: a recovery writes flash
     if (is_sd) sd_spi_take();
     recover_tmp_files(SS().storage, messages_dir(SS().prefix));
     if (is_sd) sd_spi_release();
@@ -1771,11 +1767,7 @@ void prune_step(uint32_t now_ts) {
         if (SS().sweep_cutoff == 0) return;
         bool is_sd = (SS().storage != &LittleFS);
         MESH_LOCK();
-        // Guard INSIDE MESH_LOCK — lock order everywhere is MESH_LOCK, then
-        // the flash guard (the mesh-task append paths already take the guard
-        // under MESH_LOCK; taking them in the other order here would deadlock).
         {
-            UsbFlashGuardIf _g(!is_sd);   // LittleFS backend: deletes write flash
             if (is_sd) sd_spi_take();
             prune_routing_logs(SS().storage, SS().prefix, SS().sweep_cutoff);  // quick deletes
             SS().sweep_count = collect_message_logs(SS().storage, SS().prefix, SS().sweep_files, 64);
@@ -1790,8 +1782,6 @@ void prune_step(uint32_t now_ts) {
     bool is_sd = (SS().storage != &LittleFS);
     MESH_LOCK();
     {
-        // Same lock order as above: MESH_LOCK first, flash guard second.
-        UsbFlashGuardIf _g(!is_sd);   // LittleFS backend: rewrite writes flash
         if (is_sd) sd_spi_take();
         String path(SS().sweep_files[SS().sweep_idx]);
         wb_flush_path(SS().storage, path);   // the rewrite starts from every record

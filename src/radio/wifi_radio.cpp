@@ -7,7 +7,6 @@
 
 #include "ble_transport.h"      // ble_transport_stack_running
 #include "../meshpunk_sync.h"   // SLog
-#include "../usb_manager.h"     // UsbFlashGuard, UsbFlashGuardIf
 #include "../net_boot.h"        // net_boot_residents
 
 // ── The WiFi seam ───────────────────────────────────────────────────────────
@@ -75,17 +74,12 @@ bool wifi_radio_on_loop_task(void) {
 // ── Radio on / off ──────────────────────────────────────────────────────────
 
 bool wifi_radio_up(void) {
-    bool ok;
-    {
-        UsbFlashGuard _g;
-        ok = WiFi.mode(WIFI_STA);
-    }
+    bool ok = WiFi.mode(WIFI_STA);
     if (ok) net_boot_residents();
     return ok;
 }
 
 bool wifi_radio_down(void) {
-    UsbFlashGuard _g;
     return WiFi.mode(WIFI_OFF);
 }
 
@@ -94,12 +88,10 @@ wifi_mode_t wifi_radio_mode(void) { return WiFi.getMode(); }
 // ── Join / leave ────────────────────────────────────────────────────────────
 
 void wifi_radio_begin(const char* ssid, const char* pass, int32_t channel) {
-    UsbFlashGuard _g;
     WiFi.begin(ssid, pass, channel);
 }
 
 bool wifi_radio_disconnect(bool radio_off) {
-    UsbFlashGuardIf _g(radio_off);
     return WiFi.disconnect(radio_off);
 }
 

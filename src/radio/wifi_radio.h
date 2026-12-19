@@ -7,9 +7,7 @@
 // The only code that calls the WiFi driver (wifi_radio.cpp: Arduino's WiFi
 // class, esp_wifi_* and the driver event hook). Each function is one thin
 // call into the driver; the connect policy is the station's
-// (wifi_station.h). Functions that turn the radio on or off or begin a join
-// hold the USB flash guard (usb_manager.h) around the driver call, since
-// those calls can write PHY calibration to NVS (internal flash).
+// (wifi_station.h).
 //
 // Tasks: every function that changes the radio's state is called on the loop
 // task (Core 0, the task that runs Lua). wifi_radio_connected() and
@@ -32,12 +30,12 @@ void wifi_radio_boot(void);
 bool wifi_radio_on_loop_task(void);
 
 // ── Radio on / off ──
-// WiFi.mode(WIFI_STA) under the flash guard: the radio on in station mode
+// WiFi.mode(WIFI_STA): the radio on in station mode
 // (a parked radio wakes; on the T-Display P4 this re-initialises the C6's
 // WiFi and blocks for about 2.5 s). The first call that returns true also
 // calls net_boot_residents() (net_boot.h). Loop task.
 bool wifi_radio_up(void);
-// WiFi.mode(WIFI_OFF) under the flash guard: the radio off. Returns what
+// WiFi.mode(WIFI_OFF): the radio off. Returns what
 // mode() returned: true once the radio is off (at once when it was off
 // already); false when Arduino's stop of the driver failed, and then Arduino
 // keeps its WiFi event handler registered (WiFiGenericClass::_eventCallback,
@@ -48,12 +46,12 @@ bool wifi_radio_down(void);
 wifi_mode_t wifi_radio_mode(void);
 
 // ── Join / leave ──
-// WiFi.begin(ssid, pass, channel) under the flash guard. channel 0 lets the
+// WiFi.begin(ssid, pass, channel). channel 0 lets the
 // driver search every channel (Arduino's default); another value is the
 // channel the join search starts on. Loop task.
 void wifi_radio_begin(const char* ssid, const char* pass, int32_t channel);
-// WiFi.disconnect(radio_off). radio_off true also turns the radio off and
-// holds the flash guard around the call. Loop task.
+// WiFi.disconnect(radio_off). radio_off true also turns the radio off. Loop
+// task.
 bool wifi_radio_disconnect(bool radio_off);
 
 // ── Event counters (fed by the hook wifi_radio_boot() registers) ──

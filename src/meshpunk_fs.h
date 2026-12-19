@@ -7,33 +7,26 @@
 //   - S:/L:/U: drive prefix parsing (S: = SD, L: = LittleFS, U: = USB drive)
 //   - SPI bus locking for SD access (SD shares the bus with LoRa + TFT)
 //   - mount guards (sd_mounted for SD, usb_fs_mounted for USB)
-//   - flash-guard bracketing for LittleFS writes (internal flash only —
-//     SD and USB writes never stall the cache)
 //
 // Callers must use meshpunk_close() to release the SPI lock when done.
 // For bulk reads into a buffer, use meshpunk_read_all().
 
-// Which backing store a path resolves to. Two orthogonal facts derive from
-// it: only MP_SD needs the SPI bus lock; only MP_FLASH writes need the USB
-// flash guard.
+// Which backing store a path resolves to. Only MP_SD needs the SPI bus lock.
 enum MpDrive : uint8_t { MP_FLASH = 0, MP_SD, MP_USB };
 
 struct MeshpunkFile {
     fs::File file;
     bool     is_sd;     // MP_SD: SPI lock held while open
-    bool     is_flash;  // MP_FLASH: writes need UsbFlashGuardIf
     bool     valid;     // true if file opened successfully
 };
 
 // The userdata behind a Lua file object (metatable "esp32_file"): io.open in
 // main.cpp creates it; sound.cpp reads it for the sounds that take an open
-// file. is_sd gates the SPI bus lock, is_flash the USB flash guard (a U:
-// file has both false).
+// file. is_sd gates the SPI bus lock (a U: or L: file has it false).
 struct LuaFileHandle {
     fs::File* file;
     bool is_sd;
-    bool is_flash;
-    bool is_write;   // opened "w"/"a": close/flush can write internal flash
+    bool is_write;   // opened "w"/"a"/"+": seek() takes the size from the end
 };
 
 // Parse an S:/L: prefixed path and open the file.

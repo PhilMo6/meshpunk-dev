@@ -21,7 +21,6 @@ extern "C" {
 #include "../display/display_dev.h"   // display_dev_orientation (trackball remap)
 #include "input_zones.h"        // controller-mode touch zones
 #include "../meshpunk_sync.h"   // SLog
-#include "../usb_manager.h"     // UsbFlashGuard
 #include "input_ext.h"          // input_ext_snapshot: outside sources' held keys
 #include "../emoji_font.h"      // emoji_preload
 
@@ -145,7 +144,6 @@ void input_ui_emoji_map_load(void) {
 }
 
 static void kb_emoji_map_save() {
-  UsbFlashGuard _g;   // internal-flash write — pause USB audio around it (crash-safe)
   File f = LittleFS.open("/emoji_keymap", "w", true);
   if (!f) { SLog.println("[KB_EMOJI] cannot write /emoji_keymap"); return; }
   for (int c = 32; c < 128; c++) {

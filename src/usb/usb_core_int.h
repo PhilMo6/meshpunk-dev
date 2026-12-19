@@ -17,7 +17,6 @@ void usbcore_log(const char* fmt, ...);              // the ulog ring
 usb_host_client_handle_t usbcore_client(void);
 usb_device_handle_t      usbcore_dev(void);
 const UsbHostApi*        usbcore_api(void);
-bool usbcore_flash_pause_req(void);
 // True while a USB microphone's stream is open: the audio driver submits no
 // playback transfer (usb_core.cpp, audio_hold) and leaves its interface as
 // it is; the core resumes it (its resume hook) when the stream closes.
@@ -47,7 +46,7 @@ const UsbDriverDesc* usbmsc_desc(void);              // usb_drv_msc.cpp
 // ── Audio internals the core lifecycle/bridge needs (usb_drv_audio.cpp) ─────
 bool usbaud_session_reset(void);   // alloc/reset the PSRAM sink ring;
                                    // false = PSRAM alloc failed
-int  usbaud_iso_busy(void);        // in-flight ISO count (guard-begin fallback)
+int  usbaud_iso_busy(void);        // in-flight ISO count (audio_hold waits for 0)
 
 // ── MSC internals the core bridge needs (usb_drv_msc.cpp) ───────────────────
 double usbmsc_capacity_mb(void);   // 0 when no unit is ready

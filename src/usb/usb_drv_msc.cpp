@@ -10,11 +10,8 @@
 // Task/locking model unchanged: SCSI transactions are serialized by
 // s_msc_mutex and may originate on ANY task (Lua file I/O on core 0,
 // sound_task, ...); pipe_xfer's dual-context wait handles both sides.
-// FLASH-GUARD EXEMPT by design (busy/park/resume all NULL): bulk has no
-// isochronous deadline — a transfer in flight across a flash cache-stall
-// just has its completion latched until the cores resume, and staying off
-// the guard mutex lets a guard HOLDER do USB-drive I/O mid-guard (fs copy
-// U:→L: wraps the whole op in UsbFlashGuardIf) with no deadlock cycle.
+// busy/park/resume are NULL: a transfer in flight across an internal-flash
+// write has its completion handled once the write ends.
 
 #include "../usb_manager.h"
 #include "usb_core_int.h"
@@ -419,9 +416,9 @@ static const UsbDriverDesc s_msc_desc = {
     &msc_want,
     &msc_start,
     &msc_stop,
-    NULL,           // busy \ FLASH-GUARD EXEMPT: bulk has no ISO deadline;
-    NULL,           // park  ) in-flight completions latch across the stall
-    NULL,           // resume/ (see the header comment)
+    NULL,           // busy
+    NULL,           // park
+    NULL,           // resume
     NULL,           // tick
     &msc_status,
 };

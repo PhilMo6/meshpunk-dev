@@ -1,7 +1,6 @@
 #include "meshpunk_fs.h"
 #include "meshpunk_sync.h"
 #include "meshpunk_main.h" // sd_mounted, g_lfs_mount_label
-#include "usb_manager.h"   // UsbFlashGuardIf — pause USB audio around flash writes
 #include "usb_fs.h"        // usb_fs()/usb_fs_mounted() — the U: backend
 
 #include "storage/sd_dev.h"
@@ -65,12 +64,11 @@ const char* meshpunk_parse_drive(const char* path, MpDrive* drive, bool default_
 }
 
 MeshpunkFile meshpunk_open(const char* path, const char* mode, bool default_sd) {
-    MeshpunkFile mf = { {}, false, false, false };
+    MeshpunkFile mf = { {}, false, false };
 
     MpDrive drive;
     const char* actual = meshpunk_parse_drive(path, &drive, default_sd);
-    mf.is_sd    = (drive == MP_SD);
-    mf.is_flash = (drive == MP_FLASH);
+    mf.is_sd = (drive == MP_SD);
 
     if (drive == MP_SD) {
         if (!sd_mounted) return mf;
@@ -78,15 +76,10 @@ MeshpunkFile meshpunk_open(const char* path, const char* mode, bool default_sd) 
         mf.file = sd_dev_fs().open(actual, mode);
     } else if (drive == MP_USB) {
         // USB drive: no SPI lock (it's on the OTG controller, not the shared
-        // SPI bus) and no flash guard (writes never stall the cache).
+        // SPI bus).
         if (!usb_fs_mounted()) return mf;
         mf.file = usb_fs().open(actual, mode);
     } else {
-        // A "w"/"a"/"r+" open of a LittleFS file writes internal flash
-        // (truncate / create updates metadata) — that stalls the cache, which
-        // crashes an active USB host audio stream. Guarded; no-op when USB
-        // isn't running.
-        UsbFlashGuardIf _g(mode[0] != 'r' || strchr(mode, '+') != nullptr);
         mf.file = LittleFS.open(actual, mode);
     }
 
@@ -122,8 +115,6 @@ bool meshpunk_mkdirs(const char* path, bool default_sd) {
                                   : (fs::FS*)&LittleFS;
     bool ok = true;
     if (drive == MP_SD) sd_spi_take();
-    // LittleFS mkdir is an internal-flash (metadata) write — see meshpunk_open.
-    UsbFlashGuardIf _g(drive == MP_FLASH);
     // Create each directory prefix; the final segment is the file name and
     // is not created.
     for (char* p = buf + 1; *p; p++) {

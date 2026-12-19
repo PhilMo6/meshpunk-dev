@@ -22,7 +22,6 @@
 #include "wifi_radio.h"         // wifi_radio_on_loop_task
 #include "ble_slot.h"           // ble_slot: the id of the protocol that holds the slot
 #include "proto_slot.h"         // proto_slot_active
-#include "../usb_manager.h"     // UsbFlashGuard
 #include <BLEDevice.h>
 #include <LittleFS.h>
 #include <esp_heap_caps.h>      // heap_caps_malloc: the rings, the central's tables
@@ -1189,8 +1188,7 @@ int ble_transport_event_read(BleEvent* out, int max) {
 //     AA:BB:CC:DD:EE:FF <type> <owner or -> <label, to the end of the line>
 // (addr[5] first). It is read on the loop task (at the first open of the
 // stack, or the first ble_transport_tick), changed in RAM by any task
-// inside s_lab_mux, and written by ble_transport_tick on the loop task
-// inside the USB flash-write guard.
+// inside s_lab_mux, and written by ble_transport_tick on the loop task.
 
 #define BOND_LABELS MYNEWT_VAL(BLE_STORE_MAX_BONDS)
 #define BOND_FILE   "/meshpunk/ble_bonds"
@@ -1434,7 +1432,6 @@ void ble_transport_tick(void) {
     if (!dirty) return;
     // Written whole to a temporary file and renamed over the old one, so a
     // reset mid-write leaves the old file.
-    UsbFlashGuard _g;
     File f = LittleFS.open(BOND_FILE ".tmp", "w");
     if (!f) {
         SLog.println("[BLEPROTO] bond labels NOT saved: the file did not open");

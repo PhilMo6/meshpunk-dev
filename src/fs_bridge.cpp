@@ -28,7 +28,6 @@
 #include "meshpunk_fs.h"
 #include "meshpunk_sync.h"
 #include "meshpunk_main.h"   // sd_mounted
-#include "usb_manager.h"   // UsbFlashGuardIf — pause USB audio around flash writes
 #include "usb_fs.h"        // usb_fs()/usb_fs_mounted() — the U: drive
 
 #include <Arduino.h>
@@ -46,24 +45,21 @@ extern "C" {
 
 // A resolved path: which filesystem it lives on and the prefix-stripped path.
 // `ok` is false when the path routes to a drive that isn't mounted. is_sd
-// answers "needs the shared SPI bus lock"; is_flash answers "writes need the
-// USB flash guard" — USB (OTG bus, no cache stalls) answers no to both.
+// answers "needs the shared SPI bus lock" (USB, on the OTG bus, does not).
 struct FsTarget {
     fs::FS*     fs;
     const char* path;
     const char* vfs_base;   // POSIX mount root for opendir/stat
     bool        is_sd;
-    bool        is_flash;
     bool        ok;
 };
 
 static FsTarget fs_resolve(const char* raw) {
-    FsTarget t = { &LittleFS, raw, "/littlefs", false, true, true };
+    FsTarget t = { &LittleFS, raw, "/littlefs", false, true };
     MpDrive drive;
     t.path = meshpunk_parse_drive(raw, &drive, /*default_sd=*/false);
     if (t.path[0] == '\0') t.path = "/";
-    t.is_sd    = (drive == MP_SD);
-    t.is_flash = (drive == MP_FLASH);
+    t.is_sd = (drive == MP_SD);
     if (drive == MP_SD) {
         t.fs = &sd_dev_fs();
         t.vfs_base = "/sd";
@@ -269,11 +265,6 @@ static int lua_fs_mkdir(lua_State* L) {
         return 1;
     }
 
-    // LittleFS directory creation is an internal-flash (metadata) write —
-    // pause USB audio around the whole thing (one pause spans the nested
-    // meshpunk_mkdirs guard too; the guard is recursive).
-    UsbFlashGuardIf _g(t.is_flash);
-
     // meshpunk_mkdirs treats the last segment as a file name, so it creates
     // exactly the parents; then we create the directory itself.
     meshpunk_mkdirs(raw, /*default_sd=*/false);
@@ -308,7 +299,6 @@ static int lua_fs_remove(lua_State* L) {
         return 2;
     }
 
-    UsbFlashGuardIf _g(t.is_flash); // LittleFS remove/rmdir writes flash metadata
     if (t.is_sd) sd_spi_take();
     if (!t.fs->exists(t.path)) {
         if (t.is_sd) sd_spi_release();
@@ -349,7 +339,6 @@ static int lua_fs_rename(lua_State* L) {
         return 2;
     }
 
-    UsbFlashGuardIf _g(s.is_flash); // LittleFS rename writes flash metadata
     if (s.is_sd) sd_spi_take();
     bool ok = s.fs->rename(s.path, d.path);
     if (s.is_sd) sd_spi_release();
@@ -382,12 +371,6 @@ static int lua_fs_copy(lua_State* L) {
         return 2;
     }
     bool any_sd = s.is_sd || d.is_sd;
-
-    // LittleFS destination: every chunk write below is an internal-flash
-    // write. Hold the guard across the whole copy — pausing USB audio for a
-    // user-initiated file copy beats crashing the host stack mid-transfer.
-    // (MSC I/O is guard-exempt, so a U:→L: copy under this guard is fine.)
-    UsbFlashGuardIf _g(d.is_flash);
 
     if (any_sd) sd_spi_take();
     File fsrc = s.fs->open(s.path, "r");

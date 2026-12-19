@@ -10,7 +10,6 @@
 
 #include "../meshpunk_fs.h"
 #include "../meshpunk_sync.h"   // SLog, sd_spi_take / sd_spi_release
-#include "../usb_manager.h"     // UsbFlashGuardIf
 
 #define STATS_STEP   4          // statistics read every 4th pixel of every 4th row
 #define WRITE_CHUNK  65536      // file writes go out in pieces of this size
@@ -426,7 +425,6 @@ bool cam_capture_save(const char* path, CamFileKind kind, int quality, int turn_
     } else {
       if (mf.is_sd) sd_spi_release();
       {
-        UsbFlashGuardIf guard(mf.is_flash);
         errno = 0;
         if (as_sent && has_dht) {
           ok = write_all(mf, s_frame.jpeg, s_frame.jpeg_len);

@@ -17,7 +17,6 @@
 #include "../notify.h"
 #include "../mesh_store.h"      // mstore::storage, mstore::prefix
 #include "../storage/sd_dev.h"  // sd_dev_fs
-#include "../usb_manager.h"     // UsbFlashGuardIf
 #include "../meshpunk_main.h"   // host_rtc, sd_mounted
 #include <helpers/ArduinoHelpers.h>   // VolatileRTCClock
 
@@ -1549,7 +1548,6 @@ const char* proto_slot_data_dir(ProtoSlot* s) {
         char rel[96];
         snprintf(rel, sizeof(rel), "%s/%s", mstore::prefix().c_str(), s->loaded_id);
         if (store) {
-            UsbFlashGuardIf guard(!is_sd);   // a LittleFS mkdir writes internal flash
             if (is_sd) sd_spi_take();
             store->mkdir(rel);
             if (is_sd) sd_spi_release();

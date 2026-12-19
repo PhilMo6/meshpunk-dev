@@ -473,25 +473,16 @@ static bool write_firmware_prefs(fs::FS& fs, const char* path) {
 }
 
 static void firmware_prefs_save() {
-  // The LittleFS (internal flash) write must be bracketed by the USB flash
-  // guard: a flash write disables the cache and stalls both cores for ms,
-  // which crashes an active USB host audio stream. The guard drains/pauses the
-  // ISO stream around it (no-op when USB isn't streaming). The SD copy is SPI
-  // (no cache stall), so it keeps streaming normally.
-  //
   // Written atomically (tmp + rename; littlefs rename replaces the target in
   // one commit), and only a complete temp file is renamed: neither a crash
   // or reset mid-write nor a write a full drive cut short leaves a truncated
   // /firmware_prefs (a truncated file reads as defaults for every setting it
   // lost).
-  {
-    UsbFlashGuard _g;
-    if (!write_firmware_prefs(LittleFS, "/firmware_prefs.tmp")) {
-      LittleFS.remove("/firmware_prefs.tmp");
-      SLog.println("[FW_PREFS] settings NOT saved: /firmware_prefs kept as it was");
-    } else if (!LittleFS.rename("/firmware_prefs.tmp", "/firmware_prefs")) {
-      SLog.println("[FW_PREFS] rename failed — prefs NOT updated");
-    }
+  if (!write_firmware_prefs(LittleFS, "/firmware_prefs.tmp")) {
+    LittleFS.remove("/firmware_prefs.tmp");
+    SLog.println("[FW_PREFS] settings NOT saved: /firmware_prefs kept as it was");
+  } else if (!LittleFS.rename("/firmware_prefs.tmp", "/firmware_prefs")) {
+    SLog.println("[FW_PREFS] rename failed — prefs NOT updated");
   }
   // The card's copy is written in place; write_firmware_prefs() logs an
   // incomplete one.
@@ -1233,7 +1224,6 @@ static int lua_io_open(lua_State *L) {
   LuaFileHandle *ud = (LuaFileHandle *)lua_newuserdata(L, sizeof(LuaFileHandle));
   ud->file = nullptr;
   ud->is_sd = false;
-  ud->is_flash = false;
   ud->is_write = false;
   luaL_getmetatable(L, "esp32_file");
   lua_setmetatable(L, -2);
@@ -1261,8 +1251,7 @@ static int lua_io_open(lua_State *L) {
   }
   ud->file = file;
   ud->is_sd = mf.is_sd;
-  ud->is_flash = mf.is_flash;
-  // "r+" opens for update too — anything but a plain read can write flash.
+  // "r+" opens for update too: anything but a plain read can write.
   ud->is_write = (mode[0] != 'r') || (strchr(mode, '+') != nullptr);
   return 1;
 }
@@ -2040,11 +2029,6 @@ static int lua_wifi_download_file(lua_State *L) {
   if (mf.is_sd) sd_spi_release();
 
   int total = 0;
-  // LittleFS target: every chunk write below is an internal-flash write, so
-  // hold the USB flash guard across the whole body (pausing USB audio for the
-  // download beats crashing the host stack; downloads are user-initiated and
-  // rare). SD and USB targets skip it — neither write stalls the cache.
-  UsbFlashGuardIf _dl_guard(mf.is_flash);
   // Stall detector, not a total-time cap: big files legitimately take longer
   // than any fixed budget, so the deadline resets on every received chunk.
   uint32_t deadline = millis() + 20000;
@@ -3835,9 +3819,7 @@ static const char *png_buf_to_bin(const uint8_t *png_data, uint32_t png_size,
       return "sd";
     }
   } else {
-    // LittleFS target (L:) — internal flash, no SPI-bus contention, but the
-    // writes/rename below stall the flash cache: hold the USB flash guard.
-    UsbFlashGuardIf _g(true);
+    // LittleFS target (L:): internal flash, no SPI-bus lock.
     MeshpunkFile mf = meshpunk_open(tmp_path, "w", false);
     if (!mf.valid) {
       SLog.printf("[png2bin] FAIL: open tmp %s\n", tmp_path);
@@ -6637,9 +6619,6 @@ void setupLuaVGL() {
     size_t len;
     const char *str = luaL_checklstring(L, 2, &len);
     if (!ud->file) { lua_pushnil(L); lua_pushstring(L, "file closed"); return 2; }
-    // LittleFS write = internal-flash write: pause USB audio around it or the
-    // cache stall crashes the host stack (no-op when USB is idle / target is SD).
-    UsbFlashGuardIf _g(ud->is_flash && ud->is_write);
     if (ud->is_sd) sd_spi_take();
     // write(buf, len), not print(str): binary-safe past embedded NULs
     size_t written = ud->file->write((const uint8_t *)str, len);
@@ -6692,7 +6671,6 @@ void setupLuaVGL() {
   lua_pushcfunction(L, [](lua_State *L) -> int {
     LuaFileHandle *ud = (LuaFileHandle *)luaL_checkudata(L, 1, "esp32_file");
     if (!ud->file) return 0;
-    UsbFlashGuardIf _g(ud->is_flash && ud->is_write); // LittleFS flush writes flash
     if (ud->is_sd) sd_spi_take();
     ud->file->flush();
     if (ud->is_sd) sd_spi_release();
@@ -6704,8 +6682,6 @@ void setupLuaVGL() {
   lua_pushcfunction(L, [](lua_State *L) -> int {
     LuaFileHandle *ud = (LuaFileHandle *)luaL_checkudata(L, 1, "esp32_file");
     if (ud->file) {
-      // Closing a written LittleFS file commits data/metadata to flash.
-      UsbFlashGuardIf _g(ud->is_flash && ud->is_write);
       if (ud->is_sd) sd_spi_take();
       ud->file->close();
       if (ud->is_sd) sd_spi_release();
@@ -6728,8 +6704,6 @@ void setupLuaVGL() {
       // one of these lines is a bug sighting in some Lua file-handling path.
       SLog.printf("[FS] GC-close ud=%p f=%p sd=%d\n",
                   (void*)ud, (void*)ud->file, (int)ud->is_sd);
-      // Same flash-commit hazard as close() when the file was written.
-      UsbFlashGuardIf _g(ud->is_flash && ud->is_write);
       if (ud->is_sd) sd_spi_take();
       ud->file->close();
       if (ud->is_sd) sd_spi_release();
@@ -7242,7 +7216,6 @@ void setup() {
           rr == ESP_RST_INT_WDT || rr == ESP_RST_BROWNOUT) {
         snprintf(crash_notice, sizeof(crash_notice), "Crash last boot: %s%s",
                  have_prec ? pbrief : rn, in_standby ? " (during standby)" : "");
-        UsbFlashGuard _g;
         if (LittleFS.exists("/crash_log")) {
           File probe = LittleFS.open("/crash_log", "r");
           size_t sz = probe ? probe.size() : 0;
@@ -8022,7 +7995,6 @@ static void standby_run() {
   // (USB-CDC is dead in light sleep) — this file surviving into the next boot
   // says "died during standby", paired with that boot's reset-reason line.
   {
-    UsbFlashGuard _g;
     File bc = LittleFS.open("/standby_bc", "w", true);
     if (bc) { bc.printf("%lu", (unsigned long)millis()); bc.close(); }
   }
@@ -8249,10 +8221,7 @@ static void standby_run() {
   // ── Restore ──
   // Clean exit: the standby breadcrumb only survives into the next boot when
   // this point is never reached.
-  {
-    UsbFlashGuard _g;
-    LittleFS.remove("/standby_bc");
-  }
+  LittleFS.remove("/standby_bc");
   // gpio_wakeup_enable/disable rewrote these pins' interrupt TYPE, which
   // kills RadioLib's DIO1 RX-done edge ISR and the GPIO0 click ISR for good
   // — restore both (the registered handlers themselves were untouched).

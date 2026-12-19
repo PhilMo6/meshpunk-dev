@@ -13,7 +13,6 @@
 #include "proto_slot.h"             // proto_slot_resuming
 #include "ble_transport.h"          // ble_transport_stack_running
 #include "../meshpunk_sync.h"       // SLog, sd_spi_take
-#include "../usb_manager.h"         // UsbFlashGuard
 #include "../storage/sd_dev.h"      // sd_dev_fs
 #include "../ethernet.h"            // ethernet_connected, ethernet_ip
 
@@ -248,7 +247,6 @@ static int wifi_scan_take() {
 }
 
 static void wifi_radio_park(const char *why) {
-    UsbFlashGuard _g;
     wifi_radio_disconnect(true);   // true = radio off too
     SLog.printf("[WIFI] radio parked: %s\n", why);
 }
@@ -261,12 +259,9 @@ static bool wifi_auto_kick() {
     if (wifi_radio_status() == WL_CONNECTED) return true;
     if (wa_state != WA_IDLE) return true;   // round already in the works
     SLog.println("[WIFI] connect round: scanning for known networks");
-    {
-        UsbFlashGuard _g;              // mode/begin can write PHY cal to NVS
-        wifi_radio_up();               // radio may be parked
-        wifi_radio_disconnect(false);  // abort any in-flight begin() so the scan can start
-        wifi_scan_begin();             // async; tick retries if it couldn't start yet
-    }
+    wifi_radio_up();               // radio may be parked
+    wifi_radio_disconnect(false);  // abort any in-flight begin() so the scan can start
+    wifi_scan_begin();             // async; tick retries if it couldn't start yet
     wa_state = WA_SCANNING;
     wa_scan_retries = 0;
     wa_second_pass = false;
@@ -294,7 +289,7 @@ static void wifi_round_begin(int idx, uint8_t channel, uint8_t attempt) {
     wa_join_again = false;
     wifi_radio_join_watch(wifi_saved_ssid[idx].c_str());
     wa_join_fails_at_begin = wifi_radio_join_fails();
-    { UsbFlashGuard _g; wifi_radio_begin(wifi_saved_ssid[idx].c_str(), wifi_saved_pass[idx].c_str(), channel); }
+    wifi_radio_begin(wifi_saved_ssid[idx].c_str(), wifi_saved_pass[idx].c_str(), channel);
     wa_deadline = millis() + 10000;
 }
 
@@ -493,22 +488,16 @@ static bool station_start(void) {
 static void station_stop(void) {
     s_radio_was_on = (wifi_radio_mode() != WIFI_MODE_NULL);
     s_on = false;
-    {
-        // WiFi mode/connect can write PHY calibration to NVS (internal flash):
-        // any USB audio stream is paused around it so the cache stall cannot
-        // crash it.
-        UsbFlashGuard _g;
-        wa_state = WA_IDLE;
-        wa_was_connected = false;
-        wa_reconnect_at = 0;
-        wa_scan_started = false;
-        wa_user_scan = false;
-        wa_second_pass = false;
-        wa_join_again = false;
-        wifi_radio_scan_delete();
-        if (s_radio_was_on) wifi_radio_disconnect(false);
-        if (!wifi_radio_down()) SLog.println("[WIFI] station stop: the radio did not go off");
-    }
+    wa_state = WA_IDLE;
+    wa_was_connected = false;
+    wa_reconnect_at = 0;
+    wa_scan_started = false;
+    wa_user_scan = false;
+    wa_second_pass = false;
+    wa_join_again = false;
+    wifi_radio_scan_delete();
+    if (s_radio_was_on) wifi_radio_disconnect(false);
+    if (!wifi_radio_down()) SLog.println("[WIFI] station stop: the radio did not go off");
 }
 
 // The auto-connect tick (4 Hz, limited inside wifi_auto_tick()).
@@ -551,11 +540,8 @@ static int lua_wifi_connect(lua_State *L) {
 
     wa_state = WA_IDLE;   // manual join overrides any auto round
     wa_reconnect_at = 0;
-    {
-        UsbFlashGuard _g;   // WiFi init can write PHY cal to NVS
-        wifi_radio_up();    // radio may be parked
-        wifi_radio_begin(network, pass, 0);
-    }
+    wifi_radio_up();    // radio may be parked
+    wifi_radio_begin(network, pass, 0);
 
     return 0;
 }
@@ -643,15 +629,12 @@ static int lua_wifi_scan_start(lua_State *L) {
         lua_pushboolean(L, 0);
         return 1;
     }
-    {
-        UsbFlashGuard _g;
-        wifi_radio_up();   // radio may be parked
-        // esp_wifi_scan_start() fails while the STA is mid-connect, so a scan
-        // finds nothing while a saved network is (re)connecting. The attempt
-        // is aborted first; the connect round restarts from these results.
-        if (wifi_radio_status() != WL_CONNECTED) wifi_radio_disconnect(false);   // no-op when idle
-        wifi_scan_begin();   // a scan still running is kept and waited for
-    }
+    wifi_radio_up();   // radio may be parked
+    // esp_wifi_scan_start() fails while the STA is mid-connect, so a scan
+    // finds nothing while a saved network is (re)connecting. The attempt
+    // is aborted first; the connect round restarts from these results.
+    if (wifi_radio_status() != WL_CONNECTED) wifi_radio_disconnect(false);   // no-op when idle
+    wifi_scan_begin();   // a scan still running is kept and waited for
     // Fold the user scan into the state machine: it retries starts that failed
     // (disconnect needs a beat to land) and auto-joins known networks after.
     wa_state = WA_SCANNING;
@@ -769,11 +752,8 @@ static int lua_wifi_connect_saved(lua_State *L) {
     }
     wa_state = WA_IDLE;   // manual join overrides any auto round
     wa_reconnect_at = 0;
-    {
-        UsbFlashGuard _g;
-        wifi_radio_up();   // radio may be parked
-        wifi_radio_begin(wifi_saved_ssid[idx].c_str(), wifi_saved_pass[idx].c_str(), 0);
-    }
+    wifi_radio_up();   // radio may be parked
+    wifi_radio_begin(wifi_saved_ssid[idx].c_str(), wifi_saved_pass[idx].c_str(), 0);
     lua_pushboolean(L, 1);
     return 1;
 }

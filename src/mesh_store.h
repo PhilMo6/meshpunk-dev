@@ -17,7 +17,7 @@
 //  * push_channel_messages/push_dm_messages/push_chat_page_* must be called
 //    WITHOUT MESH_LOCK held: the Lua pushes can longjmp on OOM and must not
 //    strand the mesh task. Name resolution happens in the caller.
-//  * File-writing functions self-manage the SD lock / USB flash guard.
+//  * File-writing functions self-manage the SD lock.
 //
 // Wire constants are FROZEN copies of the MeshCore values current at the
 // lift (static_asserts in punkmesh.cpp pin them): the on-disk record format
@@ -119,7 +119,7 @@ void     prune_mark_due();                 // schedule a sweep (boot / new day)
 // epoch seconds (clock authority is the caller's — see feedback_time_truth).
 void     prune_step(uint32_t now_ts);
 
-// Write paths. Self-lock SD / flash guard. append_channel_message also feeds
+// Write paths. Self-lock SD. append_channel_message also feeds
 // the daily routing store and flags the retention sweep on a new day. A
 // failed write is logged, and the first failure after a good write posts a
 // bell notice.

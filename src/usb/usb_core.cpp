@@ -13,10 +13,10 @@
 //   - EP0 control-transfer completions route through the LIBRARY event
 //     handler first, so every wait loop must pump BOTH lib and client
 //     handlers or control requests silently time out;
-//   - flash-write guard: internal-flash writes stall both cores' caches; the
-//     flash-resident host stack must have no deadline-bearing transfers in
-//     flight across the stall (per-driver busy/park/resume hooks; pure-bulk
-//     drivers are exempt — completions just latch);
+//   - an internal-flash write stops both CPUs, and ESP-IDF holds the host
+//     library's interrupt (intr_flags 0: not IRAM-safe) until the cache is
+//     back: transfers stay in flight across the write and complete after
+//     it, so nothing is paused for one;
 //   - several devices at once (behind a hub, s_devs): each driver serves the
 //     one device it probed true for; the driver call context (s_cur,
 //     s_cur_slot: CallCtx) is set around every hook and pipe callback, and
@@ -315,24 +315,6 @@ void usbcore_note_audio(uint32_t rate, uint8_t bits) {
     s_cur->info.bits = bits;
 }
 
-// ── Flash-write guard state (impl at the bottom; drivers read the flag) ─────
-
-static SemaphoreHandle_t s_flash_mux      = nullptr;
-static volatile bool     s_flash_pause_req = false;
-static volatile bool     s_flash_paused    = false;
-// Transfers of the drivers' isochronous pipes (api->iso_*) in flight; counted
-// in usb_task, read by usb_flash_guard_begin.
-static volatile int      s_iso_in_flight   = 0;
-
-bool usbcore_flash_pause_req(void) { return s_flash_pause_req; }
-
-// A guarded flash write is pending, or the pause made for one still stands
-// (its write has ended and usb_task has not run the resume yet). A new guard
-// that finds the pause standing writes at once, so while either holds
-// nothing with a deadline goes out: no driver start, no stream open, and
-// api->flash_guard_pending says so to the drivers.
-static inline bool flash_guard_holds(void) { return s_flash_pause_req || s_flash_paused; }
-
 // ── Driver registry ──────────────────────────────────────────────────────────
 // Fixed slots; built-ins register from usb_manager_init in lifecycle order
 // (audio, kbd, msc — the monolith's want-block order). Iteration is always
@@ -449,16 +431,6 @@ struct CallCtx {
     }
 };
 
-static int drv_total_busy() {
-    int n = 0;
-    for (int i = 0; i < s_ndrv; i++) {
-        if (!s_drv[i].running || !s_drv[i].d->busy) continue;
-        CallCtx c(i, slot_dev(i));
-        n += s_drv[i].d->busy();
-    }
-    return n;
-}
-
 // ── Dynamic drivers: manifest matching + attach-time load/unload ────────────
 // Installed drivers live in per-driver dirs under L:/usb_drivers/ and
 // S:/meshpunk/usb_drivers/, each holding the module (DRV_ELF_EXT below), a
@@ -505,9 +477,7 @@ static bool match_line(char* line, const IfTriple* t, int nt) {
 // Structural validation of a module's exported ops.
 static bool dyn_desc_valid(const UsbDriverDesc* d) {
     if (!d || d->abi < USB_DRIVER_ABI_VERSION || d->abi > USB_DRIVER_ABI_MAX) return false;
-    if (!d->name || !d->name[0] || !d->probe || !d->start || !d->stop) return false;
-    // busy+resume are a pair; park is optional; all-NULL = guard-exempt.
-    return (d->busy && d->resume) || (!d->busy && !d->resume && !d->park);
+    return d->name && d->name[0] && d->probe && d->start && d->stop;
 }
 
 static void slot_file_close(DrvSlot* s) {
@@ -1057,7 +1027,6 @@ static uint32_t core_in_packet_max(void) {
 static void pipe_iso_cb(usb_transfer_t* t) {
     UsbPipe* p = (UsbPipe*)t->context;
     p->in_flight = 0;                 // before the callback so it can resubmit
-    if (s_iso_in_flight > 0) s_iso_in_flight = s_iso_in_flight - 1;
     if (p->given_up) {                // as pipe_cb
         pipe_free(p);
         return;
@@ -1120,7 +1089,6 @@ static bool core_iso_submit(UsbPipe* p, void (*cb)(UsbPipe*, UsbXferResult, void
         }
         return false;
     }
-    s_iso_in_flight = s_iso_in_flight + 1;
     return true;
 }
 
@@ -1277,7 +1245,7 @@ static void sock_input_mods(uint32_t levels) {
 // ── Screen socket ────────────────────────────────────────────────────────────
 // One display driver at a time reads the screen copy (display/screen_out.h)
 // through one reader of it. A change to the copy wakes usb_task
-// (usb_host_client_unblock, the flash guard's way in), so the driver's tick()
+// (usb_host_client_unblock), so the driver's tick()
 // runs at once. The reader is closed when its driver stops, its device goes
 // or its module unloads, before the host client is deregistered: the copy's
 // close waits for feeders still calling the wake-up.
@@ -1491,9 +1459,6 @@ static void cam_service(void) {
     const int slot = ops ? slot_index_by_desc(s_cam.owner) : -1;
     if (req == CAM_REQ_OPEN) {
         if (ops && slot >= 0 && s_drv[slot].running) {
-            // No stream starts under a guarded flash write (as no driver
-            // does, usb_task): the request waits for a later pass.
-            if (flash_guard_holds()) return;
             portENTER_CRITICAL(&s_cam_lock);
             s_cam.fill = s_cam.ready = s_cam.reading = -1;
             s_cam.seq     = 0;
@@ -1804,9 +1769,6 @@ static void mic_service(void) {
     const int slot = ops ? slot_index_by_desc(s_mic.owner) : -1;
     if (req == MIC_REQ_OPEN) {
         if (ops && slot >= 0 && s_drv[slot].running) {
-            // No stream starts under a guarded flash write (as no camera
-            // stream does): the request waits for a later pass.
-            if (flash_guard_holds()) return;
             audio_hold(true);           // the playback transfers pause first
             s_mic.why  = NULL;
             s_mic.dead = false;
@@ -1932,7 +1894,9 @@ static void api_release_interface(uint8_t ifnum) {
 
 static uint32_t api_ticks_ms(void) { return millis(); }
 static void     api_delay_ms(uint32_t ms) { vTaskDelay(pdMS_TO_TICKS(ms)); }
-static bool     api_guard_pending(void) { return flash_guard_holds(); }
+// No internal-flash write pauses USB; the UsbHostApi entry stays for the
+// drivers built to check it.
+static bool     api_guard_pending(void) { return false; }
 
 static void api_pump(uint32_t ms) {
     if (xTaskGetCurrentTaskHandle() != s_usb_task_handle) return;
@@ -2670,7 +2634,6 @@ static esp_err_t host_install(void) {
         return err;
     }
     s_installed = true;
-    s_iso_in_flight = 0;                // a library just installed holds no transfer
 #if CONFIG_IDF_TARGET_ESP32S3
     const auto& f = host_cfg.fifo_settings_custom;   // an unnamed struct in usb_host.h
     ulog("FIFO %s: IN <= %u B, OUT <= %u B, periodic OUT <= %u B", split_name(s_split),
@@ -2793,33 +2756,6 @@ static void usb_task(void*) {
         usb_host_client_handle_events(s_client, pdMS_TO_TICKS(50));
         power_dev_usb_host_tick();
 
-        // Flash-write guard: park every running driver's deadline-bearing
-        // transfers, drain them to zero in flight, then idle until released.
-        // The caller wakes us promptly via usb_host_client_unblock().
-        if (s_flash_pause_req && !s_flash_paused) {
-            for (int i = 0; i < s_ndrv; i++) {
-                const UsbDriverDesc* d = s_drv[i].d;
-                if (!s_drv[i].running || !d->park || !d->busy) continue;
-                CallCtx c(i, slot_dev(i));
-                if (d->busy() > 0) d->park();
-            }
-            for (int i = 0; i < 100 && drv_total_busy() > 0; i++) {
-                uint32_t f = 0;
-                usb_host_lib_handle_events(0, &f);
-                usb_host_client_handle_events(s_client, pdMS_TO_TICKS(2));
-            }
-            s_flash_paused = true;
-        } else if (!s_flash_pause_req && s_flash_paused) {
-            // The pause ends before the drivers send their transfers out
-            // again: a guard that begins from here on waits for a new one.
-            s_flash_paused = false;
-            for (int i = 0; i < s_ndrv; i++) {
-                if (!s_drv[i].running || !s_drv[i].d->resume) continue;
-                CallCtx c(i, slot_dev(i));
-                s_drv[i].d->resume();
-            }
-        }
-
         // DEV_GONE strictly BEFORE NEW_DEV: a fast re-enumeration (e.g. a
         // dongle switching protocol identity, like the 8BitDo D-input <->
         // XInput toggle) delivers BOTH events in one pump pass. Opening the
@@ -2930,7 +2866,7 @@ static void usb_task(void*) {
             if (!st->probed) continue;
             CallCtx c(i, slot_dev(i));
             bool w = d->want ? d->want() : true;
-            if (w && !st->running && !flash_guard_holds()) {
+            if (w && !st->running) {
                 st->running = d->start(&s_api);
                 if (!st->running && d->want && !d->want()) gave[ngave++] = (int8_t)i;
             } else if (!w && st->running) {
@@ -2965,10 +2901,6 @@ static void usb_task(void*) {
 
 void usb_manager_init(void (*prefs_save_fn)()) {
     s_prefs_save = prefs_save_fn;
-    // Recursive: guarded call chains nest (e.g. a guarded prefs save calling
-    // meshpunk_open, which guards its own LittleFS truncate). Only the
-    // OUTERMOST level pauses/resumes the stream — see s_flash_guard_depth.
-    s_flash_mux   = xSemaphoreCreateRecursiveMutex();
     s_ctrlx_mutex = xSemaphoreCreateMutex();          // priority inheritance
     s_ctrlx_sem   = xSemaphoreCreateBinary();
     s_cam_done    = xSemaphoreCreateBinary();
@@ -3051,50 +2983,6 @@ bool usb_manager_start() {
 
 void usb_manager_stop() { if (s_running) s_stop_req = true; }
 bool usb_manager_running() { return s_running; }
-
-// ── Flash-write guard (see usb_manager.h) ────────────────────────────────────
-
-// Nesting depth of the current holder. Mutated only while s_flash_mux is held,
-// so no extra locking needed.
-static int s_flash_guard_depth = 0;
-
-void usb_flash_guard_begin() {
-    if (!s_flash_mux) return;                 // pre-init: USB can't be up yet
-    xSemaphoreTakeRecursive(s_flash_mux, portMAX_DELAY);   // held until end()
-    if (++s_flash_guard_depth > 1) return;    // nested: outer level already paused
-    if (!s_running) return;                   // no usb_task — nothing to coordinate
-    // Always coordinate with the task when it's alive (even if not streaming
-    // yet): the pause_req also blocks a stream from STARTING mid-write.
-    s_flash_pause_req = true;
-    if (s_client) usb_host_client_unblock(s_client);   // wake the usb_task now
-    // Wait for it to drain + park (bounded; drain is ~<=30ms). Also unblocks
-    // early if the task is tearing down (s_running clears).
-    for (int i = 0; i < 300 && !s_flash_paused && s_running; i++)
-        vTaskDelay(pdMS_TO_TICKS(1));
-    // The usb_task can sit in a >300ms control-transfer wait during
-    // enumeration, or in a camera driver's stream open, and miss the park
-    // request. The ISO callbacks still see pause_req and stop resubmitting,
-    // so wait (bounded) for the in-flight counts themselves (the audio
-    // driver's, and the drivers' isochronous pipes) before letting the
-    // caller stall the flash cache.
-    if (s_running && !s_flash_paused) {
-        for (int i = 0; i < 1700 && (usbaud_iso_busy() > 0 || s_iso_in_flight > 0) && s_running; i++)
-            vTaskDelay(pdMS_TO_TICKS(1));
-        if (usbaud_iso_busy() > 0 || s_iso_in_flight > 0)
-            ulog("flash guard: ISO drain timed out — write proceeding");
-    }
-}
-
-void usb_flash_guard_end() {
-    if (!s_flash_mux) return;
-    if (s_flash_guard_depth > 0 && --s_flash_guard_depth == 0) {
-        if (s_flash_pause_req) {
-            s_flash_pause_req = false;
-            if (s_running && s_client) usb_host_client_unblock(s_client);
-        }
-    }
-    xSemaphoreGiveRecursive(s_flash_mux);
-}
 
 // ── Lua bridge ───────────────────────────────────────────────────────────────
 

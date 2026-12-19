@@ -14,7 +14,6 @@
 #include "../meshpunk_sync.h"   // SLog, sd_spi_take / sd_spi_release, meshpunk_set_clock, meshpunk_gps_last_fix
 #include "../meshpunk_main.h"   // firmware_batt_mv
 #include "../notify.h"
-#include "../usb_manager.h"     // UsbFlashGuardIf
 #include "../storage/sd_dev.h"  // sd_dev_fs
 
 // ── The LoRa protocol slot ──────────────────────────────────────────────────
@@ -348,7 +347,6 @@ bool lora_proto_offline_config_set(const char* id, const char* key, const char* 
     offline_path(id, notify_file, path, sizeof(path));
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     bool is_sd = (fs == &sd_dev_fs());
-    UsbFlashGuardIf _g(!is_sd);   // LittleFS backend: internal-flash write
     if (is_sd) sd_spi_take();
 
     // The protocol's folder exists before the write: settings can be written

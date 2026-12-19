@@ -875,6 +875,12 @@
 //                  `screen_take` and `screen_row` at the end of UsbHostApi
 //                  (abi 2, USB_DRIVER_ABI_POINTER, with input_pointer); one
 //                  display driver at a time, and a change wakes usb_task.
+//                  ALSO this level, no USB pause for internal-flash writes:
+//                  the driver ABI's `flash_guard_pending()` always returns
+//                  false and the core calls no driver's busy/park/resume
+//                  around a write; transfers stay in flight across it. A
+//                  driver built for an earlier level-17 core with all three
+//                  NULL was never paused there either.
 //                  ALSO this level, plugin ABI 4 (src/plugin/plugin_abi.h):
 //                  the screen copy for plugins, `screen_open`,
 //                  `screen_close`, `screen_info`, `screen_take` and

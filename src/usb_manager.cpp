@@ -1,8 +1,8 @@
 // The USB host subsystem lives in src/usb/:
 //
 //   usb/usb_core.cpp      — host task, pump, enumeration, driver registry,
-//                           pipe layer, input/block sockets, flash guard,
-//                           lifecycle + Lua bridge
+//                           pipe layer, input/block sockets, lifecycle +
+//                           Lua bridge
 //   usb/usb_driver_abi.h  — the UsbHostApi/UsbDriverDesc contract (shared
 //                           verbatim with dynamic .drv.elf module builds)
 //   usb/usb_core_int.h    — internal surface for the in-tree drivers

@@ -13,8 +13,8 @@
 //     prebuilt IDF 4.4 libs) and bInterval 0 -> 1, else the claim returns
 //     ESP_ERR_NOT_SUPPORTED; cap the sample rate at 48 kHz for the same
 //     reason;
-//   - ISO transfers park around flash writes by DECLINING resubmit (the
-//     callback sees flash_pause_req), never by halt/flush.
+//   - the ISO transfers stop for a USB microphone's stream by DECLINING
+//     resubmit (the callback sees usbcore_audio_held), never by halt/flush.
 
 #include "../usb_manager.h"
 #include "usb_core_int.h"
@@ -224,10 +224,9 @@ static void fill_xfer(usb_transfer_t* t) {
 }
 
 static void iso_xfer_cb(usb_transfer_t* t) {
-    // Stop resubmitting while a flash write is pending so the transfers drain
-    // to zero in-flight before the cache stall, and while a USB microphone's
-    // stream holds playback (usbcore_audio_held; aud_resume restarts it).
-    if (s_stream_on && !usbcore_flash_pause_req() && !usbcore_audio_held()
+    // Stop resubmitting while a USB microphone's stream holds playback
+    // (usbcore_audio_held; aud_resume restarts it).
+    if (s_stream_on && !usbcore_audio_held()
                     && t->status != USB_TRANSFER_STATUS_NO_DEVICE
                     && t->status != USB_TRANSFER_STATUS_CANCELED) {
         fill_xfer(t);
@@ -237,7 +236,7 @@ static void iso_xfer_cb(usb_transfer_t* t) {
     s_xf_busy--;
 }
 
-// Re-arm the ISO transfers after a flash-guard pause (transfer objects were
+// Re-arm the ISO transfers after the microphone's hold (transfer objects were
 // kept; they just stopped being resubmitted). Re-primes the ring first.
 static void resume_iso() {
     s_iso_frac = 0;
@@ -488,8 +487,8 @@ static bool aud_want(void) {
 
 static bool aud_start(const UsbHostApi*)               { return audio_stream_start(); }
 static void aud_stop(const UsbHostApi*, bool present)  { audio_stream_stop(present); }
-static int  aud_busy(void)                             { return s_xf_busy; }
 
+// The core's audio_hold(false) calls it when a USB microphone's stream ends.
 static void aud_resume(void) {
     if (s_stream_on && !usbcore_audio_held()) resume_iso();
 }
@@ -505,8 +504,8 @@ static const UsbDriverDesc s_aud_desc = {
     &aud_want,
     &aud_start,
     &aud_stop,
-    &aud_busy,
-    NULL,           // park: ISO drains by declining resubmit in iso_xfer_cb
+    NULL,           // busy
+    NULL,           // park
     &aud_resume,
     NULL,           // tick
     &aud_status,

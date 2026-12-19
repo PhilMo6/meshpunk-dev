@@ -17,16 +17,15 @@
 // so a core that predates a version refuses the drivers that need it.
 //
 // RULES (the invariants the vtable exists to enforce):
-//  - probe/start/stop/want/tick/park/resume/busy run in usb_task (core 1)
-//    ONLY; the core calls them there. Drivers never create tasks (v1).
+//  - probe/start/stop/want/tick run in usb_task (core 1) ONLY; the core
+//    calls them there. Drivers never create tasks (v1).
 //  - control() and pipe_xfer() are DUAL-CONTEXT: callable from any task.
 //    On usb_task they self-pump the event handlers; elsewhere they block on
 //    a per-waiter semaphore that usb_task's pump gives.
-//  - pipe_submit() callbacks fire in usb_task. A periodic resubmit loop MUST
-//    check flash_guard_pending() and decline to resubmit while it is set
-//    (drivers with such loops also provide busy/park/resume so the core can
-//    quiesce them around internal-flash writes; drivers with only bulk
-//    traffic pass all three as NULL = flash-guard-exempt).
+//  - pipe_submit() callbacks fire in usb_task. Transfers stay in flight
+//    across internal-flash writes: a write stops both CPUs and the host
+//    library's interrupt waits until it ends, so a resubmit loop runs on
+//    through it.
 //  - input_key() carries RAW host pseudo-codes, untranslated and pre-keymap:
 //    printable ASCII, 0x0D/0x08/0x1B/0x09/0x7F, arrows 0x81-0x84, click
 //    0x85, modifiers 0x80 shift / 0x8B ctrl / 0x8C alt / 0x8D gui, F-keys
@@ -191,8 +190,8 @@ typedef struct UsbHostApi {
     // Misc.
     uint32_t (*ticks_ms)(void);
     void     (*delay_ms)(uint32_t ms);
-    // True from the request for a guarded internal-flash write until the
-    // core ends the pause it made for it (the drivers' resume() follows).
+    // Always false: no internal-flash write pauses the drivers. The entry
+    // stays for the drivers built to check it.
     bool     (*flash_guard_pending)(void);
     // Pump the host event handlers once (blocking up to ms). usb_task
     // context ONLY (no-op elsewhere) — for stop() paths that must keep
@@ -235,9 +234,8 @@ typedef struct UsbHostApi {
 
     // ── File access ─────────────────────────────────────────────────────────
     // One open file per driver. file_open (reading, "S:/..." or "L:/...")
-    // and file_create (writing, truncating; "S:/..." ONLY — an internal-flash
-    // write from usb_task would deadlock against the flash guard this task
-    // services) each close a file the driver already has open; the core
+    // and file_create (writing, truncating; "S:/..." only) each close a file
+    // the driver already has open; the core
     // closes it when the driver unloads. file_read returns the bytes read,
     // 0 at end of file, -1 on error; file_write returns the bytes written or
     // -1. usb_task context.
@@ -280,7 +278,7 @@ typedef struct UsbHostApi {
     // iso_submit(): one transfer. cb fires in usb_task once the last packet's
     // (micro)frame has passed, with the transfer's own result: OK, NO_DEVICE
     // or CANCELED. Resubmitting from inside the callback keeps the stream
-    // going; a driver with such a loop provides busy/park/resume.
+    // going.
     bool (*iso_submit)(UsbPipe* p, void (*cb)(UsbPipe* p, UsbXferResult res, void* ctx),
                        void* ctx);
     // iso_packet(): after a completion, the bytes packet i received and, in
@@ -306,8 +304,8 @@ typedef struct UsbHostApi {
     // Present from FW_API 17, on the ESP-IDF 5 firmwares (elsewhere
     // mic_register returns false). mic_register in start(), mic_unregister
     // in stop(). mic_push(): n samples of the open stream. mic_gap(): n
-    // samples the stream lost (its transfers stopped around a guarded flash
-    // write), which the capture engine replaces with silence and counts as
+    // samples the stream lost (a stop in its transfers), which the capture
+    // engine replaces with silence and counts as
     // dropped. mic_lost(): the open stream has stopped for good (a transfer
     // ended in an error, or one was not taken back): the session using it
     // ends with that reason. All three in usb_task, from the registered
@@ -399,10 +397,9 @@ typedef struct {
     bool (*start)(const UsbHostApi* api);     // claim + arm; false = failed
     void (*stop)(const UsbHostApi* api, bool dev_present);
 
-    // Flash-guard quiesce. ALL three NULL = exempt (pure bulk drivers).
-    // busy(): in-flight periodic transfers; park(): force them to drain
-    // (may be a no-op when the completion callback drains naturally by
-    // declining resubmit); resume(): re-arm after the write.
+    // busy, park, resume: the core does not call them for a module driver;
+    // pass NULL. (The built-in audio driver's resume() restarts playback
+    // when a USB microphone's stream ends: usb_core.cpp audio_hold.)
     int  (*busy)(void);
     void (*park)(void);
     void (*resume)(void);

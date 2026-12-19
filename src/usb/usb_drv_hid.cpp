@@ -1,8 +1,8 @@
 // USB class driver: HID boot-protocol keyboard — VTABLE-CLEAN.
 //
 // Everything goes through the UsbHostApi: control requests (SET_PROTOCOL /
-// SET_IDLE / LED SET_REPORT / CLEAR_FEATURE via pipe_reset), the interrupt-IN
-// report loop (async pipe with resubmit-in-callback), and the input sockets.
+// SET_IDLE / LED SET_REPORT), the interrupt-IN report loop (async pipe with
+// resubmit-in-callback), and the input sockets.
 // This file is also the dogfood source for the dynamic-module build
 // (modules/usbdrv_kbd).
 //
@@ -55,7 +55,7 @@ static volatile bool     s_hid_on = false; // interface claimed + pipe armed
 // The keyboard's translation state (hid_kbd.h). The report callback and
 // tick() both run on usb_task, so they never overlap. The LED byte is taken
 // in tick() only: control transfers must not run inside a transfer
-// completion, nor start mid-flash-guard.
+// completion.
 static HidKbd            s_kbd;
 
 // ── The sink: hid_kbd's output to this driver's UsbHostApi ───────────────────
@@ -84,11 +84,8 @@ static void kbd_pipe_cb(UsbPipe* p, UsbXferResult res, uint32_t actual, void*) {
         const uint8_t* r = s_hapi->pipe_buf(p);
         hid_kbd_report(&s_kbd, r[0], r + 2, 6, &s_sink);
     }
-    // Same drain discipline as the ISO stream: no resubmit while a flash
-    // write is pending or once the device/driver is gone. busy() reads the
-    // pipe's in-flight count, so declining here drains it to zero.
-    if (s_hid_on && !s_hapi->flash_guard_pending()
-                 && res != USB_XFER_NO_DEVICE
+    // No resubmit once the device or the driver is gone.
+    if (s_hid_on && res != USB_XFER_NO_DEVICE
                  && res != USB_XFER_CANCELED) {
         if (!s_hapi->pipe_submit(p, s_kbd_prof.mps, kbd_pipe_cb, NULL))
             ulog("hid: resubmit failed");
@@ -192,37 +189,15 @@ static void kbd_stop(const UsbHostApi* api, bool dev_present) {
     ulog("Keyboard stopped.");
 }
 
-// ── Flash-guard hooks ────────────────────────────────────────────────────────
-// An idle interrupt-IN never completes on its own — park forces a CANCELED
-// completion (halt+flush) so busy() drains fast. Resume clears the halt on
-// BOTH sides (pipe_reset = wire CLEAR_FEATURE + host clear, data toggles
-// back in sync) and re-arms.
-
-static int kbd_busy(void) {
-    return (s_pipe && s_hapi) ? s_hapi->pipe_in_flight(s_pipe) : 0;
-}
-
-static void kbd_park(void) {
-    if (s_pipe && s_hapi) s_hapi->pipe_cancel(s_pipe);
-}
-
-static void kbd_resume(void) {
-    if (!s_pipe || !s_hapi) return;
-    if (s_hapi->pipe_in_flight(s_pipe)) return;   // park drain timed out
-    s_hapi->pipe_reset(s_pipe);
-    if (!s_hapi->pipe_submit(s_pipe, s_kbd_prof.mps, kbd_pipe_cb, NULL))
-        ulog("hid: resume resubmit failed");
-}
-
 // ── Per-loop tick: arrow repeat + deferred LED report ───────────────────────
 
 static void kbd_tick(const UsbHostApi* api) {
     hid_kbd_tick(&s_kbd, &s_sink);
     // Push the lock-key LED state (boot output report: bit0 Num, bit1 Caps).
     // tick() context — control transfers must never run inside the report
-    // callback, and never start one mid-flash-guard.
+    // callback.
     uint8_t led;
-    if (!api->flash_guard_pending() && hid_kbd_led_take(&s_kbd, &led)) {
+    if (hid_kbd_led_take(&s_kbd, &led)) {
         if (!api->control(0x21, 0x09 /*SET_REPORT*/, 0x0200 /*Output, report 0*/,
                           s_kbd_prof.ifnum, &led, 1))
             ulog("kbd LED report failed (continuing)");
@@ -245,9 +220,9 @@ static const UsbDriverDesc s_kbd_desc =
     &kbd_want,
     &kbd_start,
     &kbd_stop,
-    &kbd_busy,
-    &kbd_park,
-    &kbd_resume,
+    NULL,           // busy
+    NULL,           // park
+    NULL,           // resume
     &kbd_tick,
     &kbd_status,
 };

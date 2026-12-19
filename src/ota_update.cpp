@@ -61,7 +61,7 @@ typedef esp_partition_mmap_handle_t ota_mmap_handle_t;
 #include "meshpunk_fs.h"
 #include "meshpunk_sync.h"       // SLog, sd_spi_take / sd_spi_release, MESH_LOCK, mesh_task_paused
 #include "meshpunk_main.h"       // sd_mounted, meshpunk_persist_and_quiesce
-#include "usb_manager.h"         // UsbFlashGuard(If), usbdrive_active
+#include "usb_manager.h"         // usbdrive_active
 #include "boards/board_pins.h"   // MESHPUNK_BOARD_NAME
 #include "ota_tag.h"
 
@@ -271,7 +271,6 @@ static void remove_staged(const char* path) {
     sd_dev_fs().remove(path + 2);
     sd_spi_release();
   } else {
-    UsbFlashGuard g;
     LittleFS.remove(path + 2);
   }
 }
@@ -475,7 +474,6 @@ static const char* verify_open(const OtaLayout& lay) {
 static void step_download(void) {
   uint32_t t0 = millis();
   size_t moved = 0;
-  UsbFlashGuardIf guard(s.out.is_flash);
   while (s.done < s.total && moved < 65536 && (millis() - t0) < 40) {
     int avail = s.stream->available();
     if (avail <= 0) {
@@ -591,10 +589,7 @@ void ota_init_report(void) {
   OtaLayout lay = ota_layout();
   String installed = read_installed_version();
   bool stale_job = LittleFS.exists(kJobPath);
-  if (stale_job) {
-    UsbFlashGuard g;
-    LittleFS.remove(kJobPath);
-  }
+  if (stale_job) LittleFS.remove(kJobPath);
   String staged = staged_path();
   SLog.printf("[OTA] mode=%s running=%s main=%s updater=%s installed=%s channel=%s staged=%s%s\n",
               mode_name(lay.mode), part_label(lay.running), part_label(lay.main),
@@ -807,20 +802,14 @@ static int lua_ota_install(lua_State* L) {
   if (mesh_task_paused) return push_fail(L, "a link session is active");
 
   {
-    UsbFlashGuard g;
     fs::File f = LittleFS.open(kJobPath, "w");
     if (!f) return push_fail(L, "cannot write the job file");
     f.printf("path=%s\nsize=%u\nsha256=%s\ntag=%s\n", s.path.c_str(), (unsigned)s.total, s.sha_hex,
              s.tag.c_str());
     f.close();
   }
-  esp_err_t err;
-  {
-    UsbFlashGuard g;
-    err = esp_ota_set_boot_partition(lay.updater);   // verifies the updater image, erases otadata
-  }
+  esp_err_t err = esp_ota_set_boot_partition(lay.updater);   // verifies the updater image, erases otadata
   if (err != ESP_OK) {
-    UsbFlashGuard g;
     LittleFS.remove(kJobPath);
     SLog.printf("[OTA] updater handoff refused: %s\n", esp_err_to_name(err));
     return push_fail(L, esp_err_to_name(err));
@@ -846,10 +835,7 @@ static int lua_ota_cancel(lua_State* L) {
   session_abort();
   if (sd_path_exists(kStageSd + 2)) remove_staged(kStageSd);
   if (LittleFS.exists(kStageLfs + 2)) remove_staged(kStageLfs);
-  if (LittleFS.exists(kJobPath)) {
-    UsbFlashGuard g;
-    LittleFS.remove(kJobPath);
-  }
+  if (LittleFS.exists(kJobPath)) LittleFS.remove(kJobPath);
   SLog.println("[OTA] staged images and job removed");
   lua_newtable(L);
   set_bool(L, "ok", true);

@@ -63,38 +63,6 @@ void*  usb_pool_alloc(size_t size);
 void   usb_pool_free(void* p);
 size_t usb_pool_free_bytes(void);
 
-// ── Flash-write safety ───────────────────────────────────────────────────────
-// Writing INTERNAL flash (LittleFS/NVS) disables the CPU cache and freezes both
-// cores for ms. That stalls the USB host controller past its 1ms isochronous
-// deadline and crashes the (flash-resident, non-IRAM) prebuilt host stack.
-// Bracket EVERY internal-flash write with these: begin() drains and pauses the
-// ISO stream; end() resumes it. No-op when USB host isn't streaming. Safe from
-// any task/core; concurrent callers are serialized. Prefer the RAII guard.
-void usb_flash_guard_begin();
-void usb_flash_guard_end();
-
-// RAII: `{ UsbFlashGuard _g; ...write flash...; }` — end() always runs.
-struct UsbFlashGuard {
-    UsbFlashGuard()  { usb_flash_guard_begin(); }
-    ~UsbFlashGuard() { usb_flash_guard_end(); }
-    UsbFlashGuard(const UsbFlashGuard&) = delete;
-    UsbFlashGuard& operator=(const UsbFlashGuard&) = delete;
-};
-
-// Conditional RAII for call sites whose target is only sometimes internal
-// flash (e.g. an fs::FS* that may be SD or LittleFS). Guard ONLY when the
-// write really hits internal flash: SD writes are SPI (no cache stall), and
-// guarding them would pause the USB audio stream for nothing.
-struct UsbFlashGuardIf {
-    bool active;
-    explicit UsbFlashGuardIf(bool internal_flash) : active(internal_flash) {
-        if (active) usb_flash_guard_begin();
-    }
-    ~UsbFlashGuardIf() { if (active) usb_flash_guard_end(); }
-    UsbFlashGuardIf(const UsbFlashGuardIf&) = delete;
-    UsbFlashGuardIf& operator=(const UsbFlashGuardIf&) = delete;
-};
-
 // ── Prefs (persisted via firmware_prefs in main.cpp) ─────────────────────────
 // Setters do NOT save; the Lua bridge saves after set, the prefs loader
 // calls them bare.

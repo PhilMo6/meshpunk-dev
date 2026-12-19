@@ -89,8 +89,7 @@ int  ble_transport_event_read(BleEvent* out, int max);
 // that held the slot when it was made, and a label. note: a bond was made
 // (the phone link calls it at the end of a pairing; the central notes its
 // own); any task. tick: on the loop task, every pass of loop(): reads the
-// labels file the first time, and writes it when a line changed, inside the
-// USB flash-write guard.
+// labels file the first time, and writes it when a line changed.
 int  ble_transport_bond_list(BleBond* out, int max);
 bool ble_transport_bond_label(const uint8_t* addr, uint8_t addr_type, const char* text);
 bool ble_transport_bond_delete(const uint8_t* addr, uint8_t addr_type);
