@@ -1,24 +1,42 @@
 // src/hid/hid_pad.h — a gamepad interpreter over a field table (hid_rdesc.h).
 // One HidPad per device.
 //
-// Per input report it extracts every button, hat and axis field, normalizes
-// it (axes -> 0..255, hats -> dir 0-7 or 0xFF null), sends a 4-byte event on
-// every field state change ('E', kind, id, val) — the Gamepad app's mapping
-// feed — and evaluates the mapping rules:
+// Roles: every control of a pad is given a role named by its place on the
+// pad, the same for every pad, mode and transport, so one mapping fits every
+// pad: the button roles (hid_role_word: SOUTH = the bottom face button, EAST,
+// WEST, NORTH, the shoulders, the d-pad, ...) and the stick axes (LX, LY, RX,
+// RY). Which raw control holds which role is the pad's LAYOUT, found by the
+// pad's identity in the Gamepad app's files (hid_pad_setup), or given by the
+// transport (the Xbox protocols). Without one, a pad's first hat is its d-pad
+// and its X and Y axes its left stick; its buttons have no role.
 //
-// conf format (text, one rule per line, numbers hex, '#' comments):
-//   BTN <n> <code>            button n (descriptor numbering, 1-based)
-//   HAT <dir> <code>          dir 0-7 clockwise from up; cardinal (even)
-//                             dirs match +-45° so dpad diagonals fire both
-//                             components; diagonal (odd) dirs match exactly
-//   AX <usage> <half> <code>  axis by usage (30=X 31=Y 32=Z 33=Rx 34=Ry
-//                             35=Rz 36=Slider 37=Dial); half L or H; held
-//                             when deflected past the midpoint between the
-//                             axis's rest value (first report) and that rail
-// Old byte-oriented rules (B/H/T lines) are ignored and counted in the log.
+// Per input report the pad extracts every button, hat and axis field,
+// normalizes it (axes -> 0..255, hats -> dir 0-7 or 0xFF null), sends a
+// 5-byte event on every field state change ('E', kind, id, val, role: the
+// Gamepad app's feed) and evaluates the mapping rules against the roles.
 //
-// With no conf, a DEFAULT mapping is generated from the fields the pad
-// actually has (hid_pad_gen_defaults).
+// The Gamepad app's files (text, one item a line, '#' starts a comment):
+//   pads (shipped with the app), mypads (the pads the user identified):
+//     PAD <USB|BLE> <vid> <pid> <layout> [name]       vid, pid in hex
+//     LAYOUT <layout> <control>=<role> ...
+//       control  B<n>: button n (decimal, the descriptor's numbering);
+//                A<usage>: an axis (hex: 30 X, 31 Y, 32 Z, 33 Rx, 34 Ry,
+//                35 Rz, 36 Slider, 37 Dial; hid_rdesc gives Brake as 33 and
+//                Accelerator as 34)
+//       role     a button: a button role word; an axis: LX LY RX RY (a
+//                stick), LT RT (a trigger: L2 / R2 while past its midpoint),
+//                DPADX DPADY (a d-pad: low = LEFT / UP); NONE takes the role
+//                away
+//     The first PAD line of the pad's identity wins, mypads before pads; its
+//     layout is every LAYOUT line of that name in the first file holding one.
+//   mapping (written by the app; when there is none, defaults, shipped):
+//   the rules
+//     BTN <role> <code>               held while the button role is pressed
+//     AX <LX|LY|RX|RY> <L|H> <code>   held while the stick axis is past the
+//                                     midpoint between its rest value (the
+//                                     first report) and that rail
+//     Codes in hex. A rule line in any other form (the raw-numbered rules of
+//     the drivers' old conf files among them) is counted and dropped.
 //
 // Emitted codes are the firmware pseudo-code space: in a module, key edges
 // (sink key, pre-keymap, so launcher bindings apply); in the UI, keyboard
@@ -36,24 +54,68 @@
 #include "hid_rdesc.h"
 #include "hid_sink.h"
 
-#define HID_PAD_MAX_RULES    32
+#define HID_PAD_MAX_RULES    48
 #define HID_PAD_MAX_HELD     16
 #define HID_PAD_REPEAT_DELAY 400   // ms a focus step is held before it repeats
 #define HID_PAD_REPEAT_MS    150   // ms between repeats
+#define HID_PAD_EVENT_LEN    5     // 'E', kind, id, val, role
+
+// ── Roles ────────────────────────────────────────────────────────────────────
+// Button roles 1-15 are the numbers the Xbox protocols' tables give their
+// buttons (the gamepad driver's fab_xusb / fab_gip).
+
+enum {
+    HID_ROLE_NONE = 0,
+    HID_ROLE_SOUTH, HID_ROLE_EAST, HID_ROLE_WEST, HID_ROLE_NORTH,   // 1-4  the face buttons
+    HID_ROLE_L1, HID_ROLE_R1,                                        // 5-6  the shoulders
+    HID_ROLE_SELECT, HID_ROLE_START,                                 // 7-8
+    HID_ROLE_L3, HID_ROLE_R3,                                        // 9-10 the stick clicks
+    HID_ROLE_HOME,                                                   // 11
+    HID_ROLE_UP, HID_ROLE_DOWN, HID_ROLE_LEFT, HID_ROLE_RIGHT,       // 12-15 the d-pad
+    HID_ROLE_L2, HID_ROLE_R2,                                        // 16-17 the triggers
+    HID_ROLE_CAPTURE, HID_ROLE_TOUCH,                                // 18-19 capture, touchpad click
+    HID_ROLE_P1, HID_ROLE_P2, HID_ROLE_P3, HID_ROLE_P4,              // 20-23 the rear paddles
+    HID_ROLE_COUNT
+};
+
+static const char* const hid_role_word[HID_ROLE_COUNT] = {
+    "NONE", "SOUTH", "EAST", "WEST", "NORTH", "L1", "R1", "SELECT", "START", "L3", "R3", "HOME",
+    "UP", "DOWN", "LEFT", "RIGHT", "L2", "R2", "CAPTURE", "TOUCH", "P1", "P2", "P3", "P4",
+};
+
+enum {
+    HID_AXR_NONE = 0,
+    HID_AXR_LX, HID_AXR_LY, HID_AXR_RX, HID_AXR_RY,   // the sticks
+    HID_AXR_LT, HID_AXR_RT,                           // the analog triggers
+    HID_AXR_DPADX, HID_AXR_DPADY,                     // a d-pad that reports as axes
+    HID_AXR_COUNT
+};
+
+static const char* const hid_axr_word[HID_AXR_COUNT] = {
+    "NONE", "LX", "LY", "RX", "RY", "LT", "RT", "DPADX", "DPADY",
+};
+
+#define HID_HAT_DPAD 1   // a hat field's role: it is the d-pad
+
+// Where a pad's layout came from (HidPad.layout_from).
+enum { HID_LAYOUT_NONE = 0, HID_LAYOUT_MYPADS, HID_LAYOUT_PADS, HID_LAYOUT_BUILTIN };
 
 struct HidPadRule {
-    uint8_t kind;    // HID_FK_BTN, _HAT or _AXIS
-    uint8_t id;      // BTN: button number; AXIS: usage; HAT: unused
-    uint8_t p;       // HAT: dir 0-7; AXIS: 0=low 1=high
+    uint8_t kind;    // HID_FK_BTN: a button role; HID_FK_AXIS: a stick axis role
+    uint8_t role;    // HID_ROLE_* or HID_AXR_LX..HID_AXR_RY
+    uint8_t p;       // AXIS: 0 = low, 1 = high
     uint8_t code;
-    int8_t  fidx;    // bound field index, -1 = unbound (rule inert)
 };
 
 struct HidPad {
     HidRdesc   tab;    // parsed by hid_rdesc_parse, or filled by the transport
+    uint8_t    frole[HID_RDESC_MAX_FIELDS];      // BTN: HID_ROLE_*; AXIS: HID_AXR_*; HAT: HID_HAT_DPAD
+    uint8_t    layout_from;                      // HID_LAYOUT_*
+    char       layout[24];                       // its name ("" = none)
     HidPadRule rules[HID_PAD_MAX_RULES];
     int        nrules;
-    bool       defaults;   // the rules are hid_pad_gen_defaults'
+    int        dropped;    // rule lines not understood in the file read last
+    bool       defaults;   // the rules came from the defaults file
     // Per-field state: BTN 0/1; HAT dir or 0xFF; AXIS zone 0=center 1=low 2=high.
     uint8_t    fstate[HID_RDESC_MAX_FIELDS];
     uint8_t    frest[HID_RDESC_MAX_FIELDS];      // axis rest (normalized, 1st report)
@@ -117,7 +179,40 @@ static inline uint8_t hid_pad_axis_zone(uint8_t norm, uint8_t rest) {
     return 0;
 }
 
-// ── Conf parsing / defaults / binding ────────────────────────────────────────
+// ── Text: tokens and words ───────────────────────────────────────────────────
+
+static inline bool hid_pad_tok_end(char c) {
+    return c == 0 || c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '#';
+}
+
+static inline const char* hid_pad_skip_ws(const char* p) {
+    while (*p == ' ' || *p == '\t') p++;
+    return p;
+}
+
+static inline const char* hid_pad_skip_tok(const char* p) {
+    while (!hid_pad_tok_end(*p)) p++;
+    return p;
+}
+
+// True when the token at p (up to white space, a comment or the end) is w,
+// case ignored.
+static inline bool hid_pad_tok_is(const char* p, const char* w) {
+    while (*w) {
+        char c = *p++, d = *w++;
+        if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+        if (d >= 'a' && d <= 'z') d = (char)(d - 32);
+        if (c != d) return false;
+    }
+    return hid_pad_tok_end(*p);
+}
+
+// The index of the token at p in words[0..n), or -1.
+static inline int hid_pad_word_index(const char* p, const char* const* words, int n) {
+    for (int i = 0; i < n; i++)
+        if (hid_pad_tok_is(p, words[i])) return i;
+    return -1;
+}
 
 static inline int hid_pad_hexval(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -126,157 +221,278 @@ static inline int hid_pad_hexval(char c) {
     return -1;
 }
 
+// The hex number at *p (white space before it skipped), *p moved past it;
+// -1 when there is none.
 static inline int hid_pad_hextok(const char** p) {
-    const char* s = *p;
-    while (*s == ' ' || *s == '\t') s++;
+    const char* s = hid_pad_skip_ws(*p);
     int v = -1, d;
-    while ((d = hid_pad_hexval(*s)) >= 0) { v = (v < 0 ? 0 : v * 16) + d; s++; }
+    while ((d = hid_pad_hexval(*s)) >= 0 && v < 0x100000) { v = (v < 0 ? 0 : v * 16) + d; s++; }
     *p = s;
     return v;
 }
 
-// Case-insensitive keyword at p, with a word boundary after it.
-static inline bool hid_pad_word_at(const char* p, const char* w) {
-    while (*w) {
-        char c = *p++;
-        if (c >= 'a' && c <= 'z') c = (char)(c - 32);
-        if (c != *w++) return false;
+// The token at p into out (cap bytes with the NUL); the position after it.
+static inline const char* hid_pad_tok_copy(const char* p, char* out, int cap) {
+    int n = 0;
+    while (!hid_pad_tok_end(*p)) {
+        if (n < cap - 1) out[n++] = *p;
+        p++;
     }
-    char c = *p;
-    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-        (c >= '0' && c <= '9')) return false;
-    return true;
+    out[n] = 0;
+    return p;
 }
 
-static inline void hid_pad_rule_add(HidPad* pd, uint8_t kind, uint8_t id, uint8_t pp,
-                                    uint8_t code) {
-    if (pd->nrules >= HID_PAD_MAX_RULES) return;
-    HidPadRule* ru = &pd->rules[pd->nrules++];
-    ru->kind = kind;
-    ru->id   = id;
-    ru->p    = pp;
-    ru->code = code;
-    ru->fidx = -1;
-}
+// ── Layouts ──────────────────────────────────────────────────────────────────
 
-static inline void hid_pad_parse_conf(HidPad* pd, const char* conf, int* old_lines) {
-    const char* p = conf;
-    while (*p && pd->nrules < HID_PAD_MAX_RULES) {
-        while (*p == ' ' || *p == '\t') p++;
-        if (hid_pad_word_at(p, "BTN")) {
-            const char* q = p + 3;
-            int n = hid_pad_hextok(&q), code = hid_pad_hextok(&q);
-            if (n >= 1 && n < 256 && code > 0 && code < 256)
-                hid_pad_rule_add(pd, HID_FK_BTN, (uint8_t)n, 0, (uint8_t)code);
-        } else if (hid_pad_word_at(p, "HAT")) {
-            const char* q = p + 3;
-            int dir = hid_pad_hextok(&q), code = hid_pad_hextok(&q);
-            if (dir >= 0 && dir <= 7 && code > 0 && code < 256)
-                hid_pad_rule_add(pd, HID_FK_HAT, 0, (uint8_t)dir, (uint8_t)code);
-        } else if (hid_pad_word_at(p, "AX")) {
-            const char* q = p + 2;
-            int usage = hid_pad_hextok(&q);
-            while (*q == ' ' || *q == '\t') q++;
-            int half = (*q == 'H' || *q == 'h') ? 1
-                     : (*q == 'L' || *q == 'l') ? 0 : -1;
-            if (half >= 0) q++;
-            int code = hid_pad_hextok(&q);
-            if (usage >= 0x30 && usage <= 0x37 && half >= 0 &&
-                code > 0 && code < 256)
-                hid_pad_rule_add(pd, HID_FK_AXIS, (uint8_t)usage, (uint8_t)half, (uint8_t)code);
-        } else if (*p == 'B' || *p == 'b' || *p == 'H' || *p == 'h' ||
-                   *p == 'T' || *p == 't') {
-            (*old_lines)++;                  // pre-descriptor rule format
-        }
-        while (*p && *p != '\n') p++;        // '#' and blank lines skip here
-        if (*p == '\n') p++;
-    }
-}
-
-// Default mapping (no conf): Phil's baseline profile — dpad -> WASD,
-// sticks -> trackball nav, buttons -> Enter/'m'/'n'/'e'/Space/Click/
-// Backspace/Enter. Only rules whose control exists on the pad are
-// generated. Mirrored by DEFAULT_RULES in the Gamepad app
-// (meshpunk-apps-dev/apps/Gamepad/main.lua) — KEEP THE TWO IN SYNC.
-static inline void hid_pad_gen_defaults(HidPad* pd) {
-    bool hat_done = false, x_done = false, y_done = false;
-    static const uint8_t btn_map[][2] = {
-        { 0x01, 0x0D },   // Enter
-        { 0x02, 0x6D },   // 'm'
-        { 0x03, 0x6E },   // 'n'
-        { 0x04, 0x65 },   // 'e'
-        { 0x06, 0x20 },   // Space
-        { 0x08, 0x85 },   // Click
-        { 0x09, 0x08 },   // Backspace
-        { 0x0A, 0x0D },   // Enter
-        { 0x0C, 0x77 },   // 'w'  (Xbox dpad up — buttons 12-15)
-        { 0x0D, 0x73 },   // 's'  (dpad down)
-        { 0x0E, 0x61 },   // 'a'  (dpad left)
-        { 0x0F, 0x64 },   // 'd'  (dpad right)
-    };
+// The roles every pad has without a layout: its first hat is the d-pad, its
+// X and Y axes are the left stick.
+static inline void hid_pad_roles_base(HidPad* pd) {
+    bool hat = false;
     for (int i = 0; i < pd->tab.nfields; i++) {
         const HidField* f = &pd->tab.fields[i];
-        if (f->kind == HID_FK_HAT && !hat_done) {
-            hat_done = true;
-            hid_pad_rule_add(pd, HID_FK_HAT, 0, 0, 0x77);    // up    -> 'w'
-            hid_pad_rule_add(pd, HID_FK_HAT, 0, 2, 0x64);    // right -> 'd'
-            hid_pad_rule_add(pd, HID_FK_HAT, 0, 4, 0x73);    // down  -> 's'
-            hid_pad_rule_add(pd, HID_FK_HAT, 0, 6, 0x61);    // left  -> 'a'
-        } else if (f->kind == HID_FK_AXIS && f->id == 0x30 && !x_done) {
-            x_done = true;
-            hid_pad_rule_add(pd, HID_FK_AXIS, 0x30, 0, 0x83);    // X low  -> trackball left
-            hid_pad_rule_add(pd, HID_FK_AXIS, 0x30, 1, 0x84);    // X high -> trackball right
-        } else if (f->kind == HID_FK_AXIS && f->id == 0x31 && !y_done) {
-            y_done = true;
-            hid_pad_rule_add(pd, HID_FK_AXIS, 0x31, 0, 0x81);    // Y low  -> trackball up
-            hid_pad_rule_add(pd, HID_FK_AXIS, 0x31, 1, 0x82);    // Y high -> trackball down
-        } else if (f->kind == HID_FK_BTN) {
-            for (unsigned m = 0; m < sizeof(btn_map) / sizeof(btn_map[0]); m++) {
-                if (btn_map[m][0] == f->id) {
-                    hid_pad_rule_add(pd, HID_FK_BTN, f->id, 0, btn_map[m][1]);
-                    break;
-                }
+        uint8_t r = HID_ROLE_NONE;
+        if (f->kind == HID_FK_HAT && !hat)                    { r = HID_HAT_DPAD; hat = true; }
+        else if (f->kind == HID_FK_AXIS && f->id == 0x30)     r = HID_AXR_LX;
+        else if (f->kind == HID_FK_AXIS && f->id == 0x31)     r = HID_AXR_LY;
+        pd->frole[i] = r;
+    }
+    pd->layout_from = HID_LAYOUT_NONE;
+    pd->layout[0] = 0;
+}
+
+// A layout's items (the text after "LAYOUT <name>"): each B<n>=<role> and
+// A<usage>=<role> gives the fields it names their role. Returns the items
+// applied; *bad counts the items not understood.
+static inline int hid_pad_layout_apply(HidPad* pd, const char* p, int* bad) {
+    int n = 0;
+    for (;;) {
+        p = hid_pad_skip_ws(p);
+        if (hid_pad_tok_end(*p)) break;
+        const char* tok = p;
+        p = hid_pad_skip_tok(p);
+        bool ok = false;
+        if (tok[0] == 'B' || tok[0] == 'b') {
+            const char* q = tok + 1;
+            int num = 0, digits = 0;
+            while (*q >= '0' && *q <= '9' && digits < 3) { num = num * 10 + (*q - '0'); q++; digits++; }
+            const int r = (digits && *q == '=') ? hid_pad_word_index(q + 1, hid_role_word, HID_ROLE_COUNT) : -1;
+            if (r >= 0 && num >= 1 && num <= 255) {
+                ok = true;
+                for (int i = 0; i < pd->tab.nfields; i++)
+                    if (pd->tab.fields[i].kind == HID_FK_BTN && pd->tab.fields[i].id == num)
+                        pd->frole[i] = (uint8_t)r;
+            }
+        } else if (tok[0] == 'A' || tok[0] == 'a') {
+            const char* q = tok + 1;
+            const int u = hid_pad_hextok(&q);
+            const int r = (*q == '=') ? hid_pad_word_index(q + 1, hid_axr_word, HID_AXR_COUNT) : -1;
+            if (r >= 0 && u >= 0x30 && u <= 0x37) {
+                ok = true;
+                for (int i = 0; i < pd->tab.nfields; i++)
+                    if (pd->tab.fields[i].kind == HID_FK_AXIS && pd->tab.fields[i].id == u)
+                        pd->frole[i] = (uint8_t)r;
             }
         }
+        if (ok) n++;
+        else (*bad)++;
+    }
+    return n;
+}
+
+// The search for a pad's layout. Pass 1 reads mypads, then pads, for the
+// first PAD line of the pad's identity; pass 2 reads them again for the
+// LAYOUT lines of the name it gave, and ends with the first file that holds
+// one.
+struct HidPadFind {
+    uint8_t  pass;          // 1, 2; 3 = done
+    uint8_t  cur;           // the file being read in this pass: 0 mypads, 1 pads
+    char     transport[4];  // "USB", "BLE"
+    uint16_t vid, pid;
+    char     layout[24];    // the PAD line's layout name; "" = the pad is not listed
+    char     name[40];      // the PAD line's name
+    bool     in_file;       // pass 2: the file being read held the layout
+    int      applied;       // layout items applied
+    int      bad;           // layout items not understood
+};
+
+static inline void hid_pad_find_begin(HidPadFind* f, const char* transport, uint16_t vid, uint16_t pid) {
+    memset(f, 0, sizeof(*f));
+    f->pass = 1;
+    for (int i = 0; i < 3 && transport[i]; i++) f->transport[i] = transport[i];
+    f->vid = vid;
+    f->pid = pid;
+}
+
+static inline void hid_pad_find_line(HidPadFind* f, HidPad* pd, const char* line) {
+    const char* p = hid_pad_skip_ws(line);
+    if (f->pass == 1) {
+        if (f->layout[0] || !hid_pad_tok_is(p, "PAD")) return;
+        p = hid_pad_skip_ws(hid_pad_skip_tok(p));
+        if (!hid_pad_tok_is(p, f->transport)) return;
+        p = hid_pad_skip_tok(p);
+        const int vid = hid_pad_hextok(&p);
+        if (!hid_pad_tok_end(*p)) return;
+        const int pid = hid_pad_hextok(&p);
+        if (!hid_pad_tok_end(*p) || vid != f->vid || pid != f->pid) return;
+        p = hid_pad_skip_ws(p);
+        if (hid_pad_tok_end(*p)) return;   // no layout name
+        p = hid_pad_skip_ws(hid_pad_tok_copy(p, f->layout, sizeof(f->layout)));
+        // The name: the rest of the line, without a comment or trailing space.
+        int n = 0;
+        while (*p && *p != '#' && *p != '\r' && *p != '\n' && n < (int)sizeof(f->name) - 1) f->name[n++] = *p++;
+        while (n > 0 && (f->name[n - 1] == ' ' || f->name[n - 1] == '\t')) n--;
+        f->name[n] = 0;
+    } else if (f->pass == 2) {
+        if (!hid_pad_tok_is(p, "LAYOUT")) return;
+        p = hid_pad_skip_ws(hid_pad_skip_tok(p));
+        if (!hid_pad_tok_is(p, f->layout)) return;
+        f->applied += hid_pad_layout_apply(pd, hid_pad_skip_tok(p), &f->bad);
+        f->in_file = true;
     }
 }
 
-static inline void hid_pad_bind_rules(HidPad* pd, const HidSink* s, const char* tag) {
-    for (int i = 0; i < pd->nrules; i++) {
-        HidPadRule* ru = &pd->rules[i];
-        ru->fidx = -1;
-        for (int j = 0; j < pd->tab.nfields; j++) {
-            const HidField* f = &pd->tab.fields[j];
-            if (f->kind != ru->kind) continue;
-            if (ru->kind == HID_FK_HAT || f->id == ru->id) {   // first hat wins
-                ru->fidx = (int8_t)j;
-                break;
-            }
-        }
-        if (ru->fidx < 0)
-            s->log("%s: rule for missing control ignored (kind %u id %02X)",
-                   tag, ru->kind, ru->id);
+// After each file of a pass.
+static inline void hid_pad_find_file_done(HidPadFind* f, HidPad* pd) {
+    if (f->pass == 2 && f->in_file) {
+        pd->layout_from = f->cur == 0 ? HID_LAYOUT_MYPADS : HID_LAYOUT_PADS;
+        memcpy(pd->layout, f->layout, sizeof(pd->layout));
+        f->pass = 3;
     }
+    f->cur++;
 }
 
-// The rules: the conf's when it holds any (conf may be null), else the
-// defaults; bound to the fields and logged.
-static inline void hid_pad_load_rules(HidPad* pd, const char* conf, const HidSink* s,
-                                      const char* tag) {
-    pd->nrules = 0;
+// After both files of a pass.
+static inline void hid_pad_find_pass_done(HidPadFind* f) {
+    if (f->pass == 1) f->pass = f->layout[0] ? 2 : 3;
+    else              f->pass = 3;
+    f->cur = 0;
+}
+
+// ── Rules ────────────────────────────────────────────────────────────────────
+
+static inline void hid_pad_rules_begin(HidPad* pd) {
+    pd->nrules   = 0;
+    pd->dropped  = 0;
     pd->defaults = false;
-    int old_lines = 0;
-    if (conf) hid_pad_parse_conf(pd, conf, &old_lines);
-    if (old_lines)
-        s->log("%s: %d old-format rule line(s) ignored - remap in the app",
-               tag, old_lines);
-    if (pd->nrules == 0) {
-        hid_pad_gen_defaults(pd);
-        pd->defaults = true;
+}
+
+static inline void hid_pad_rule_add(HidPad* pd, uint8_t kind, uint8_t role, uint8_t pp, uint8_t code) {
+    if (pd->nrules >= HID_PAD_MAX_RULES) { pd->dropped++; return; }
+    HidPadRule* ru = &pd->rules[pd->nrules++];
+    ru->kind = kind;
+    ru->role = role;
+    ru->p    = pp;
+    ru->code = code;
+}
+
+// One line of a mapping or defaults file: a rule is added; a comment or a
+// blank line is passed over; any other line is counted in pd->dropped.
+static inline void hid_pad_rule_line(HidPad* pd, const char* line) {
+    const char* p = hid_pad_skip_ws(line);
+    if (hid_pad_tok_end(*p)) return;   // blank, or a comment
+    if (hid_pad_tok_is(p, "BTN")) {
+        p = hid_pad_skip_ws(hid_pad_skip_tok(p));
+        const int r = hid_pad_word_index(p, hid_role_word, HID_ROLE_COUNT);
+        p = hid_pad_skip_tok(p);
+        const int code = hid_pad_hextok(&p);
+        if (r > HID_ROLE_NONE && code > 0 && code < 256 && hid_pad_tok_end(*p)) {
+            hid_pad_rule_add(pd, HID_FK_BTN, (uint8_t)r, 0, (uint8_t)code);
+            return;
+        }
+    } else if (hid_pad_tok_is(p, "AX")) {
+        p = hid_pad_skip_ws(hid_pad_skip_tok(p));
+        const int r = hid_pad_word_index(p, hid_axr_word, HID_AXR_COUNT);
+        p = hid_pad_skip_ws(hid_pad_skip_tok(p));
+        const int half = hid_pad_tok_is(p, "L") ? 0 : hid_pad_tok_is(p, "H") ? 1 : -1;
+        p = hid_pad_skip_tok(p);
+        const int code = hid_pad_hextok(&p);
+        if (r >= HID_AXR_LX && r <= HID_AXR_RY && half >= 0 && code > 0 && code < 256 &&
+            hid_pad_tok_end(*p)) {
+            hid_pad_rule_add(pd, HID_FK_AXIS, (uint8_t)r, (uint8_t)half, (uint8_t)code);
+            return;
+        }
     }
-    hid_pad_bind_rules(pd, s, tag);
-    s->log("%s: %d rule(s)%s", tag, pd->nrules,
-           pd->defaults ? " (default mapping - Gamepad app customizes)" : "");
+    pd->dropped++;
+}
+
+// ── Setup from the Gamepad app's files ───────────────────────────────────────
+
+// A transport's reader of the Gamepad app's files: every line of the file
+// `name` (pads, mypads, mapping, defaults) to fn(fctx, line), in order. False
+// when the file is not there.
+typedef bool (*HidPadReadFn)(void* rctx, const char* name, void (*fn)(void* fctx, const char* line),
+                             void* fctx);
+
+struct HidPadLoad {
+    HidPad*     pd;
+    HidPadFind* f;
+};
+
+static inline void hid_pad_find_cb(void* c, const char* line) {
+    HidPadLoad* l = (HidPadLoad*)c;
+    hid_pad_find_line(l->f, l->pd, line);
+}
+
+static inline void hid_pad_rule_cb(void* c, const char* line) {
+    hid_pad_rule_line(((HidPadLoad*)c)->pd, line);
+}
+
+// The pad's roles and rules, its field table built. rd = the transport's
+// reader of the Gamepad app's files, or null when they are not there (the
+// transport has logged why). builtin = the layout the transport gives (the
+// items after "LAYOUT <name>"), named builtin_name, or null: the pad's own is
+// looked up by its identity (transport "USB" / "BLE", vid, pid). The rules
+// come from the mapping file (an empty one too: no rules), or from the
+// defaults file when there is no mapping file. Logged with tag.
+static inline void hid_pad_setup(HidPad* pd, HidPadReadFn rd, void* rctx, const char* transport,
+                                 uint16_t vid, uint16_t pid, const char* builtin,
+                                 const char* builtin_name, const HidSink* s, const char* tag) {
+    hid_pad_roles_base(pd);
+    HidPadFind f;
+    hid_pad_find_begin(&f, transport, vid, pid);
+    HidPadLoad l = { pd, &f };
+    if (builtin) {
+        f.applied = hid_pad_layout_apply(pd, builtin, &f.bad);
+        pd->layout_from = HID_LAYOUT_BUILTIN;
+        int n = 0;
+        while (builtin_name[n] && n < (int)sizeof(pd->layout) - 1) { pd->layout[n] = builtin_name[n]; n++; }
+        pd->layout[n] = 0;
+        s->log("%s: layout %s, given by the protocol (%d items)", tag, pd->layout, f.applied);
+    } else if (rd) {
+        while (f.pass < 3) {
+            const uint8_t pass = f.pass;
+            for (int k = 0; k < 2 && f.pass == pass; k++) {
+                rd(rctx, k == 0 ? "mypads" : "pads", hid_pad_find_cb, &l);
+                hid_pad_find_file_done(&f, pd);
+            }
+            if (f.pass == pass) hid_pad_find_pass_done(&f);
+        }
+        if (pd->layout_from != HID_LAYOUT_NONE)
+            s->log("%s: %s %04X:%04X is %s: layout %s from %s (%d items)", tag, f.transport,
+                   (unsigned)vid, (unsigned)pid, f.name[0] ? f.name : "listed", pd->layout,
+                   pd->layout_from == HID_LAYOUT_MYPADS ? "mypads" : "pads", f.applied);
+        else if (f.layout[0])
+            s->log("%s: %s %04X:%04X: no LAYOUT line names %s: its buttons have no role", tag,
+                   f.transport, (unsigned)vid, (unsigned)pid, f.layout);
+        else
+            s->log("%s: %s %04X:%04X is not in the pad list: its buttons have no role until it is "
+                   "identified in the Gamepad app", tag, f.transport, (unsigned)vid, (unsigned)pid);
+    }
+    if (f.bad) s->log("%s: %d layout item(s) not understood", tag, f.bad);
+
+    hid_pad_rules_begin(pd);
+    if (!rd) {
+        s->log("%s: no rules (no files): the pad sends nothing", tag);
+        return;
+    }
+    if (!rd(rctx, "mapping", hid_pad_rule_cb, &l)) {
+        pd->defaults = true;
+        if (!rd(rctx, "defaults", hid_pad_rule_cb, &l)) s->log("%s: no defaults file", tag);
+    }
+    const char* from = pd->defaults ? "defaults" : "mapping";
+    if (pd->dropped) s->log("%s: %d line(s) of the %s file not understood, dropped", tag, pd->dropped, from);
+    if (pd->nrules) s->log("%s: %d rule(s) from the %s file", tag, pd->nrules, from);
+    else            s->log("%s: no rules in the %s file: the pad sends nothing", tag, from);
 }
 
 // ── Held-set evaluation + edge routing ───────────────────────────────────────
@@ -310,16 +526,9 @@ static inline void hid_pad_route_edge(HidPad* pd, uint8_t code, bool pressed, bo
     // other codes >= 0x80 are module-only; < 0x80 ride the held image
 }
 
-static inline bool hid_pad_hat_match(uint8_t dir, uint8_t st) {
-    if (st > 7) return false;                   // null / centered
-    if (dir & 1) return st == dir;              // diagonal: exact
-    return st == dir || st == ((uint8_t)(dir + 1) & 7)
-                     || st == ((uint8_t)(dir + 7) & 7);
-}
-
-static inline void hid_pad_event(const HidSink* s, uint8_t kind, uint8_t id, uint8_t val) {
-    uint8_t e[4] = { 'E', kind, id, val };
-    s->event(s->ctx, e, 4);
+static inline void hid_pad_event(const HidSink* s, uint8_t kind, uint8_t id, uint8_t val, uint8_t role) {
+    uint8_t e[HID_PAD_EVENT_LEN] = { 'E', kind, id, val, role };
+    s->event(s->ctx, e, HID_PAD_EVENT_LEN);
 }
 
 // A field's state set by the transport (a HID_FLD_EXT field, such as a guide
@@ -328,7 +537,7 @@ static inline void hid_pad_set_state(HidPad* pd, int fidx, uint8_t ns, const Hid
     if (fidx < 0 || fidx >= pd->tab.nfields) return;
     if (ns != pd->fstate[fidx]) {
         pd->fstate[fidx] = ns;
-        hid_pad_event(s, pd->tab.fields[fidx].kind, pd->tab.fields[fidx].id, ns);
+        hid_pad_event(s, pd->tab.fields[fidx].kind, pd->tab.fields[fidx].id, ns, pd->frole[fidx]);
     }
 }
 
@@ -359,25 +568,62 @@ static inline void hid_pad_extract(HidPad* pd, uint8_t rep_id, const uint8_t* p,
         }
         if (ns != pd->fstate[i]) {
             pd->fstate[i] = ns;
-            hid_pad_event(s, f->kind, f->id, ns);
+            hid_pad_event(s, f->kind, f->id, ns, pd->frole[i]);
         }
     }
 }
 
-// The rules against the field states: the held image to the UI, and edges
+// The roles' states now: btn[role] pressed; ax[stick axis role] its zone
+// (0 centre, 1 low, 2 high). A hat's direction presses its d-pad roles (a
+// diagonal presses both); a trigger or d-pad axis away from its rest presses
+// its button role.
+static inline void hid_pad_role_states(const HidPad* pd, bool btn[HID_ROLE_COUNT],
+                                       uint8_t ax[HID_AXR_COUNT]) {
+    memset(btn, 0, sizeof(bool) * HID_ROLE_COUNT);
+    memset(ax, 0, HID_AXR_COUNT);
+    for (int i = 0; i < pd->tab.nfields; i++) {
+        const uint8_t r = pd->frole[i];
+        if (r == HID_ROLE_NONE) continue;
+        const uint8_t st = pd->fstate[i];
+        switch (pd->tab.fields[i].kind) {
+        case HID_FK_BTN:
+            if (st && r < HID_ROLE_COUNT) btn[r] = true;
+            break;
+        case HID_FK_HAT:
+            if (st > 7) break;
+            if (st == 7 || st <= 1)  btn[HID_ROLE_UP]    = true;
+            if (st >= 1 && st <= 3)  btn[HID_ROLE_RIGHT] = true;
+            if (st >= 3 && st <= 5)  btn[HID_ROLE_DOWN]  = true;
+            if (st >= 5)             btn[HID_ROLE_LEFT]  = true;
+            break;
+        case HID_FK_AXIS:
+            if (!st) break;
+            if (r <= HID_AXR_RY)          ax[r] = st;
+            else if (r == HID_AXR_LT)     btn[HID_ROLE_L2] = true;
+            else if (r == HID_AXR_RT)     btn[HID_ROLE_R2] = true;
+            else if (r == HID_AXR_DPADX)  btn[st == 1 ? HID_ROLE_LEFT : HID_ROLE_RIGHT] = true;
+            else if (r == HID_AXR_DPADY)  btn[st == 1 ? HID_ROLE_UP : HID_ROLE_DOWN] = true;
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+// The rules against the roles' states: the held image to the UI, and edges
 // for the codes that went down or up since the previous evaluation.
 static inline void hid_pad_eval(HidPad* pd, const HidSink* s) {
+    bool    btn[HID_ROLE_COUNT];
+    uint8_t ax[HID_AXR_COUNT];
+    hid_pad_role_states(pd, btn, ax);
+
     // Evaluate rules -> desired held-code set (deduped).
     uint8_t want[HID_PAD_MAX_HELD];
     int nwant = 0;
     for (int i = 0; i < pd->nrules && nwant < HID_PAD_MAX_HELD; i++) {
         const HidPadRule* ru = &pd->rules[i];
-        if (ru->fidx < 0) continue;
-        uint8_t st = pd->fstate[ru->fidx];
-        bool hit;
-        if      (ru->kind == HID_FK_BTN) hit = (st == 1);
-        else if (ru->kind == HID_FK_HAT) hit = hid_pad_hat_match(ru->p, st);
-        else                             hit = (st == (uint8_t)(ru->p ? 2 : 1));
+        const bool hit = (ru->kind == HID_FK_BTN) ? btn[ru->role]
+                                                  : ax[ru->role] == (uint8_t)(ru->p ? 2 : 1);
         if (hit && !hid_pad_in_set(want, nwant, ru->code)) want[nwant++] = ru->code;
     }
 

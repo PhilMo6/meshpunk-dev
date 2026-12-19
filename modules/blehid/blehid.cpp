@@ -9,9 +9,10 @@
 // reports go through the shared interpreters (hid_kbd.h, hid_mouse.h,
 // hid_pad.h) to the slot's input sockets (ProtoInput), the input path the
 // USB drivers feed. The module's paired devices are the bonds bond_list
-// reports with owner "blehid"; it writes no file. Its gamepad mapping is
-// `conf` in its data folder (the USB gamepad driver's format), written by
-// the Gamepad app.
+// reports with owner "blehid"; it writes no file. A gamepad's layout (found
+// by its PnP ID) and the mapping are the Gamepad app's files (hid_pad.h),
+// read from the app's folder, L: first, then S:, into RAM when the protocol
+// starts and when the app asks (_blehid_reload).
 //
 // Plan: plan_2026-12-09_ble_input_protocol_v2.md, section 6.5.
 
@@ -40,7 +41,8 @@ extern "C" {
 #define BH_OPS       24              // queued GATT reads / writes of one device
 #define BH_FOUND     16              // advertisers the pairing scan lists
 #define BH_FEED      64              // gamepad events kept for the app
-#define BH_CONF_MAX  2048
+#define BH_LINE_MAX  320             // the longest line of the Gamepad app's files, + NUL and newline
+#define BH_FILES_MAX 16384           // the most of the Gamepad app's four files held in RAM
 #define BH_EV_BATCH  16
 
 // Kinds a device offers.
@@ -154,9 +156,24 @@ static uint32_t s_pair_seen = 0;           // ms: the app last asked for its res
 static bool     s_bg_scan = false;         // the reconnect scan
 static bool     s_connecting = false;      // a link_connect runs (one at a time)
 static int      s_max_devices = BH_DEV_MAX;
-static char     s_conf[BH_CONF_MAX];
-static bool     s_conf_ok = false;
 static char     s_dir[96];
+
+// The Gamepad app's files (pads, mypads, mapping, defaults), read into RAM
+// by files_read on the task that runs start() and on the Lua task
+// (_blehid_reload): a pad is set up on the slot task, whose 4 KB stack has
+// no room for file reads. The app's folder is the first of kAppDirs that
+// holds its pads file; s_app_dir is null when neither does.
+static const char* const kAppDirs[2] = {
+    "/littlefs/lua/apps/Games/Gamepad", "/sd/meshpunk/apps/Games/Gamepad",
+};
+static const char* const kAppFiles[4] = { "pads", "mypads", "mapping", "defaults" };
+static const char* s_app_dir = nullptr;
+static char*       s_files = nullptr;   // the files' text, from the protocol pool (files_read)
+static int         s_files_cap = 0;     // its bytes
+static int         s_file_off[4], s_file_len[4];
+static bool        s_file_have[4];
+static char        s_rline[BH_LINE_MAX];   // files_read's line
+static char        s_line[BH_LINE_MAX];    // app_file_lines' line
 
 // Advertisers the pairing scan heard.
 struct BhFound {
@@ -169,8 +186,8 @@ struct BhFound {
 static BhFound s_found[BH_FOUND];
 static int     s_nfound = 0;
 
-// The gamepad event feed (_blehid_pad_read).
-static uint8_t  s_feed[BH_FEED][4];
+// The gamepad event feed (_blehid_pad_read): hid_pad's events.
+static uint8_t  s_feed[BH_FEED][HID_PAD_EVENT_LEN];
 static int      s_feed_head = 0, s_feed_count = 0;
 static uint32_t s_feed_seq = 0;
 
@@ -311,9 +328,9 @@ static void sk_mods(void* ctx, uint32_t levels) {
 static bool sk_module_active(void*) { return H->input->module_active(); }
 static uint32_t sk_ticks(void*) { return H->host.millis32(); }
 static void sk_event(void*, const uint8_t* e, uint32_t n) {
-    if (n != 4) return;
+    if (n != HID_PAD_EVENT_LEN) return;
     if (s_feed_count == BH_FEED) s_feed_count--;
-    memcpy(s_feed[s_feed_head], e, 4);
+    memcpy(s_feed[s_feed_head], e, HID_PAD_EVENT_LEN);
     s_feed_head = (s_feed_head + 1) % BH_FEED;
     s_feed_count++;
     s_feed_seq++;
@@ -398,6 +415,117 @@ static void fail_reason(BhDev* d, bool connect, int32_t st) {
     if (t) snprintf(d->reason, sizeof(d->reason), "%s", t);
     else   snprintf(d->reason, sizeof(d->reason), "%s (%ld)", connect ? "did not connect" : "pairing failed",
                     (long)st);
+}
+
+// ── The Gamepad app's files (the pads' layouts and the mapping) ──────────────
+
+// The app's files into s_files, sized to them. Logged: no folder holds them;
+// no room in the pool; a line as long as the line buffer or longer
+// (skipped); more than BH_FILES_MAX bytes (the rest is not read).
+static void files_read(void) {
+    char path[112];
+    for (int k = 0; k < 4; k++) {
+        s_file_have[k] = false;
+        s_file_off[k] = s_file_len[k] = 0;
+    }
+    s_app_dir = nullptr;
+    if (s_files) H->host.mem_free(s_files);
+    s_files = nullptr;
+    s_files_cap = 0;
+    for (int k = 0; k < 2 && !s_app_dir; k++) {
+        snprintf(path, sizeof(path), "%s/pads", kAppDirs[k]);
+        FILE* f = fopen(path, "r");
+        if (f) {
+            fclose(f);
+            s_app_dir = kAppDirs[k];
+        }
+    }
+    if (!s_app_dir) {
+        H->host.log("blehid: the Gamepad app's files are on neither drive (Games/Gamepad/pads)");
+        return;
+    }
+    // Room for each file as the drive holds it, and a newline after each.
+    long total = 0;
+    for (int k = 0; k < 4; k++) {
+        snprintf(path, sizeof(path), "%s/%s", s_app_dir, kAppFiles[k]);
+        FILE* f = fopen(path, "r");
+        if (!f) continue;
+        if (fseek(f, 0, SEEK_END) == 0) {
+            const long n = ftell(f);
+            if (n > 0) total += n + 1;
+        }
+        fclose(f);
+    }
+    if (total > BH_FILES_MAX) {
+        H->host.log("blehid: the Gamepad app's files hold %ld bytes: the first %d are read", total, BH_FILES_MAX);
+        total = BH_FILES_MAX;
+    }
+    if (total < 1) total = 1;
+    s_files = (char*)H->host.mem_alloc((size_t)total);
+    if (!s_files) {
+        H->host.log("blehid: no room in the protocol pool for the Gamepad app's files (%ld bytes)", total);
+        s_app_dir = nullptr;
+        return;
+    }
+    s_files_cap = (int)total;
+    int used = 0;
+    for (int k = 0; k < 4; k++) {
+        snprintf(path, sizeof(path), "%s/%s", s_app_dir, kAppFiles[k]);
+        FILE* f = fopen(path, "r");
+        if (!f) continue;
+        s_file_have[k] = true;
+        s_file_off[k] = used;
+        bool over = false;   // reading the rest of a skipped line
+        while (fgets(s_rline, sizeof(s_rline), f)) {
+            const int l = (int)strlen(s_rline);
+            const bool ends = l > 0 && s_rline[l - 1] == '\n';
+            if (over) {
+                if (ends) over = false;
+                continue;
+            }
+            if (!ends && l == (int)sizeof(s_rline) - 1) {
+                H->host.log("blehid: %s: a line over %d characters skipped", kAppFiles[k], (int)sizeof(s_rline) - 2);
+                over = true;
+                continue;
+            }
+            if (used + l + 1 > s_files_cap) {
+                H->host.log("blehid: the Gamepad app's files are over %d bytes: the rest of %s is not read",
+                            s_files_cap, kAppFiles[k]);
+                break;
+            }
+            memcpy(s_files + used, s_rline, (size_t)l);
+            used += l;
+            if (!ends) s_files[used++] = '\n';
+        }
+        s_file_len[k] = used - s_file_off[k];
+        fclose(f);
+    }
+}
+
+// hid_pad's reader (HidPadReadFn): every line of the app's file `name`, from
+// s_files, to fn.
+static bool app_file_lines(void*, const char* name, void (*fn)(void*, const char*), void* fctx) {
+    int k = 0;
+    while (k < 4 && strcmp(kAppFiles[k], name) != 0) k++;
+    if (k == 4 || !s_file_have[k]) return false;
+    const char* p = s_files + s_file_off[k];
+    const char* const end = p + s_file_len[k];
+    while (p < end) {
+        const char* e = p;
+        while (e < end && *e != '\n') e++;
+        const int n = (int)(e - p);   // < BH_LINE_MAX: files_read skipped longer lines
+        memcpy(s_line, p, (size_t)n);
+        s_line[n] = '\0';
+        fn(fctx, s_line);
+        p = e + 1;
+    }
+    return true;
+}
+
+// A gamepad's roles and rules (hid_pad_setup): its layout by its PnP ID.
+static void pad_setup(BhDev* d) {
+    hid_pad_setup(&d->pad, s_app_dir ? app_file_lines : nullptr, nullptr, "BLE", d->vid, d->pid, nullptr, nullptr,
+                  &d->sink, "blehid pad");
 }
 
 // ── Connecting ──────────────────────────────────────────────────────────────
@@ -534,7 +662,7 @@ static bool dev_setup(BhDev* d) {
             hid_pad_begin(&d->pad);
             d->pad.tab = u->rd;
             hid_pad_fields_ready(&d->pad);
-            hid_pad_load_rules(&d->pad, s_conf_ok ? s_conf : nullptr, &d->sink, "blehid pad");
+            pad_setup(d);
         }
     }
     if (!d->kinds) {
@@ -1049,27 +1177,15 @@ static void scans_take(void) {
     }
 }
 
-// ── The conf file (the gamepad mapping) ─────────────────────────────────────
-
-static void conf_read(void) {
-    s_conf_ok = false;
-    if (!s_dir[0]) return;
-    char path[128];
-    snprintf(path, sizeof(path), "%s/conf", s_dir);
-    FILE* f = fopen(path, "r");
-    if (!f) return;
-    size_t n = 0;
-    char line[128];
-    s_conf[0] = '\0';
-    while (fgets(line, sizeof(line), f)) {
-        const size_t l = strlen(line);
-        if (n + l + 1 >= sizeof(s_conf)) break;
-        memcpy(s_conf + n, line, l);
-        n += l;
-        s_conf[n] = '\0';
+// The pads set up again from s_files (the Gamepad app changed its files).
+static void pads_reload(void) {
+    for (int i = 0; i < BH_DEV_MAX; i++) {
+        BhDev* d = &s_dev[i];
+        if (d->state != BH_READY || d->pad_unit < 0) continue;
+        hid_pad_all_up(&d->pad, &d->sink);
+        pad_setup(d);
+        hid_pad_eval(&d->pad, &d->sink);
     }
-    fclose(f);
-    s_conf_ok = n > 0;
 }
 
 // ── Lua surface ─────────────────────────────────────────────────────────────
@@ -1082,11 +1198,12 @@ static int fail(lua_State* L, const char* why) { lua_pushnil(L); lua_pushstring(
 static int l_info(void* Lv) {
     lua_State* L = (lua_State*)Lv;
     const int nb = H->bond_list(s_bonds, 16);
-    lua_createtable(L, 0, 7);
+    lua_createtable(L, 0, 8);
     set_str(L, "id", BH_ID);
     set_int(L, "abi", BLE_PROTO_ABI_VERSION);
     set_int(L, "max_devices", s_max_devices);
     set_str(L, "dir", s_dir);
+    set_int(L, "feed", HID_PAD_EVENT_LEN);   // bytes an event of _blehid_pad_read
     set_bool(L, "scanning", s_pair_scan);
     set_int(L, "bonds", nb < 0 ? 0 : nb);
     set_int(L, "bond_capacity", H->bond_capacity());
@@ -1199,7 +1316,7 @@ static int l_devices(void* Lv) {
         if (d->state == BH_FREE) continue;
         char a[18];
         addr_text(d->addr, a);
-        lua_createtable(L, 0, 15);
+        lua_createtable(L, 0, 17);
         set_str(L, "addr", a);
         set_int(L, "type", d->addr_type);
         set_str(L, "name", d->name);
@@ -1216,6 +1333,11 @@ static int l_devices(void* Lv) {
         set_int(L, "refused", d->refused);
         set_int(L, "fails", d->fails);
         set_int(L, "last_status", (lua_Integer)d->last_st);
+        // A gamepad's layout: its name ("" = none) and the file it came from.
+        static const char* const kFrom[] = { "", "mypads", "pads", "builtin" };
+        const bool pad = d->state == BH_READY && d->pad_unit >= 0;
+        set_str(L, "layout", pad ? d->pad.layout : "");
+        set_str(L, "layout_from", pad && d->pad.layout_from < 4 ? kFrom[d->pad.layout_from] : "");
         lua_rawseti(L, -2, ++n);
     }
     return 1;
@@ -1223,28 +1345,25 @@ static int l_devices(void* Lv) {
 
 static int l_pad_read(void* Lv) {
     lua_State* L = (lua_State*)Lv;
-    char blob[BH_FEED * 4];
+    static char blob[BH_FEED * HID_PAD_EVENT_LEN];
     int n = 0;
     while (s_feed_count > 0) {
         const int at = (s_feed_head - s_feed_count + BH_FEED) % BH_FEED;
-        memcpy(blob + 4 * n, s_feed[at], 4);
+        memcpy(blob + HID_PAD_EVENT_LEN * n, s_feed[at], HID_PAD_EVENT_LEN);
         n++;
         s_feed_count--;
     }
-    lua_pushlstring(L, blob, (size_t)(4 * n));
+    lua_pushlstring(L, blob, (size_t)(HID_PAD_EVENT_LEN * n));
     lua_pushinteger(L, (lua_Integer)s_feed_seq);
     return 2;
 }
 
+// The Gamepad app changed its files: they are read again and the pads set
+// up again. Bound functions run under the slot lock (no loop() pass runs).
 static int l_reload(void* Lv) {
     lua_State* L = (lua_State*)Lv;
-    conf_read();
-    for (int i = 0; i < BH_DEV_MAX; i++) {
-        BhDev* d = &s_dev[i];
-        if (d->state != BH_READY || d->pad_unit < 0) continue;
-        hid_pad_all_up(&d->pad, &d->sink);
-        hid_pad_load_rules(&d->pad, s_conf_ok ? s_conf : nullptr, &d->sink, "blehid pad");
-    }
+    files_read();
+    pads_reload();
     lua_pushboolean(L, 1);
     return 1;
 }
@@ -1262,8 +1381,11 @@ static bool bh_init(const void* host, const char* dir) {
 static void tables_free(void) {
     if (s_dev) H->host.mem_free(s_dev);
     if (s_tab) H->host.mem_free(s_tab);
+    if (s_files) H->host.mem_free(s_files);
     s_dev = nullptr;
     s_tab = nullptr;
+    s_files = nullptr;
+    s_app_dir = nullptr;
 }
 
 static bool bh_start(void) {
@@ -1282,7 +1404,7 @@ static bool bh_start(void) {
     s_feed_head = s_feed_count = 0;
     const char* dir = H->host.data_dir();
     snprintf(s_dir, sizeof(s_dir), "%s", dir ? dir : "");
-    conf_read();
+    files_read();
     if (!H->central_open()) {
         H->host.log("blehid: the central did not open");
         tables_free();

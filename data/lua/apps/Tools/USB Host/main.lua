@@ -329,14 +329,16 @@ end
 
 -- Where a new driver goes, the user's choice: the internal drive (a driver
 -- there loads without the SD card) or the SD card, each with its free space.
--- A drive that is not mounted or has less than dl.LOW_SPACE free gets no
--- button. cb(loc, base) on a choice; Cancel closes the box and nothing is
--- installed.
-local function pick_location(cb)
+-- `apps_named` (the names of apps the user chose to install) asks the same
+-- for those apps instead. A drive that is not mounted or has less than
+-- dl.LOW_SPACE free gets no button. cb(loc, base) on a choice; Cancel closes
+-- the box and nothing is installed.
+local function pick_location(cb, apps_named)
     local drives = {}
     for _, d in ipairs(fileman.drives()) do drives[d.id] = d end
     modal(function(box, close)
-        box:Label { text = "Install the driver where?", w = lvgl.PCT(100) }
+        box:Label { text = apps_named and ("Install " .. apps_named .. " where?") or "Install the driver where?",
+                    w = lvgl.PCT(100) }
         local function option(d, name, button, note, loc, base)
             local free = d.mounted and d.total and (d.total - (d.used or 0)) or nil
             local usable = d.mounted and not (free and free < dl.LOW_SPACE)
@@ -344,7 +346,8 @@ local function pick_location(cb)
             if not d.mounted then
                 text = name .. ": not mounted."
             elseif free and free < dl.LOW_SPACE then
-                text = name .. ": " .. fileman.size_str(free) .. " free, too little for a driver."
+                text = name .. ": " .. fileman.size_str(free) .. " free, too little for "
+                    .. (apps_named and "it." or "a driver.")
             elseif free then
                 text = name .. ": " .. fileman.size_str(free) .. " free."
             else
@@ -362,7 +365,8 @@ local function pick_location(cb)
             end
         end
         option(drives.L or { mounted = true }, "Internal", "Internal",
-               "Recommended: a driver here loads without the SD card.", "internal", "L:/usb_drivers")
+               (not apps_named) and "Recommended: a driver here loads without the SD card." or nil,
+               "internal", "L:/usb_drivers")
         option(drives.S or { mounted = false }, "SD card", "SD card",
                nil, "sd", "S:/meshpunk/usb_drivers")
         local c = box:Button { w = lvgl.PCT(100), h = 28 }
@@ -371,17 +375,105 @@ local function pick_location(cb)
     end)
 end
 
+-- ── The apps a driver works with ─────────────────────────────────────────────
+-- A driver's catalog entry can name apps (`apps`, as a protocol's does): the
+-- Gamepad app holds the gamepad driver's pad layouts and mapping. After a
+-- driver installs or updates, the ones on neither drive are offered, the
+-- user's choice: Install = the drive pick, then each installs as the App
+-- Library installs a new app (lib/downloader, into
+-- <drive>:<apps base>/<category>/<name>) and the launcher registry is
+-- refreshed; Not now = nothing.
+
+-- An app's folder on drive loc (the App Library's target_dir).
+local function app_dir_for(ae, loc)
+    local dir = ((loc == "sd") and "S" or "L") .. ":" .. apps.paths()[loc]
+    if type(ae.category) == "string" and ae.category ~= "" then dir = dir .. "/" .. ae.category end
+    return fileman.normalize(dir .. "/" .. ae.name)
+end
+
+local function notice(text)
+    modal(function(box, close)
+        box:Label { text = text, w = lvgl.PCT(100) }
+        local ok = box:Button { w = lvgl.PCT(100), h = 28 }
+        ok:Label { text = "OK", align = lvgl.ALIGN.CENTER }
+        ok:onClicked(close)
+    end)
+end
+
+local function offer_driver_apps(e)
+    if not (dl_ok and dl.fw_required and dl.requires_unmet and apps.is_app and apps.paths) then return end
+    if not (type(e.apps) == "table" and #e.apps > 0) then return end
+    local cat = dl.load_cached_catalog() or dl.fetch_catalog()
+    local todo, names = {}, {}
+    for _, id in ipairs(e.apps) do
+        for _, ae in ipairs((cat and cat.apps) or {}) do
+            if ae.id == id and not dl.fw_required(ae) and not dl.requires_unmet(ae)
+                    and not apps.is_app(app_dir_for(ae, "internal")) and not apps.is_app(app_dir_for(ae, "sd")) then
+                todo[#todo + 1] = ae
+                names[#names + 1] = ae.name
+            end
+        end
+    end
+    if #todo == 0 then return end
+    local list = table.concat(names, ", ")
+    local function install(loc)
+        local i, lines = 0, {}
+        local function next_app()
+            i = i + 1
+            local ae = todo[i]
+            if not ae then
+                pcall(apps.refresh)
+                notice(table.concat(lines, "\n"))
+                return
+            end
+            local dir = app_dir_for(ae, loc)
+            if fileman.exists(dir) then
+                lines[#lines + 1] = ae.name .. ": a folder with that name is in the way (" .. dir .. ")."
+                next_app()
+                return
+            end
+            dl.run_install(root, {
+                entry = ae, kind = "apps", loc = loc, final_dir = dir,
+                on_done = function(err)
+                    lines[#lines + 1] = err and (ae.name .. ": " .. tostring(err))
+                                        or (ae.name .. " is installed.")
+                    next_app()
+                end,
+            })
+        end
+        next_app()
+    end
+    modal(function(box, close)
+        box:Label { text = "The " .. (e.name or e.id) .. " driver works with " .. list
+                        .. ((#todo > 1) and ". Install them too?" or ". Install it too?"),
+                    w = lvgl.PCT(100) }
+        local yes = box:Button { w = lvgl.PCT(100), h = 28 }
+        yes:Label { text = "Install " .. list, align = lvgl.ALIGN.CENTER }
+        yes:onClicked(function()
+            close()
+            pick_location(function(loc) install(loc) end, list)
+        end)
+        local no = box:Button { w = lvgl.PCT(100), h = 28 }
+        no:Label { text = "Not now", align = lvgl.ALIGN.CENTER }
+        no:onClicked(close)
+    end)
+end
+
 -- Installs catalog driver e. An update stays where the installed copy `it`
 -- (drivers_scan's entry) is; a new driver goes where the user picks
 -- (pick_location), and on Cancel there nothing is installed and on_done is
--- not called.
+-- not called. After it installs, the apps it works with are offered
+-- (offer_driver_apps).
 local function driver_install(e, it, on_done)
     local function run(loc, final)
         dl.run_install(root, {
             entry = e, kind = "drivers", loc = loc,
             final_dir = final,
             old_dir = it and it.dir or nil,
-            on_done = on_done,
+            on_done = function(err)
+                on_done(err)
+                if not err then offer_driver_apps(e) end
+            end,
         })
     end
     if it then

@@ -1,7 +1,6 @@
-﻿# Build the HID boot MOUSE dynamic driver (match 03/01/02) - M4.
-# Self-contained module source (main.cpp + usb_shim.h).
-#
-# driver â€” identical behavior through the dynamic path is an out-of-tree driver with no firmware counterpart.
+﻿# Build the GAMEPAD dynamic driver (match: see the match file; HID 03/00/*
+# and the Xbox protocols). Module source main.cpp + usb_shim.h, and the
+# shared pad engine in ../../src/hid/.
 #
 # SDK template notes (copy for new drivers):
 #  - no -Wl,-e,main: drivers have no entry point; the core elf_lookup()s the

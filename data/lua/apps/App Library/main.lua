@@ -1393,6 +1393,37 @@ local function offer_proto_apps(pe)
         end)
 end
 
+-- After drivers update: the apps their catalog entries name (`apps`; the
+-- Gamepad app holds the gamepad driver's pad layouts and mapping) that are
+-- not installed, offered the same way: Yes = one location pick, then the
+-- batch; No = nothing. USB Host makes the same offer after its installs.
+local function offer_driver_apps(drivers)
+    local todo, names, dnames, seen = {}, {}, {}, {}
+    for _, de in ipairs(drivers) do
+        local named = false
+        for _, id in ipairs(de.apps or {}) do
+            local ae = find_app(id)
+            if ae and not seen[id] and not fw_required(ae) and not requires_unmet(ae) and not find_inst(ae) then
+                seen[id] = true
+                named = true
+                todo[#todo + 1] = ae
+                names[#names + 1] = ae.name
+            end
+        end
+        if named then dnames[#dnames + 1] = de.name or de.id end
+    end
+    if #todo == 0 then return end
+    confirm("The " .. table.concat(dnames, ", ") .. " driver" .. ((#dnames > 1) and "s work" or " works")
+            .. " with " .. table.concat(names, ", ") .. ". Download " .. ((#todo > 1) and "them?" or "it?"),
+        nil,
+        function()
+            pick_location(function(loc)
+                install_app_batch(todo, loc, function() end)
+            end)
+        end,
+        function() end)
+end
+
 -- Remove a protocol PACKAGE (its lora_protos/<id>/ dir only). Its apps and
 -- the slot protocols it placed stay installed — they are separate installs,
 -- gated on the protocol, and the user removes them on their own. The
@@ -1687,6 +1718,7 @@ local function driver_update_row(content, du)
                 end
                 toast("Updated driver " .. (de.name or de.id))
                 refresh_view()
+                offer_driver_apps({ de })
             end,
         })
     end)
@@ -2398,12 +2430,17 @@ local function update_all()
     end
     for _, su in ipairs(pending_proto_updates()) do add_package(su.entry) end
     for _, bi in ipairs(pending_slot_proto_issues()) do add_package(bi.entry) end
+    local drivers_done = {}   -- the drivers updated: offer_driver_apps after the batch
     for _, du in ipairs(pending_driver_updates()) do
         local de, inst = du.entry, du.inst
         jobs[#jobs + 1] = { name = de.name or de.id, run = function(done)
             dl.run_install(root, {
                 entry = de, kind = "drivers", loc = inst.loc,
-                final_dir = inst.dir, old_dir = inst.dir, on_done = done,
+                final_dir = inst.dir, old_dir = inst.dir,
+                on_done = function(err)
+                    if not err then drivers_done[#drivers_done + 1] = de end
+                    done(err)
+                end,
             })
         end }
     end
@@ -2439,6 +2476,7 @@ local function update_all()
                 or ("Updated " .. n_ok .. " of " .. #jobs)
             notice((#lines == 0) and head or (head .. "\n\n" .. table.concat(lines, "\n")))
             if proto_done then proto_updated_prompt() end
+            offer_driver_apps(drivers_done)
         end
         local function next_job()
             i = i + 1

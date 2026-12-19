@@ -17,19 +17,20 @@
 // reason logged; there is deliberately no heuristic fallback.
 //
 // The engine is shared (src/hid/): hid_rdesc.h parses the HID report
-// descriptor into the field table; hid_pad.h extracts and normalizes the
-// fields, sends the Gamepad app's events, holds the conf format and the
-// default mapping (a fresh pad works in the launcher and WASD games
-// unmapped), evaluates the rules and routes the codes. This file keeps the
-// transport: the four backends' framing, the Xbox modes' fabricated tables
-// and handshakes, the pipes, and the sink (hid_sink.h) that hands hid_pad's
-// output to the UsbHostApi.
+// descriptor into the field table; hid_pad.h gives every control its role
+// (the pad's layout), extracts and normalizes the fields, sends the Gamepad
+// app's events, evaluates the rules and routes the codes. This file keeps
+// the transport: the four backends' framing, the Xbox modes' fabricated
+// tables, their layout and handshakes, the pipes, the reader of the Gamepad
+// app's files, and the sink (hid_sink.h) that hands hid_pad's output to the
+// UsbHostApi.
 //
-// The conf: the core reads the `conf` file beside the driver on every
-// attach (api->config, taken at probe). A conf the Gamepad app writes while
-// the pad runs applies at once: the app sends "conf <path>" over the
-// command channel (_usb_drv_write -> api->command), and pad_tick re-reads
-// that file (pad_conf_check).
+// The Gamepad app's files (pads, mypads, mapping, defaults; their format in
+// hid_pad.h) are read from the app's folder, L: first, then S:, at every
+// attach. A HID pad's layout is found by its vendor and product; the Xbox
+// modes give their own. When the app changes its files while the pad runs it
+// sends "reload" over the command channel (_usb_drv_write -> api->command)
+// and pad_tick reads them again (pad_cmd_check).
 
 #include <string.h>
 #include <stdio.h>
@@ -37,7 +38,7 @@
 #include "../../src/usb/usb_driver_abi.h"
 #include "../../src/hid/hid_pad.h"
 
-extern "C" const UsbDriverDesc usbdrv_ops;   // self — for config()/publish()
+extern "C" const UsbDriverDesc usbdrv_ops;   // self — for publish(), command(), file_*()
 
 #define ulog(...) do { if (s_hapi) s_hapi->log(__VA_ARGS__); } while (0)
 
@@ -60,8 +61,10 @@ enum {
     MODE_XUSB_W,      // Xbox 360 wireless receiver (player 1)
     MODE_GIP,         // wired Xbox One / Series
 };
-static uint8_t s_mode = MODE_HID;
-static bool    s_ds3  = false;      // DualShock 3 wake quirk (054C:0268)
+static uint8_t  s_mode = MODE_HID;
+static bool     s_ds3  = false;     // DualShock 3 wake quirk (054C:0268)
+static uint16_t s_vid  = 0;         // the device descriptor's, the pad's identity
+static uint16_t s_pid  = 0;
 
 // ── Runtime ──────────────────────────────────────────────────────────────────
 
@@ -77,12 +80,21 @@ static uint8_t  s_rdesc[HID_RDESC_BYTES_MAX];
 static uint16_t s_rdesc_len = 0;
 
 // The command channel's last blob (cap 256 + NUL) and the seq already
-// handled; a conf re-read for pad_conf_check (the core's own cap, 1023 + NUL).
+// handled.
 #define PAD_CMD_MAX  256
-#define PAD_CONF_MAX 1024
 static uint8_t  s_cmd[PAD_CMD_MAX + 1];
 static uint32_t s_cmd_seq = 0;
-static char     s_conf[PAD_CONF_MAX];
+
+// The Gamepad app's folder: the first of these that holds its pads file.
+static const char* const kAppDirs[2] = {
+    "L:/lua/apps/Games/Gamepad", "S:/meshpunk/apps/Games/Gamepad",
+};
+static const char* s_app_dir = 0;
+
+#define PAD_LINE_MAX 320
+static char    s_line[PAD_LINE_MAX];
+static uint8_t s_chunk[128];
+static char    s_path[96];
 
 // ── The sink: hid_pad's output to this driver's UsbHostApi ───────────────────
 // log is set to the api's log at probe; a pad sends no pointer state.
@@ -103,13 +115,17 @@ static HidSink s_sink = {
 
 // ── Fabricated field tables (Xbox modes) ─────────────────────────────────────
 // Layouts are fixed and documented (Linux xpad lineage) — no descriptor to
-// parse. STABLE button numbering shared by all Xbox modes (confs depend on
-// it): A=1 B=2 X=3 Y=4 LB=5 RB=6 Back/View=7 Start/Menu=8 LStick=9
+// parse. The button numbers shared by all Xbox modes are the role numbers
+// (hid_pad.h): A=1 B=2 X=3 Y=4 LB=5 RB=6 Back/View=7 Start/Menu=8 LStick=9
 // RStick=10 Guide=11 DUp=12 DDown=13 DLeft=14 DRight=15. Dpad = 4 buttons
 // (bits), so diagonals are naturally two-held. Stick axes reuse the GD
-// usages (LX/LY=X/Y, RX/RY=Z/Rz, LT/RT=Rx/Ry) so app naming/defaults work.
+// usages (LX/LY=X/Y, RX/RY=Z/Rz, LT/RT=Rx/Ry). kLayoutXbox gives the roles.
 
 static int s_guide_fidx = -1;   // GIP: guide lives in msg 0x07 (HID_FLD_EXT)
+
+static const char kLayoutXbox[] =
+    "B1=SOUTH B2=EAST B3=WEST B4=NORTH B5=L1 B6=R1 B7=SELECT B8=START B9=L3 B10=R3 B11=HOME "
+    "B12=UP B13=DOWN B14=LEFT B15=RIGHT A30=LX A31=LY A32=RX A35=RY A33=LT A34=RT";
 
 static HidField* fab_add(uint8_t kind, uint8_t id, uint16_t bit_off,
                          uint8_t bit_size, int32_t lmin, int32_t lmax,
@@ -233,6 +249,69 @@ static void pad_report(const uint8_t* r, uint32_t len) {
     hid_pad_eval(&s_pad, &s_sink);
 }
 
+// ── The Gamepad app's files ──────────────────────────────────────────────────
+
+// The app's folder into s_app_dir: L: first, then S:. False (logged) when
+// neither holds its pads file.
+static bool app_dir_find(const UsbHostApi* api) {
+    s_app_dir = 0;
+    for (int k = 0; k < 2; k++) {
+        snprintf(s_path, sizeof(s_path), "%s/pads", kAppDirs[k]);
+        if (api->file_open(&usbdrv_ops, s_path)) {
+            api->file_close(&usbdrv_ops);
+            s_app_dir = kAppDirs[k];
+            return true;
+        }
+    }
+    ulog("gamepad: the Gamepad app's files are on neither drive (Games/Gamepad/pads)");
+    return false;
+}
+
+// hid_pad's reader (HidPadReadFn): every line of the app's file `name` to
+// fn. A line longer than PAD_LINE_MAX - 1 characters is skipped, logged.
+static bool app_file_lines(void* rctx, const char* name, void (*fn)(void*, const char*), void* fctx) {
+    const UsbHostApi* api = (const UsbHostApi*)rctx;
+    snprintf(s_path, sizeof(s_path), "%s/%s", s_app_dir, name);
+    if (!api->file_open(&usbdrv_ops, s_path)) return false;
+    int  n = 0;
+    bool over = false;
+    for (;;) {
+        const int32_t r = api->file_read(&usbdrv_ops, s_chunk, sizeof(s_chunk));
+        if (r <= 0) break;
+        for (int32_t i = 0; i < r; i++) {
+            const char c = (char)s_chunk[i];
+            if (c == '\n') {
+                if (over) {
+                    ulog("gamepad: %s: a line over %d characters skipped", name, PAD_LINE_MAX - 1);
+                } else {
+                    s_line[n] = 0;
+                    fn(fctx, s_line);
+                }
+                n = 0;
+                over = false;
+            } else if (n < PAD_LINE_MAX - 1) {
+                s_line[n++] = c;
+            } else {
+                over = true;
+            }
+        }
+    }
+    if (n && !over) {
+        s_line[n] = 0;
+        fn(fctx, s_line);
+    }
+    api->file_close(&usbdrv_ops);
+    return true;
+}
+
+// The pad's roles and rules (hid_pad_setup): a HID pad's layout by its
+// identity, the Xbox modes' kLayoutXbox.
+static void pad_setup(const UsbHostApi* api) {
+    const bool files = app_dir_find(api);
+    hid_pad_setup(&s_pad, files ? app_file_lines : 0, (void*)api, "USB", s_vid, s_pid,
+                  s_mode == MODE_HID ? 0 : kLayoutXbox, "XBOX", &s_sink, "gamepad");
+}
+
 // ── Report pipe ──────────────────────────────────────────────────────────────
 
 static void pad_pipe_cb(UsbPipe* p, UsbXferResult res, uint32_t actual, void*) {
@@ -257,6 +336,8 @@ static bool pad_probe(const UsbHostApi* api) {
     s_rdesc_len = 0;
     s_mode = MODE_HID;
     s_ds3  = false;
+    s_vid  = 0;
+    s_pid  = 0;
     s_guide_fidx = -1;
     if (s_pipe)     { api->pipe_close(s_pipe);     s_pipe = 0; }
     if (s_pipe_out) { api->pipe_close(s_pipe_out); s_pipe_out = 0; }
@@ -337,6 +418,12 @@ static bool pad_probe(const UsbHostApi* api) {
     ulog("  gamepad: IF %u %s ep %02X mps %u out %02X",
          s_prof.ifnum, kModeName[s_mode], s_prof.ep, s_prof.mps, s_prof.ep_out);
 
+    const usb_device_desc_t* dd = (const usb_device_desc_t*)api->device_desc();
+    if (dd) {
+        s_vid = dd->idVendor;
+        s_pid = dd->idProduct;
+    }
+
     if (s_mode == MODE_HID) {
         // Descriptor-driven, strictly: no descriptor -> no driver.
         if (s_rdesc_len == 0 || s_rdesc_len > HID_RDESC_BYTES_MAX) {
@@ -358,9 +445,7 @@ static bool pad_probe(const UsbHostApi* api) {
             return false;
         }
         // DualShock 3: enumerates HID but streams nothing until woken.
-        const usb_device_desc_t* dd =
-            (const usb_device_desc_t*)api->device_desc();
-        s_ds3 = dd && dd->idVendor == 0x054C && dd->idProduct == 0x0268;
+        s_ds3 = dd && s_vid == 0x054C && s_pid == 0x0268;
         if (s_ds3) ulog("gamepad: DualShock 3 - wake quirk armed");
     } else if (s_mode == MODE_GIP) {
         fab_gip();      // fixed layout — nothing to fetch
@@ -372,12 +457,10 @@ static bool pad_probe(const UsbHostApi* api) {
     // Runtime field state: buttons up, hats centered, axes await rest.
     hid_pad_fields_ready(&s_pad);
 
-    // Rules: conf if present, defaults otherwise; bind to fields.
-    uint32_t clen = 0;
-    const uint8_t* conf = api->config(&usbdrv_ops, &clen);
-    hid_pad_load_rules(&s_pad, (const char*)conf, &s_sink, "gamepad");
-    // A blob written before this attach is not a new conf: the core has
-    // just read the file.
+    // Roles and rules from the Gamepad app's files.
+    pad_setup(api);
+    // A blob written before this attach is not a new reload: the files have
+    // just been read.
     api->command(&usbdrv_ops, s_cmd, PAD_CMD_MAX, &s_cmd_seq);
     return true;
 }
@@ -467,48 +550,30 @@ static void pad_resume(void) {
         ulog("pad: resume resubmit failed");
 }
 
-// A new blob "conf <path>" on the command channel: the Gamepad app wrote the
-// conf at <path> (or removed it). The pad releases what it holds, reads the
-// file (none, or empty = the default mapping), reloads its rules and
-// applies them to the controls as they are now.
-static void pad_conf_check(const UsbHostApi* api) {
+// A new blob "reload" on the command channel: the Gamepad app changed its
+// files (the mapping, mypads). The pad releases what it holds, reads them
+// again and applies them to the controls as they are now.
+static void pad_cmd_check(const UsbHostApi* api) {
     uint32_t seq = 0;
     uint32_t n = api->command(&usbdrv_ops, s_cmd, PAD_CMD_MAX, &seq);
     if (seq == s_cmd_seq) return;
     s_cmd_seq = seq;
-    s_cmd[n] = 0;
-    if (n < 6 || memcmp(s_cmd, "conf ", 5) != 0) return;
-    const char* path = (const char*)s_cmd + 5;
-
-    uint32_t len = 0;
-    if (api->file_open(&usbdrv_ops, path)) {
-        while (len < PAD_CONF_MAX - 1) {
-            int32_t r = api->file_read(&usbdrv_ops, (uint8_t*)s_conf + len,
-                                       PAD_CONF_MAX - 1 - len);
-            if (r <= 0) break;
-            len += (uint32_t)r;
-        }
-        api->file_close(&usbdrv_ops);
-        ulog("gamepad: conf %s, %u bytes", path, (unsigned)len);
-    } else {
-        ulog("gamepad: no conf at %s", path);
-    }
-    s_conf[len] = 0;
-
+    if (n != 6 || memcmp(s_cmd, "reload", 6) != 0) return;
     hid_pad_all_up(&s_pad, &s_sink);
-    hid_pad_load_rules(&s_pad, len ? s_conf : 0, &s_sink, "gamepad");
+    pad_setup(api);
     hid_pad_eval(&s_pad, &s_sink);
 }
 
 static void pad_tick(const UsbHostApi* api) {
-    pad_conf_check(api);
+    pad_cmd_check(api);
     hid_pad_tick(&s_pad, &s_sink);
 }
 
 static void pad_status(char* out, uint32_t n) {
     static const char* m[4] = { "hid", "x360", "x360w", "gip" };
-    snprintf(out, n, "%d rules, %d fields %s%s", s_pad.nrules, s_pad.tab.nfields,
-             m[s_mode], s_pad.defaults ? " (default)" : "");
+    snprintf(out, n, "%s %04X:%04X, layout %s, %d rules from the %s", m[s_mode], (unsigned)s_vid,
+             (unsigned)s_pid, s_pad.layout[0] ? s_pad.layout : "none", s_pad.nrules,
+             s_pad.defaults ? "defaults" : "mapping");
 }
 
 extern "C" const UsbDriverDesc usbdrv_ops = {
