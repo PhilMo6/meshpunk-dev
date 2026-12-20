@@ -17,8 +17,7 @@
 // logged once per device (the USB Host log). Calls the pointer socket, so it
 // declares USB_DRIVER_ABI_POINTER.
 //
-// Flash-guard: interrupt-IN loop → busy/park/resume, same discipline as the
-// keyboard driver. Stop/unplug releases held buttons (no stuck edges).
+// Stop/unplug releases held buttons (no stuck edges).
 
 #include <string.h>
 #include <stdio.h>
@@ -71,8 +70,7 @@ static void mouse_report(const uint8_t* r, uint32_t len) {
 static void mouse_pipe_cb(UsbPipe* p, UsbXferResult res, uint32_t actual, void*) {
     if (res == USB_XFER_OK && actual >= 1)
         mouse_report(s_hapi->pipe_buf(p), actual);
-    if (s_on && !s_hapi->flash_guard_pending()
-             && res != USB_XFER_NO_DEVICE
+    if (s_on && res != USB_XFER_NO_DEVICE
              && res != USB_XFER_CANCELED) {
         if (!s_hapi->pipe_submit(p, s_prof.mps, mouse_pipe_cb, 0))
             ulog("mouse: resubmit failed");
@@ -212,22 +210,6 @@ static void mouse_stop(const UsbHostApi* api, bool) {
     ulog("Mouse stopped.");
 }
 
-static int mouse_busy(void) {
-    return (s_pipe && s_hapi) ? s_hapi->pipe_in_flight(s_pipe) : 0;
-}
-
-static void mouse_park(void) {
-    if (s_pipe && s_hapi) s_hapi->pipe_cancel(s_pipe);
-}
-
-static void mouse_resume(void) {
-    if (!s_pipe || !s_hapi) return;
-    if (s_hapi->pipe_in_flight(s_pipe)) return;
-    s_hapi->pipe_reset(s_pipe);
-    if (!s_hapi->pipe_submit(s_pipe, s_prof.mps, mouse_pipe_cb, 0))
-        ulog("mouse: resume resubmit failed");
-}
-
 static void mouse_status(char* out, uint32_t n) {
     snprintf(out, n, "%s", s_mouse.report ? "mouse, report protocol" : "mouse, boot protocol");
 }
@@ -239,9 +221,7 @@ extern "C" const UsbDriverDesc usbdrv_ops = {
     &mouse_want,
     &mouse_start,
     &mouse_stop,
-    &mouse_busy,
-    &mouse_park,
-    &mouse_resume,
+    0, 0, 0,        // busy, park, resume
     0,              // tick
     &mouse_status,
 };

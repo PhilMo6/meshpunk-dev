@@ -125,7 +125,6 @@ static uint8_t  s_want_kind;      // CHECK: the kind the app expects
 static uint32_t s_want_off;       // CHECK: offset (RAW), or a chosen app slot (UPDATE); READ: offset
 static uint32_t s_want_len;       // READ: length
 static uint32_t s_settle;         // out pipe is not used before this time
-static bool     s_guard;          // a flash guard was seen since the last tick
 
 static void put32(uint8_t* p, uint32_t v) {
     p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24;
@@ -1004,8 +1003,7 @@ static void in_pipe_cb(UsbPipe* p, UsbXferResult res, uint32_t actual, void*) {
         if (s_hold) slip_feed(s_hapi->pipe_buf(p), actual);
         else        s_hapi->link_rx(s_hapi->pipe_buf(p), actual);
     }
-    if (s_on && !s_hapi->flash_guard_pending()
-             && res != USB_XFER_NO_DEVICE
+    if (s_on && res != USB_XFER_NO_DEVICE
              && res != USB_XFER_CANCELED) {
         if (!s_hapi->pipe_submit(p, s_prof.mps_in, in_pipe_cb, 0))
             ulog("espserial: resubmit failed");
@@ -1025,7 +1023,6 @@ static bool es_probe(const UsbHostApi* api) {
     s_job = 0; s_pc = 0; s_pending = 0;
     s_waiting = false; s_resp_ready = false;
     s_checked = false; s_synced = false;
-    s_guard = false;
     slip_reset();
     memset(s_status, 0, sizeof(s_status));
     memset(s_status_sent, 0, sizeof(s_status_sent));
@@ -1252,14 +1249,6 @@ static void es_tick(const UsbHostApi* api) {
         on_command(api);
     }
 
-    // No request can be answered while the IN loop is parked for an
-    // internal-flash write; give the one in flight its full time again after.
-    if (api->flash_guard_pending()) { s_guard = true; return; }
-    if (s_guard) {
-        s_guard = false;
-        if (s_waiting) s_deadline = now() + s_timeout;
-    }
-
     if (!s_hold) return;
     if (!s_job) {
         if (!s_pending) return;
@@ -1287,22 +1276,6 @@ static void es_tick(const UsbHostApi* api) {
     else if (s_job == OP_RESET) job_reset();
 }
 
-static int es_busy(void) {
-    return (s_pipe_in && s_hapi) ? s_hapi->pipe_in_flight(s_pipe_in) : 0;
-}
-
-static void es_park(void) {
-    if (s_pipe_in && s_hapi) s_hapi->pipe_cancel(s_pipe_in);
-}
-
-static void es_resume(void) {
-    if (!s_pipe_in || !s_hapi) return;
-    if (s_hapi->pipe_in_flight(s_pipe_in)) return;
-    s_hapi->pipe_reset(s_pipe_in);
-    if (!s_hapi->pipe_submit(s_pipe_in, s_prof.mps_in, in_pipe_cb, 0))
-        ulog("espserial: resume resubmit failed");
-}
-
 static void es_status(char* out, uint32_t n) {
     snprintf(out, n, s_hold ? "flasher" : s_linked ? "peer link"
                    : s_prof.tr == TR_CP210X ? "bridge" : "idle");
@@ -1315,9 +1288,7 @@ extern "C" const UsbDriverDesc usbdrv_ops = {
     &es_want,
     &es_start,
     &es_stop,
-    &es_busy,
-    &es_park,
-    &es_resume,
+    0, 0, 0,                // busy, park, resume
     &es_tick,
     &es_status,
 };

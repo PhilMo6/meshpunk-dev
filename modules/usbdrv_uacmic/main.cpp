@@ -17,14 +17,6 @@
 // Every function here runs in usb_task: the registry hooks, the transfer
 // callbacks, and the socket's open(), close() and set_gain(), which the
 // core calls there.
-//
-// Flash-write guard: the stream has isochronous transfers in flight all the
-// time, so the driver provides busy/park/resume and submits none while a
-// guarded write is pending, as the webcam driver does. The audio of the
-// transfers that complete meanwhile is kept. Once none is in flight the
-// stream has stopped; when the transfers go out again, the time it was
-// stopped goes to the socket as a gap (mic_gap), which the capture engine
-// fills with silence.
 
 #include <stdint.h>
 #include <string.h>
@@ -134,13 +126,10 @@ static bool     s_registered = false;
 // ── The open stream ──────────────────────────────────────────────────────────
 
 static volatile bool s_streaming = false;
-static bool     s_parked = false;       // between park() and resume()
 static bool     s_claimed = false;      // the streaming interface is claimed
 static UsbPipe* s_pipe[MAX_XFERS];
 static int      s_nx = 0;               // its transfers
 static uint8_t  s_npk = 0;              // the packets of each
-static bool     s_stopped = false;      // every transfer ended without a resubmit,
-static uint32_t s_stop_ms = 0;          //   at this ticks_ms()
 
 // The conversion to 16 kHz mono (decimate()).
 static const int16_t* s_fir = 0;        // the taps for the stream's rate; 0 = 16 kHz, none
@@ -158,8 +147,6 @@ static uint32_t s_samples = 0;          // 16 kHz samples handed over
 static uint32_t s_pkts = 0;             // packets received
 static uint32_t s_pkt_none = 0;         // (micro)frames without a packet
 static uint32_t s_pkt_bad = 0;          // damaged packets
-static uint32_t s_gaps = 0;             // stops around guarded flash writes,
-static uint32_t s_gap_ms = 0;           //   and their milliseconds
 static int32_t  s_ch_peak[2];           // each channel's |sample| peak
 static uint16_t s_bad_at[ISO_PACKETS];  // damaged packets by their place in a transfer
 
@@ -455,13 +442,6 @@ static uint8_t xfer_packets(const Alt* a) {
     return (uint8_t)(n > ISO_PACKETS ? ISO_PACKETS : n);
 }
 
-static int in_flight(void) {
-    int n = 0;
-    for (int i = 0; i < s_nx; i++)
-        if (s_pipe[i] && s_hapi->pipe_in_flight(s_pipe[i])) n++;
-    return n;
-}
-
 // The stream has stopped for good: a transfer ended in an error (which halts
 // the endpoint's pipe in the host library: no resubmit is taken after it), or
 // a transfer was not taken back. The audio received before it stays with the
@@ -506,32 +486,7 @@ static void iso_cb(UsbPipe* p, UsbXferResult res, void*) {
         stream_failed("a transfer ended in an error", (int)res);
         return;
     }
-    if (s_parked || s_hapi->flash_guard_pending()) {
-        // No transfer goes out under a guarded write. Once none is in flight
-        // the stream has stopped, and the gap runs until iso_restart.
-        if (!s_stopped && in_flight() == 0) {
-            s_stopped = true;
-            s_stop_ms = s_hapi->ticks_ms();
-        }
-        return;
-    }
     if (!s_hapi->iso_submit(p, iso_cb, 0)) stream_failed("a transfer was not taken back", -1);
-}
-
-// Every idle transfer goes out again. A stream that had stopped hands the
-// time it was stopped to the socket first.
-static void iso_restart(void) {
-    if (s_stopped) {
-        const uint32_t ms = s_hapi->ticks_ms() - s_stop_ms;
-        s_stopped = false;
-        s_gaps++;
-        s_gap_ms += ms;
-        if (ms) s_hapi->mic_gap(ms * (USB_MIC_RATE_HZ / 1000));
-    }
-    for (int i = 0; i < s_nx && s_streaming; i++) {
-        if (!s_pipe[i] || s_hapi->pipe_in_flight(s_pipe[i])) continue;
-        if (!s_hapi->iso_submit(s_pipe[i], iso_cb, 0)) stream_failed("a transfer was not taken back", -1);
-    }
 }
 
 // ── Stream open / close (the microphone socket's operations) ─────────────────
@@ -544,10 +499,8 @@ static void stream_reset(void) {
     s_pos   = 0;
     memset(s_hist, 0, sizeof(s_hist));
     s_nout = 0;
-    s_frames = s_samples = s_pkts = s_pkt_none = s_pkt_bad = s_gaps = s_gap_ms = 0;
+    s_frames = s_samples = s_pkts = s_pkt_none = s_pkt_bad = 0;
     s_ch_peak[0] = s_ch_peak[1] = 0;
-    s_parked = false;
-    s_stopped = false;
     memset(s_bad_at, 0, sizeof(s_bad_at));
 }
 
@@ -556,7 +509,6 @@ static void stream_reset(void) {
 static void stream_teardown(bool present) {
     const bool was = s_claimed;
     s_streaming = false;
-    s_parked    = false;
     for (int i = 0; i < MAX_XFERS; i++) {
         if (s_pipe[i]) s_hapi->pipe_close(s_pipe[i]);
         s_pipe[i] = 0;
@@ -571,9 +523,9 @@ static void stream_teardown(bool present) {
     ulog("uacmic: stopped: %lu samples out from %lu frames in %lu packets (%lu.%lu a packet)",
          (unsigned long)s_samples, (unsigned long)s_frames, (unsigned long)s_pkts,
          (unsigned long)per, (unsigned long)frac);
-    ulog("uacmic: %lu packets missing, %lu damaged; %lu gaps, %lu ms; peaks %ld %ld",
-         (unsigned long)s_pkt_none, (unsigned long)s_pkt_bad, (unsigned long)s_gaps,
-         (unsigned long)s_gap_ms, (long)s_ch_peak[0], (long)s_ch_peak[1]);
+    ulog("uacmic: %lu packets missing, %lu damaged; peaks %ld %ld",
+         (unsigned long)s_pkt_none, (unsigned long)s_pkt_bad,
+         (long)s_ch_peak[0], (long)s_ch_peak[1]);
     if (s_pkt_bad) {
         // Where in a transfer the damaged packets were: "place:count". (A
         // constant-only snprintf becomes strcpy, which drivers cannot import.)
@@ -614,12 +566,8 @@ static bool stream_open(void) {
     }
     if (ok) {
         s_streaming = true;
-        // A stream opened while a guarded flash write is pending starts
-        // without transfers: uacmic_tick sends them out after it.
-        if (!s_hapi->flash_guard_pending()) {
-            for (int i = 0; i < s_nx && ok; i++) ok = s_hapi->iso_submit(s_pipe[i], iso_cb, 0);
-            if (!ok) ulog("uacmic: FAIL: a transfer was not taken");
-        }
+        for (int i = 0; i < s_nx && ok; i++) ok = s_hapi->iso_submit(s_pipe[i], iso_cb, 0);
+        if (!ok) ulog("uacmic: FAIL: a transfer was not taken");
     }
     if (!ok) {
         stream_teardown(true);
@@ -651,7 +599,6 @@ static bool uacmic_probe(const UsbHostApi* api) {
     s_give_up = false;
     s_registered = false;
     s_streaming = false;
-    s_parked = false;
     s_claimed = false;
     for (int i = 0; i < MAX_XFERS; i++) s_pipe[i] = 0;
     s_nx = 0;
@@ -791,29 +738,6 @@ static void uacmic_stop(const UsbHostApi* api, bool dev_present) {
     s_registered = false;
 }
 
-static int uacmic_busy(void) {
-    if (!s_streaming || !s_hapi) return 0;
-    return in_flight();
-}
-
-// The transfers in flight end by themselves within their packets' frames;
-// their callbacks keep the audio and do not resubmit while parked.
-static void uacmic_park(void) {
-    if (s_streaming) s_parked = true;
-}
-
-static void uacmic_resume(void) {
-    s_parked = false;
-    if (s_streaming) iso_restart();
-}
-
-// A callback that found a flash write pending did not resubmit. When that
-// write ended before usb_task had parked the driver, no resume() follows:
-// the idle transfers go out again from here.
-static void uacmic_tick(const UsbHostApi* api) {
-    if (s_streaming && !s_parked && !api->flash_guard_pending() && in_flight() < s_nx) iso_restart();
-}
-
 static void uacmic_status(char* out, uint32_t n) {
     if (!n) return;
     if (s_pick < 0) {
@@ -830,9 +754,7 @@ extern "C" const UsbDriverDesc usbdrv_ops = {
     &uacmic_want,
     &uacmic_start,
     &uacmic_stop,
-    &uacmic_busy,
-    &uacmic_park,
-    &uacmic_resume,
-    &uacmic_tick,
+    0, 0, 0,                // busy, park, resume
+    0,                      // tick
     &uacmic_status,
 };

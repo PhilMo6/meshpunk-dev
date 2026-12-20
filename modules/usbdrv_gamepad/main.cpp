@@ -317,8 +317,7 @@ static void pad_setup(const UsbHostApi* api) {
 static void pad_pipe_cb(UsbPipe* p, UsbXferResult res, uint32_t actual, void*) {
     if (res == USB_XFER_OK && actual >= 1)
         pad_report(s_hapi->pipe_buf(p), actual);
-    if (s_on && !s_hapi->flash_guard_pending()
-             && res != USB_XFER_NO_DEVICE
+    if (s_on && res != USB_XFER_NO_DEVICE
              && res != USB_XFER_CANCELED) {
         if (!s_hapi->pipe_submit(p, s_prof.mps, pad_pipe_cb, 0))
             ulog("pad: resubmit failed");
@@ -534,22 +533,6 @@ static void pad_stop(const UsbHostApi* api, bool) {
     ulog("Gamepad stopped.");
 }
 
-static int pad_busy(void) {
-    return (s_pipe && s_hapi) ? s_hapi->pipe_in_flight(s_pipe) : 0;
-}
-
-static void pad_park(void) {
-    if (s_pipe && s_hapi) s_hapi->pipe_cancel(s_pipe);
-}
-
-static void pad_resume(void) {
-    if (!s_pipe || !s_hapi) return;
-    if (s_hapi->pipe_in_flight(s_pipe)) return;
-    s_hapi->pipe_reset(s_pipe);
-    if (!s_hapi->pipe_submit(s_pipe, s_prof.mps, pad_pipe_cb, 0))
-        ulog("pad: resume resubmit failed");
-}
-
 // A new blob "reload" on the command channel: the Gamepad app changed its
 // files (the mapping, mypads). The pad releases what it holds, reads them
 // again and applies them to the controls as they are now.
@@ -583,9 +566,7 @@ extern "C" const UsbDriverDesc usbdrv_ops = {
     &pad_want,
     &pad_start,
     &pad_stop,
-    &pad_busy,
-    &pad_park,
-    &pad_resume,
+    0, 0, 0,                // busy, park, resume
     &pad_tick,
     &pad_status,
 };

@@ -13,14 +13,6 @@
 //
 // Every function here runs in usb_task: the registry hooks, the transfer
 // callbacks, and the socket's open() and close(), which the core calls there.
-//
-// Flash-write guard: an isochronous stream has transfers in flight all the
-// time, so the driver provides busy/park/resume, and submits none while a
-// guarded write is pending: a callback that finds one pending does not
-// resubmit and counts the frame it was receiving as lost, a stream opened
-// under one starts without transfers, and the tick sends them out when the
-// write has ended. A bulk stream's transfers carry no deadline and run on
-// through a guarded write.
 
 #include <string.h>
 #include <stdio.h>
@@ -95,7 +87,6 @@ static bool       s_registered = false;
 enum { BULK_SOF = 0, BULK_DATA, BULK_EOF };
 
 static volatile bool s_streaming = false;
-static bool       s_parked = false;     // between park() and resume()
 static bool       s_claimed = false;    // the streaming interface is claimed
 static UsbCamMode s_open_mode;
 static uint8_t    s_alt_set = 0;        // the claimed alternate setting; 0 = the bulk endpoint's
@@ -193,7 +184,7 @@ static void iso_cb(UsbPipe* p, UsbXferResult res, void*) {
         stream_lost();
         return;
     }
-    if (s_streaming && !s_parked) {
+    if (s_streaming) {
         const uint8_t* base = s_hapi->pipe_buf(p);
         for (uint8_t i = 0; i < ISO_PACKETS; i++) {
             UsbXferResult pr = USB_XFER_ERROR;
@@ -210,16 +201,9 @@ static void iso_cb(UsbPipe* p, UsbXferResult res, void*) {
             iso_payload(base + (uint32_t)i * s_xfer_bytes, n);
         }
     }
-    if (s_streaming && !s_parked) {
-        if (s_hapi->flash_guard_pending()) {
-            // No transfer goes out under a guarded write. The stream has a
-            // gap from here to the restart (uvc_tick or resume): the frame
-            // being received is lost, whichever frame the camera is in then.
-            s_skip = true;
-        } else if (!s_hapi->iso_submit(p, iso_cb, 0) && !s_submit_said) {
-            s_submit_said = true;
-            ulog("uvc: FAIL: a transfer was not taken back");
-        }
+    if (s_streaming && !s_hapi->iso_submit(p, iso_cb, 0) && !s_submit_said) {
+        s_submit_said = true;
+        ulog("uvc: FAIL: a transfer was not taken back");
     }
 }
 
@@ -375,7 +359,6 @@ static bool negotiate(const UvcMode* m) {
 // camera is still attached and takes requests.
 static void stream_teardown(bool present) {
     s_streaming = false;
-    s_parked    = false;
     frame_end(false);
     if (!s_alt_set && present && s_pipe[0]) {
         // Bulk: the pending transfers are cancelled and the endpoint's halt
@@ -456,16 +439,11 @@ static bool cam_open(const UsbCamMode* mode) {
         s_fid  = 2;
         s_bulk_next   = BULK_SOF;
         s_submit_said = false;
-        s_parked      = false;
         s_streaming   = true;
-        // An isochronous stream opened while a guarded flash write is
-        // pending starts without transfers: uvc_tick sends them out.
-        if (!s_alt_set || !s_hapi->flash_guard_pending()) {
-            for (int i = 0; i < N_XFERS && ok; i++)
-                ok = s_alt_set ? s_hapi->iso_submit(s_pipe[i], iso_cb, 0)
-                               : s_hapi->pipe_submit(s_pipe[i], s_xfer_bytes, bulk_cb, 0);
-            if (!ok) ulog("uvc: FAIL: a transfer was not taken");
-        }
+        for (int i = 0; i < N_XFERS && ok; i++)
+            ok = s_alt_set ? s_hapi->iso_submit(s_pipe[i], iso_cb, 0)
+                           : s_hapi->pipe_submit(s_pipe[i], s_xfer_bytes, bulk_cb, 0);
+        if (!ok) ulog("uvc: FAIL: a transfer was not taken");
     }
     if (!ok) {
         stream_teardown(true);
@@ -499,7 +477,6 @@ static bool uvc_probe(const UsbHostApi* api) {
     s_give_up = false;
     s_registered = false;
     s_streaming = false;
-    s_parked  = false;
     s_claimed = false;
     s_alt_set = 0;
     s_buf = 0;
@@ -640,46 +617,6 @@ static void uvc_stop(const UsbHostApi* api, bool dev_present) {
     s_registered = false;
 }
 
-static int uvc_busy(void) {
-    if (!s_alt_set || !s_hapi) return 0;
-    int n = 0;
-    for (int i = 0; i < N_XFERS; i++)
-        if (s_pipe[i] && s_hapi->pipe_in_flight(s_pipe[i])) n++;
-    return n;
-}
-
-// The transfers in flight end by themselves within their packets' frames;
-// their callbacks do not resubmit while parked.
-static void uvc_park(void) {
-    if (!s_streaming || !s_alt_set) return;
-    s_parked = true;
-    frame_end(false);
-    s_fid = 2;
-}
-
-// Every idle transfer of an isochronous stream goes out again.
-static void iso_restart(void) {
-    for (int i = 0; i < N_XFERS; i++) {
-        if (!s_pipe[i] || s_hapi->pipe_in_flight(s_pipe[i])) continue;
-        if (!s_hapi->iso_submit(s_pipe[i], iso_cb, 0) && !s_submit_said) {
-            s_submit_said = true;
-            ulog("uvc: FAIL: a transfer was not taken back");
-        }
-    }
-}
-
-static void uvc_resume(void) {
-    s_parked = false;
-    if (s_streaming && s_alt_set) iso_restart();
-}
-
-// A callback that found a flash write pending did not resubmit. When that
-// write ended before usb_task had parked the driver, no resume() follows:
-// the idle transfers go out again from here.
-static void uvc_tick(const UsbHostApi* api) {
-    if (s_streaming && s_alt_set && !s_parked && !api->flash_guard_pending()) iso_restart();
-}
-
 static void uvc_status(char* out, uint32_t n) {
     if (s_streaming) snprintf(out, n, "MJPEG %ux%u", s_open_mode.w, s_open_mode.h);
     else             snprintf(out, n, "camera");
@@ -692,9 +629,7 @@ extern "C" const UsbDriverDesc usbdrv_ops = {
     &uvc_want,
     &uvc_start,
     &uvc_stop,
-    &uvc_busy,
-    &uvc_park,
-    &uvc_resume,
-    &uvc_tick,
+    0, 0, 0,                // busy, park, resume
+    0,                      // tick
     &uvc_status,
 };
