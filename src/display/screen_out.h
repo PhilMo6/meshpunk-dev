@@ -15,10 +15,14 @@
 // Coordinates are the backend's own: the effective orientation's logical
 // space, display_dev_width() x display_dev_height(). Pixels are RGB565 with
 // the high byte first, as LVGL (LV_COLOR_16_SWAP) and the game modules hand
-// them over. Every write is copied while a reader is open, the game's
-// frames and its one-off pushes alike (the letterbox pads, the on-screen
-// keyboard, the key feedback): a backend cannot tell them apart. With no
-// reader open, each feed call returns after one test.
+// them over. Every write is compared with the copy while a reader is open,
+// the game's frames and its one-off pushes alike (the letterbox pads, the
+// on-screen keyboard, the key feedback): a backend cannot tell them apart.
+// Only what differs is copied and marked: a row equal to the copy is neither,
+// a changed row from its first to its last differing pixel. A game hands
+// over its whole frame each time, so on a still scene its readers have
+// nothing to take. With no reader open, each feed call returns after one
+// test.
 //
 // READ. One task per reader id. A reader opens, reads the info, then takes
 // changed spans and reads their pixels with screen_out_row(). Marks are set

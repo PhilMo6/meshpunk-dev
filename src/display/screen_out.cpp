@@ -42,6 +42,12 @@ typedef struct {               // a wake-up, copied out under the lock
   SemaphoreHandle_t sem;
 } Wake;
 
+typedef struct {               // the wake-ups of one feed call, each reader once
+  Wake     wk[SCREEN_OUT_READERS];
+  int      n;
+  uint32_t taken;              // bit i: reader i's wake-up is in wk
+} Wakes;
+
 static portMUX_TYPE   s_mux = portMUX_INITIALIZER_UNLOCKED;
 static Reader         s_rd[SCREEN_OUT_READERS];
 static int            s_nopen    = 0;      // readers open; the feeders' first test reads it unlocked
@@ -59,21 +65,24 @@ static size_t mark_words(uint16_t rows) { return ((size_t)rows + 31) / 32; }
 // gets its first picture from the repaint its open asked for.
 static inline bool any_reader(void) { return __atomic_load_n(&s_nopen, __ATOMIC_RELAXED) != 0; }
 
-// Under s_mux: reader r's wake-up, copied out for after the lock.
-static void wake_copy(const Reader* r, Wake* w) {
-  w->wake = r->wake;
-  w->ctx  = r->ctx;
-  w->sem  = r->sem;
+// Under s_mux: reader i's wake-up, copied out for after the lock, once per
+// feed call (a reader can take every row between two marks of one call).
+static void wake_copy(int i, Wakes* wk) {
+  if (wk->taken & (1u << i)) return;
+  wk->taken |= 1u << i;
+  Wake* w = &wk->wk[wk->n++];
+  w->wake = s_rd[i].wake;
+  w->ctx  = s_rd[i].ctx;
+  w->sem  = s_rd[i].sem;
 }
 
 // Under s_mux. Marks rows y0..y0+n-1, columns c0..c1, for every open reader;
 // a reader that had nothing pending gets its wake-up copied into wk.
-static int mark_locked(int y0, int n, uint16_t c0, uint16_t c1, Wake* wk) {
-  int nw = 0;
+static void mark_locked(int y0, int n, uint16_t c0, uint16_t c1, Wakes* wk) {
   for (int i = 0; i < SCREEN_OUT_READERS; i++) {
     Reader* r = &s_rd[i];
     if (!r->open) continue;
-    if (r->pending == 0) wake_copy(r, &wk[nw++]);
+    if (r->pending == 0) wake_copy(i, wk);
     for (int y = y0; y < y0 + n; y++) {
       const uint32_t bit = 1u << (y & 31);
       uint32_t* w = &r->dirty[y >> 5];
@@ -88,7 +97,6 @@ static int mark_locked(int y0, int n, uint16_t c0, uint16_t c1, Wake* wk) {
       }
     }
   }
-  return nw;
 }
 
 // Under s_mux: every row of the current geometry marked in full for reader
@@ -104,10 +112,10 @@ static void mark_all_one_locked(Reader* r) {
 }
 
 // Outside s_mux, while still counted in s_busy.
-static void wake_all(const Wake* wk, int n) {
-  for (int i = 0; i < n; i++) {
-    if (wk[i].wake)     wk[i].wake(wk[i].ctx);
-    else if (wk[i].sem) xSemaphoreGive(wk[i].sem);
+static void wake_all(const Wakes* wk) {
+  for (int i = 0; i < wk->n; i++) {
+    if (wk->wk[i].wake)     wk->wk[i].wake(wk->wk[i].ctx);
+    else if (wk->wk[i].sem) xSemaphoreGive(wk->wk[i].sem);
   }
 }
 
@@ -125,8 +133,8 @@ static uint16_t* feeder_enter(uint16_t* w, uint16_t* h) {
   return copy;
 }
 
-static void feeder_leave(const Wake* wk, int n) {
-  wake_all(wk, n);
+static void feeder_leave(const Wakes* wk) {
+  wake_all(wk);
   portENTER_CRITICAL(&s_mux);
   s_busy--;
   portEXIT_CRITICAL(&s_mux);
@@ -146,21 +154,27 @@ void screen_out_rect(int x, int y, int w, int h, const uint16_t* px) {
   if (dx + dw > cw) dw = cw - dx;
   if (dy + dh > ch) dh = ch - dy;
 
-  Wake wk[SCREEN_OUT_READERS];
-  int nw = 0;
-  if (dw > 0 && dh > 0) {
-    for (int r = 0; r < dh; r++)
-      memcpy(copy + (size_t)(dy + r) * cw + dx,
-             px + (size_t)(sy + r) * w + sx,
-             (size_t)dw * sizeof(uint16_t));
+  // Only what differs from the copy is written and marked: a row equal to
+  // the copy is neither, a changed row from its first to its last differing
+  // pixel. A game hands over its whole frame every time, most of it as it
+  // was; a reader then has only the change to take.
+  Wakes wk = {};
+  for (int r = 0; r < dh && dw > 0; r++) {
+    uint16_t* dst = copy + (size_t)(dy + r) * cw + dx;
+    const uint16_t* src = px + (size_t)(sy + r) * w + sx;
+    if (memcmp(dst, src, (size_t)dw * sizeof(uint16_t)) == 0) continue;
+    int a = 0, b = dw - 1;
+    while (dst[a] == src[a]) a++;
+    while (dst[b] == src[b]) b--;
+    memcpy(dst + a, src + a, (size_t)(b - a + 1) * sizeof(uint16_t));
     portENTER_CRITICAL(&s_mux);
     // Marked only in the geometry the pixels were written for: a reset in
     // between has cleared the copy and marked every row itself.
     if (s_copy == copy && s_w == cw && s_h == ch)
-      nw = mark_locked(dy, dh, (uint16_t)dx, (uint16_t)(dx + dw - 1), wk);
+      mark_locked(dy + r, 1, (uint16_t)(dx + a), (uint16_t)(dx + b), &wk);
     portEXIT_CRITICAL(&s_mux);
   }
-  feeder_leave(wk, nw);
+  feeder_leave(&wk);
 }
 
 void screen_out_fill_black(void) {
@@ -169,13 +183,12 @@ void screen_out_fill_black(void) {
   uint16_t* copy = feeder_enter(&cw, &ch);
   if (!copy) return;
   memset(copy, 0, (size_t)cw * ch * sizeof(uint16_t));
-  Wake wk[SCREEN_OUT_READERS];
-  int nw = 0;
+  Wakes wk = {};
   portENTER_CRITICAL(&s_mux);
   if (s_copy == copy && s_w == cw && s_h == ch)
-    nw = mark_locked(0, ch, 0, (uint16_t)(cw - 1), wk);
+    mark_locked(0, ch, 0, (uint16_t)(cw - 1), &wk);
   portEXIT_CRITICAL(&s_mux);
-  feeder_leave(wk, nw);
+  feeder_leave(&wk);
 }
 
 // The backends call this after they cleared the panel for a new geometry;
@@ -197,8 +210,7 @@ void screen_out_reset(void) {
     abort();
   }
   memset(copy, 0, (size_t)s_cap_px * sizeof(uint16_t));
-  Wake wk[SCREEN_OUT_READERS];
-  int nw = 0;
+  Wakes wk = {};
   portENTER_CRITICAL(&s_mux);
   if (s_copy == copy) {
     s_w = (uint16_t)w;
@@ -207,13 +219,13 @@ void screen_out_reset(void) {
     for (int i = 0; i < SCREEN_OUT_READERS; i++) {
       Reader* r = &s_rd[i];
       if (!r->open) continue;
-      if (r->pending == 0) wake_copy(r, &wk[nw++]);
+      if (r->pending == 0) wake_copy(i, &wk);
       mark_all_one_locked(r);
       r->cursor = 0;
     }
   }
   portEXIT_CRITICAL(&s_mux);
-  feeder_leave(wk, nw);
+  feeder_leave(&wk);
 }
 
 bool screen_out_repaint_take(void) {
