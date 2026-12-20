@@ -848,7 +848,8 @@ end
 -- the card; opts.recommend = "internal" flips that (protocols: an internal
 -- package loads even when the card is missing at boot) and opts.note adds
 -- the reason line under the title. A drive under LOW_SPACE is marked
--- "low space" and refused.
+-- "low space" and refused. Cancel closes the box and runs opts.on_cancel
+-- when given (a flow that goes on without this install).
 local function pick_location(cb, opts)
     opts = opts or {}
     local drives = {}
@@ -898,7 +899,10 @@ local function pick_location(cb, opts)
 
         local cancel_btn = box:Button { w = lvgl.PCT(100), h = 26 }
         cancel_btn:Label { text = "Cancel", align = lvgl.ALIGN.CENTER }
-        cancel_btn:onevent(lvgl.EVENT.RELEASED, close)
+        cancel_btn:onevent(lvgl.EVENT.RELEASED, function()
+            close()
+            if opts.on_cancel then opts.on_cancel() end
+        end)
     end)
 end
 
@@ -914,8 +918,10 @@ end
 
 -- ── USB driver dependencies ─────────────────────────────────────────────────
 -- An app entry may carry drivers = { "<id>", ... } (ids from the catalog's
--- [[drivers]] list). They install AFTER the app, to the same location, one
--- run_install modal each. Already-installed ids are skipped (updates stay
+-- [[drivers]] list). They install AFTER the app, each where the user picks
+-- (pick_location, internal recommended: a driver there loads without the
+-- card), one run_install modal each; Cancel leaves that driver out and the
+-- app's install goes on. Already-installed ids are skipped (updates stay
 -- explicit in Tools/USB); a failed dep shows its reason (failed) but never
 -- rolls back the app;
 -- removal never touches drivers (they're shared between apps).
@@ -929,7 +935,7 @@ local function driver_installed(id)
         or fileman.exists("S:/meshpunk/usb_drivers/" .. id)
 end
 
-local function install_driver_deps(entry, loc, done)
+local function install_driver_deps(entry, done)
     local wants = entry.drivers
     local cat_drivers = store.catalog and store.catalog.drivers
     if type(wants) ~= "table" or #wants == 0 then done() return end
@@ -952,13 +958,20 @@ local function install_driver_deps(entry, loc, done)
         i = i + 1
         local de = queue[i]
         if not de then done() return end
-        dl.run_install(root, {
-            entry = de, kind = "drivers", loc = loc,
-            final_dir = DRV_BASES[loc] .. "/" .. de.id,
-            on_done = function(err)
-                if err then failed("Driver " .. de.id, err) end
-                next_dep()
-            end,
+        pick_location(function(loc)
+            dl.run_install(root, {
+                entry = de, kind = "drivers", loc = loc,
+                final_dir = DRV_BASES[loc] .. "/" .. de.id,
+                on_done = function(err)
+                    if err then failed("Driver " .. de.id, err) end
+                    next_dep()
+                end,
+            })
+        end, {
+            recommend = "internal",
+            note = entry.name .. " uses the " .. (de.name or de.id)
+                .. " driver. On internal storage it loads without the SD card.",
+            on_cancel = next_dep,
         })
     end
     next_dep()
@@ -1082,36 +1095,54 @@ local function remove_slot_proto_dir(d)
 end
 
 -- Move the package's slot protocols out of its folder (just installed or
--- updated there) into their slot folders on the same drive (a rename), each
--- with its marker. A copy of one on the other drive is the same package's
+-- updated there) into their slot folders on the same drive (a rename, after
+-- the slot folder's older copy is removed), each with its marker. A copy of
+-- one on the other drive is the same package's
 -- older file (the App Library once put them all on the internal drive,
--- which the slots look at first): it is removed, so the new one loads. A
--- step that fails is shown with its reason.
+-- which the slots look at first): it is removed, so the new one loads.
+-- Returns nil when every step worked, else the steps that failed with
+-- their reasons, one string: the install's own failure, which the caller
+-- shows (its failure box, or a line of Update all's summary).
 local function place_slot_protos(pe)
     local dir, loc = proto_where(pe.id)
-    if not dir then return end
+    if not dir then return nil end
     local other = (loc == "sd") and "internal" or "sd"
+    local fails = {}
+    local function fail(sp, why)
+        fails[#fails + 1] = slot_proto_name(sp) .. ": " .. why
+    end
     for _, sp in ipairs(package_slot_protos(pe)) do
         local pdir = slot_proto_dir(sp, loc)
         fileman.mkdir(slot_proto_base(sp, loc))
         if not fileman.mkdir(pdir) then
-            failed(slot_proto_name(sp), "Cannot create " .. pdir)
+            fail(sp, "Cannot create " .. pdir)
         else
-            local ok, err = fileman.move(dir .. "/" .. sp.file, pdir .. "/" .. sp.file)
+            -- A rename onto an existing file fails on the SD card (FAT) and
+            -- replaces it on the internal drive (LittleFS): an update's older
+            -- copy is removed first, so both drives take the new one.
+            local dst = pdir .. "/" .. sp.file
+            local ok, err = true, nil
+            if fileman.exists(dst) then
+                ok, err = fileman.remove(dst)
+                if not ok then err = "old copy not removed: " .. tostring(err) end
+            end
+            if ok then ok, err = fileman.move(dir .. "/" .. sp.file, dst) end
             if not ok then
-                failed(slot_proto_name(sp), "Move failed: " .. tostring(err))
+                fail(sp, "Move failed: " .. tostring(err))
             elseif not fileman.write(pdir .. "/.version",
                     tostring(pe.version or "?") .. "\n" .. loc .. "\n\nid=" .. sp.id) then
-                failed(slot_proto_name(sp), "Marker write failed")
+                fail(sp, "Marker write failed")
             else
                 local odir = slot_proto_dir(sp, other)
                 if fileman.exists(odir) then
                     local rerr = remove_slot_proto_dir(odir)
-                    if rerr then failed(slot_proto_name(sp), "Old copy not removed: " .. rerr) end
+                    if rerr then fail(sp, "Old copy not removed: " .. rerr) end
                 end
             end
         end
     end
+    if #fails == 0 then return nil end
+    return table.concat(fails, "; ")
 end
 
 -- State of one slot protocol on the device relative to its package: the
@@ -1125,7 +1156,8 @@ end
 
 -- Install (fresh, at `loc`) or update (in place, wherever it already lives)
 -- one protocol package, with its own visible progress modal. done(err): nil
--- on success, "cancelled" on cancel.
+-- on success, "cancelled" on cancel, else the reason: the download's, or
+-- the slot protocols that were not placed (place_slot_protos).
 local function run_proto_install(pe, loc, done)
     local dir, have_loc = proto_where(pe.id)
     if dir then
@@ -1137,7 +1169,7 @@ local function run_proto_install(pe, loc, done)
         entry = pe, kind = "protocols", loc = loc,
         final_dir = dir, old_dir = (have_loc and dir) or nil,
         on_done = function(err)
-            if not err then place_slot_protos(pe) end
+            if not err then err = place_slot_protos(pe) end
             done(err)
         end,
     })
@@ -1254,7 +1286,7 @@ local function install_app_at(entry, inst, loc, finish)
             final_dir = target_dir(entry, loc), old_dir = inst.dir,
             on_done = function(err)
                 if err then finish(err) return end
-                install_driver_deps(entry, loc, function() finish(nil) end)
+                install_driver_deps(entry, function() finish(nil) end)
             end,
         })
         return
@@ -1273,7 +1305,7 @@ local function install_app_at(entry, inst, loc, finish)
         final_dir = dir,
         on_done = function(err)
             if err then finish(err) return end
-            install_driver_deps(entry, loc, function() finish(nil) end)
+            install_driver_deps(entry, function() finish(nil) end)
         end,
     })
 end
