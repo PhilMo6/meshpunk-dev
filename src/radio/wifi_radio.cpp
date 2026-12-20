@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
+#include <freertos/semphr.h>
 #include <string.h>
 
 #include "ble_transport.h"      // ble_transport_stack_running
@@ -23,9 +24,11 @@ static bool s_booted = false;
 // The task wifi_radio_boot() ran on: the loop task.
 static TaskHandle_t s_loop_task = nullptr;
 
-// Keep-awake state: the nesting depth, whether the outermost begin switched
-// modem sleep off, and the mode it read.
+// Keep-awake state, under awake_mux(): the holders, whether the Bluetooth
+// stack is up or starting (its start and stop report it), whether modem
+// sleep is off now, and the mode that was on before.
 static int            s_awake_depth = 0;
+static bool           s_bt_active = false;
 static bool           s_awake_set = false;
 static wifi_ps_type_t s_awake_saved = WIFI_PS_NONE;
 
@@ -168,20 +171,82 @@ IPAddress   wifi_radio_ip(void)        { return WiFi.localIP(); }
 
 // ── Keep awake ──────────────────────────────────────────────────────────────
 
+// The keep-awake state's lock. Its callers run on several tasks (the loop
+// task, a module's task, a plugin's worker); made at the first call.
+static SemaphoreHandle_t awake_mux(void) {
+    static portMUX_TYPE      init_mux = portMUX_INITIALIZER_UNLOCKED;
+    static SemaphoreHandle_t mux = nullptr;
+    if (mux) return mux;
+    SemaphoreHandle_t fresh = xSemaphoreCreateMutex();
+    if (!fresh) {
+        SLog.println("[WIFI] FATAL: no memory for the keep-awake lock");
+        abort();
+    }
+    portENTER_CRITICAL(&init_mux);
+    if (!mux) { mux = fresh; fresh = nullptr; }
+    portEXIT_CRITICAL(&init_mux);
+    if (fresh) vSemaphoreDelete(fresh);
+    return mux;
+}
+
+// Under awake_mux(). Modem sleep is off exactly while a keep-awake is held
+// and the Bluetooth stack is neither up nor starting: switches it when that
+// changes. Turning it off needs a readable mode that is not WIFI_PS_NONE
+// already (WiFi running).
+static void awake_apply(void) {
+    if (!s_bt_active && ble_transport_stack_running()) {
+        // Every start reports first (wifi_radio_bt_starting); a stack that
+        // came up without it is a start path the seam does not know.
+        SLog.println("[WIFI] keep-awake: the Bluetooth stack is up without a start report;"
+                     " modem sleep stays on");
+        s_bt_active = true;
+    }
+    const bool want = s_awake_depth > 0 && !s_bt_active;
+    if (want == s_awake_set) return;
+    if (want) {
+        if (esp_wifi_get_ps(&s_awake_saved) == ESP_OK && s_awake_saved != WIFI_PS_NONE)
+            s_awake_set = (esp_wifi_set_ps(WIFI_PS_NONE) == ESP_OK);
+    } else {
+        esp_wifi_set_ps(s_awake_saved);
+        s_awake_set = false;
+    }
+}
+
 void wifi_radio_awake_begin(void) {
-    if (s_awake_depth++ > 0) return;
-    s_awake_set = false;
-    if (ble_transport_stack_running()) return;
-    if (esp_wifi_get_ps(&s_awake_saved) == ESP_OK && s_awake_saved != WIFI_PS_NONE)
-        s_awake_set = (esp_wifi_set_ps(WIFI_PS_NONE) == ESP_OK);
+    xSemaphoreTake(awake_mux(), portMAX_DELAY);
+    s_awake_depth++;
+    awake_apply();
+    xSemaphoreGive(awake_mux());
 }
 
 void wifi_radio_awake_end(void) {
+    xSemaphoreTake(awake_mux(), portMAX_DELAY);
     if (s_awake_depth == 0) {
         SLog.println("[WIFI] keep-awake end without a begin");
-        return;
+    } else {
+        s_awake_depth--;
+        awake_apply();
     }
-    if (--s_awake_depth > 0) return;
-    if (s_awake_set) esp_wifi_set_ps(s_awake_saved);
-    s_awake_set = false;
+    xSemaphoreGive(awake_mux());
+}
+
+bool wifi_radio_awake_full(void) {
+    xSemaphoreTake(awake_mux(), portMAX_DELAY);
+    const bool on = s_awake_set;
+    xSemaphoreGive(awake_mux());
+    return on;
+}
+
+void wifi_radio_bt_starting(void) {
+    xSemaphoreTake(awake_mux(), portMAX_DELAY);
+    s_bt_active = true;
+    awake_apply();
+    xSemaphoreGive(awake_mux());
+}
+
+void wifi_radio_bt_stopped(void) {
+    xSemaphoreTake(awake_mux(), portMAX_DELAY);
+    s_bt_active = false;
+    awake_apply();
+    xSemaphoreGive(awake_mux());
 }

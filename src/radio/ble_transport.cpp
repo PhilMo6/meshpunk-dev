@@ -52,6 +52,14 @@ bool ble_transport_stack_running(void) {
     return BLEDevice::getInitialized();
 }
 
+// The WiFi seam's keep-awake gives way to Bluetooth (radio/wifi_radio.h):
+// wifi_radio_bt_starting() comes before every start of the stack here, and
+// this after every stop or failed start. It reports the stack down only
+// when it is: a start that failed half way may have left it up.
+static void bt_down(void) {
+    if (!ble_transport_stack_running()) wifi_radio_bt_stopped();
+}
+
 #if defined(CONFIG_BT_CONTROLLER_ENABLED)
 
 // ESP-IDF's interrupt allocator gives each CPU interrupt it hands out a
@@ -66,10 +74,12 @@ bool ble_transport_stack_running(void) {
 // runs for a start and a stop (init, enable, disable, deinit).
 void ble_transport_boot_controller_cycle(void) {
     const uint32_t t0 = millis();
+    wifi_radio_bt_starting();
     esp_bt_controller_config_t cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
     esp_err_t err = esp_bt_controller_init(&cfg);
     if (err != ESP_OK) {
         SLog.printf("[BLE] FAIL: boot controller init: %s\n", esp_err_to_name(err));
+        wifi_radio_bt_stopped();   // nothing came up
         return;
     }
     err = esp_bt_controller_enable(ESP_BT_MODE_BLE);
@@ -77,9 +87,11 @@ void ble_transport_boot_controller_cycle(void) {
     const esp_err_t derr = esp_bt_controller_deinit();
     if (err == ESP_OK) err = derr;
     if (err != ESP_OK) {
+        // The controller may still be up: the keep-awake stays off.
         SLog.printf("[BLE] FAIL: boot controller cycle: %s\n", esp_err_to_name(err));
         return;
     }
+    wifi_radio_bt_stopped();
     SLog.printf("[BLE] boot controller cycle: %u ms\n", (unsigned)(millis() - t0));
 }
 
@@ -106,6 +118,7 @@ bool ble_transport_open(const char* name_prefix, const char* dev_name,
              dev_name ? dev_name : "@@MAC");
 
     s_bt = new PunkBLEInterface();
+    wifi_radio_bt_starting();   // begin() starts the stack (BLEDevice::init)
     s_bt->begin(name_prefix ? name_prefix : "", name_buf, pin);
     s_bt->enable();
     SLog.printf("[BLEPROTO] transport up: %s%s pin=%u\n",
@@ -121,6 +134,7 @@ void ble_transport_close(void) {
     // nimble_port_stop() ends open connections and delivers their
     // disconnect events): it is deleted after deinit().
     BLEDevice::deinit(false);
+    bt_down();
     delete s_bt;
     s_bt = nullptr;
     SLog.println("[BLEPROTO] transport closed, BLE resources freed");
@@ -249,7 +263,9 @@ bool ble_transport_scan_open(void) {
     // The controller and host as the transport's begin() brings them up, with
     // no device name (nothing advertises it), no server and no advertising.
     // init() returns once the host has synchronised with the controller.
+    wifi_radio_bt_starting();
     if (!BLEDevice::init()) {
+        bt_down();
         heap_caps_free(ring);
         SLog.println("[BLEPROTO] scan refused: the Bluetooth stack did not come up");
         return false;
@@ -279,6 +295,7 @@ void ble_transport_scan_close(void) {
     // nimble_port_stop() returns once the host task has left its event loop,
     // so no discovery callback runs after deinit().
     BLEDevice::deinit(false);
+    bt_down();
     portENTER_CRITICAL(&s_scan_mux);
     BleAdvReport* ring = s_ring;
     s_ring = nullptr;
@@ -624,7 +641,9 @@ bool ble_transport_central_open(void) {
                     (unsigned)(sizeof(CenState) + BLE_SCAN_RING * sizeof(BleAdvReport)));
         return false;
     }
+    wifi_radio_bt_starting();
     if (!BLEDevice::init()) {
+        bt_down();
         heap_caps_free(cs);
         heap_caps_free(ring);
         SLog.println("[BLEPROTO] central refused: the Bluetooth stack did not come up");
@@ -635,6 +654,7 @@ bool ble_transport_central_open(void) {
     // BLEDevice makes changes at every start).
     if (ble_hs_id_copy_addr(BLE_ADDR_PUBLIC, nullptr, nullptr) != 0) {
         BLEDevice::deinit(false);
+        bt_down();
         heap_caps_free(cs);
         heap_caps_free(ring);
         SLog.println("[BLEPROTO] central refused: the controller has no public address");
@@ -681,6 +701,7 @@ void ble_transport_central_close(void) {
     // the ring) and returns once the host task has left its event loop, so
     // no callback runs after deinit().
     BLEDevice::deinit(false);
+    bt_down();
     portENTER_CRITICAL(&s_cen_mux);
     CenState* cs = s_cen;
     s_cen = nullptr;

@@ -18,6 +18,7 @@
 #include "../input/input_ui.h"       // firmware_note_activity: the idle clock
 #include "../notify.h"               // notify_post
 #include "../png565.h"               // png_encode: the screenshot writer's encoder
+#include "../radio/wifi_radio.h"     // wifi_radio_awake_begin / _end / _full: awake
 
 static_assert(PLUGIN_PNG_SHARP == PNG565_SHARP && PLUGIN_PNG_HALF == PNG565_HALF &&
               PLUGIN_PNG_PAL == PNG565_PAL && PLUGIN_PNG_HALFPAL == PNG565_HALFPAL,
@@ -144,6 +145,9 @@ static TaskHandle_t s_task[PLUGIN_SLOTS];
 // s_slot[i] holds auto standby off (hold). Beside the slot, as s_task: the
 // loop task reads it (plugin_standby_held) while workers write their own.
 static volatile bool s_hold[PLUGIN_SLOTS];
+// s_slot[i] holds one WiFi keep-awake (awake); written by that plugin's
+// worker and by its load and unload on the Lua task, never at once.
+static bool s_awake[PLUGIN_SLOTS];
 
 // The plugin whose init, status or deinit the Lua task is running, and that
 // task: the host calls made from inside one of those find their plugin here.
@@ -613,6 +617,22 @@ static void api_notice(const char* text) {
     if (cur() && text) notify_post(text);
 }
 
+// `s`'s keep-awake set to `on`: one wifi_radio begin while it holds.
+static void awake_set(PlugSession* s, bool on) {
+    if (s_awake[s->lifetime] == on) return;
+    s_awake[s->lifetime] = on;
+    if (on) wifi_radio_awake_begin();
+    else    wifi_radio_awake_end();
+    SLog.printf("[PLUGIN] %s %s WiFi awake\n", s->name, on ? "holds" : "no longer holds");
+}
+
+static bool api_awake(bool on) {
+    PlugSession* s = cur();
+    if (!s) return false;
+    awake_set(s, on);
+    return on && wifi_radio_awake_full();
+}
+
 static void api_random(void* buf, uint32_t n) {
     if (buf && n) esp_fill_random(buf, n);
 }
@@ -666,6 +686,7 @@ static const PluginHostApi s_api = {
     &api_hold,
     &api_notice,
     &api_random,
+    &api_awake,
 };
 
 // ── Load / unload ────────────────────────────────────────────────────────────
@@ -833,6 +854,7 @@ static PlugSession* plugin_load(const char* path, char* err, size_t errcap) {
     call_end();
     if (!started) {
         hold_set(s, false);   // its slot is free: a hold there is this plugin's
+        awake_set(s, false);
         snprintf(err, errcap, "%s refused to start (console has the reason)", s->name);
         session_free(s);
         return nullptr;
@@ -845,6 +867,7 @@ static PlugSession* plugin_load(const char* path, char* err, size_t errcap) {
         d->deinit(&s_api);
         call_end();
         hold_set(s, false);
+        awake_set(s, false);
         snprintf(err, errcap, "%s: no internal RAM for its %u KB worker stack",
                  s->name, (unsigned)(d->needs.worker_stack / 1024));
         session_free(s);
@@ -894,6 +917,7 @@ static void plugin_unload(PlugSession* s, const char* reason) {
     s->desc->deinit(&s_api);
     call_end();
     hold_set(s, false);
+    awake_set(s, false);
     s_slot[s->lifetime] = nullptr;
     char name[sizeof(s->name)];
     memcpy(name, s->name, sizeof(name));

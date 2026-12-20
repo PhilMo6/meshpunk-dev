@@ -20,8 +20,8 @@
 // Threads: init(), status() and deinit() run on the Lua task (core 0);
 // worker() runs on the plugin's own task (core 1) and is the only caller of
 // the mic_*, file_*, psram_*, picture_*, screen_*, png_encode, input_*,
-// net_*, hold and notice calls. command/publish are the app channel (Lua <->
-// worker). A host call finds its plugin by the task that makes it: the
+// net_*, hold, notice and awake calls. command/publish are the app channel
+// (Lua <-> worker). A host call finds its plugin by the task that makes it: the
 // plugin's worker task, or the Lua task while it runs that plugin's init,
 // status or deinit.
 //
@@ -29,8 +29,8 @@
 // eight working blocks (four before) and the names without "audio" (version
 // 2: audio_plugin_abi.h, `audioplug_ops`, "<id>.audioplug.elf",
 // `_audio_plug_*`). 4 is version 3 with the screen calls, png_encode, the
-// input calls, the network calls, hold, notice and random at the end of the
-// vtable and the lifetime at the end of the descriptor (a version 3 plugin
+// input calls, the network calls, hold, notice, random and awake at the end
+// of the vtable and the lifetime at the end of the descriptor (a version 3 plugin
 // is a session plugin). The loader takes plugins of versions
 // PLUGIN_ABI_OLDEST up to PLUGIN_ABI_VERSION: the vtable only grows, so a
 // version 3 plugin never reaches past the calls it knows. A firmware older
@@ -225,6 +225,16 @@ typedef struct PluginHostApi {
     // generator (esp_fill_random; true random while WiFi or Bluetooth
     // runs), for challenges and keys.
     void     (*random)(void* buf, uint32_t n);
+
+    // WiFi at full speed (version 4). awake(true): this plugin holds a
+    // keep-awake, so WiFi modem sleep is off while it holds and the
+    // Bluetooth stack is down (src/radio/wifi_radio.h: Bluetooth starts as
+    // always, modem sleep comes back on before it, and is off again once
+    // it stops). awake(false) gives it back; a repeated call counts once;
+    // the firmware gives it back at the unload. Returns whether modem
+    // sleep is off now (false with awake(false), while Bluetooth runs, or
+    // with WiFi down), so a repeated awake(true) reads the state.
+    bool     (*awake)(bool on);
 } PluginHostApi;
 
 // png_encode's picture modes (version 4).

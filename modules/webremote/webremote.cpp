@@ -19,7 +19,10 @@
 //    hid_kbd.h's translation into the input calls), touch points and
 //    wheel (a spot, then the notches) into the device's input;
 //  - holds auto standby off while a viewer is logged in, and posts a
-//    notice ("Web Remote: viewer <address>") when one logs in.
+//    notice ("Web Remote: viewer <address>") when one logs in;
+//  - with the full-speed setting, holds WiFi awake (api->awake: modem sleep
+//    off) while a viewer is logged in; the firmware lets it go while
+//    Bluetooth runs, and the status line says which applies.
 //
 // The wire (binary WebSocket messages, the first byte the type, numbers
 // little-endian; the page's app.js has the same table):
@@ -54,12 +57,14 @@
 //
 // App commands (_plugin_write("webremote", ...)), each answered with one
 // result line:
-//   start <port>|<picture>|<fw level>|<PIN>|<board>|<the app's folder>
+//   start <port>|<picture>|<fw level>|<PIN>|<board>|<the app's folder>|<awake>
 //          -> "started" | "error <why>": the settings and the start in one
 //             command (the app writes it at once, also at boot);
-//             picture = auto, sharp, fast or fastest
+//             picture = auto, sharp, fast or fastest; awake = 1 for full
+//             WiFi speed while viewing, 0 for not
 //   pin <PIN>         -> "ok": the next login's PIN
 //   picture <picture> -> "ok": from the next rect on
+//   awake 0|1         -> "ok": at once, also for the viewer logged in
 //   status            -> the status line
 //   field -           (no answer) no text field is selected
 //   field <id> <first><last> <bytes>
@@ -126,6 +131,10 @@ int  picture = PIC_AUTO;
 int  fw_level = 0;
 char board[32] = "Meshpunk";
 char dir[160];
+// Full WiFi speed while viewing: the plugin holds a keep-awake (api->awake)
+// while a viewer is logged in; the firmware lets it go while Bluetooth runs.
+bool awake_on = false;     // the setting
+bool awake_held = false;   // the keep-awake is held now
 
 // ── Page files ───────────────────────────────────────────────────────────────
 
@@ -689,6 +698,10 @@ void viewer_live() {
     mark_none();
     mark_all();
     api->hold(true);
+    if (awake_on) {
+        api->awake(true);
+        awake_held = true;
+    }
     dotted(viewer->ip, ip, sizeof(ip));
     memcpy(viewer_ip, ip, sizeof(viewer_ip));
     char line[48];
@@ -730,6 +743,8 @@ void viewer_close(const char* why) {
     if (reader) api->screen_close();
     reader = false;
     if (authed) api->hold(false);
+    if (awake_held) api->awake(false);
+    awake_held = false;
     set_open = false;
     // A last word when the queue has room; whatever the socket takes now.
     if (tx_msg(MSG_BYE, why, (uint32_t)strlen(why))) {
@@ -1173,8 +1188,13 @@ uint32_t service() {
             const uint32_t dt = now - stats_t0;
             char here[16];
             dotted(api->net_local_ip(), here, sizeof(here));
-            set_status("on %s:%d, viewer %s, %u rects/s, %u KB/s", here, port, viewer_ip,
-                       (unsigned)(stats_rects * 1000 / dt), (unsigned)(stats_bytes * 1000 / dt / 1024));
+            // A repeated awake(true) counts once and reads the state.
+            const char* wifi = !awake_held ? ""
+                             : api->awake(true) ? ", WiFi full speed"
+                             : ", WiFi power save (Bluetooth on)";
+            set_status("on %s:%d, viewer %s, %u rects/s, %u KB/s%s", here, port, viewer_ip,
+                       (unsigned)(stats_rects * 1000 / dt), (unsigned)(stats_bytes * 1000 / dt / 1024),
+                       wifi);
             stats_t0 = now;
             stats_rects = stats_bytes = 0;
         }
@@ -1212,24 +1232,37 @@ bool set_picture(const char* p) {
     return true;
 }
 
-// "start <port>|<picture>|<fw>|<PIN>|<board>|<folder>": the fields cut in
-// place at each '|'.
+// The full-speed setting ("0" or "1"); with a viewer logged in it takes or
+// gives back the keep-awake at once.
+bool set_awake(const char* v) {
+    if (strcmp(v, "0") && strcmp(v, "1")) return false;
+    awake_on = (v[0] == '1');
+    if (viewer && authed && awake_on != awake_held) {
+        api->awake(awake_on);
+        awake_held = awake_on;
+    }
+    return true;
+}
+
+// "start <port>|<picture>|<fw>|<PIN>|<board>|<folder>|<awake>": the fields
+// cut in place at each '|'.
 void start(char* args) {
-    char* f[6];
+    char* f[7];
     int n = 0;
     f[n++] = args;
-    for (char* p = args; *p && n < 6; p++) {
+    for (char* p = args; *p && n < 7; p++) {
         if (*p == '|') {
             *p = 0;
             f[n++] = p + 1;
         }
     }
-    if (n != 6) { fail("start: port|picture|fw|PIN|board|folder"); return; }
+    if (n != 7) { fail("start: port|picture|fw|PIN|board|folder|awake"); return; }
     if (started) { reply("started"); return; }
     const long p = strtol(f[0], nullptr, 10);
     if (p < 1 || p > 65535) { fail("the port is 1 to 65535"); return; }
     if (!set_picture(f[1])) { fail("picture: auto, sharp, fast or fastest"); return; }
     if (!set_pin(f[3])) { fail("the PIN is 1 to 16 characters"); return; }
+    if (!set_awake(f[6])) { fail("awake: 0 or 1"); return; }
     port = (int)p;
     fw_level = (int)strtol(f[2], nullptr, 10);
     strncpy(board, f[4], sizeof(board) - 1);
@@ -1259,6 +1292,9 @@ void handle_command(char* cmd, uint32_t n) {
     } else if (!strncmp(cmd, "picture ", 8)) {
         if (set_picture(cmd + 8)) reply("ok");
         else fail("picture: auto, sharp, fast or fastest");
+    } else if (!strncmp(cmd, "awake ", 6)) {
+        if (set_awake(cmd + 6)) reply("ok");
+        else fail("awake: 0 or 1");
     } else if (!strcmp(cmd, "status")) {
         reply(status_buf[status_cur]);
     } else {

@@ -952,6 +952,11 @@
 //                  `_nav_push` take the declared back as one more optional
 //                  argument (lib/nav: the `back` option of nav.replace and
 //                  nav.push, and nav.back_button).
+//                  ALSO this level, plugin ABI 4 gains `awake(on)` at the end
+//                  of PluginHostApi: WiFi modem sleep off while a plugin
+//                  holds it, given way to Bluetooth (src/radio/wifi_radio.h:
+//                  every Bluetooth start reports first, modem sleep is back
+//                  on before it; off again once the stack is down).
 #define MESHPUNK_FW_API 17
 
 // BLE companion protocol identity (reported in the DEVICE_INFO frame — see

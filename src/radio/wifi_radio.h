@@ -130,15 +130,24 @@ bool wifi_radio_connected(void);
 IPAddress wifi_radio_ip(void);
 
 // ── Keep awake ──
-// Modem sleep off for a transfer: begin switches the power-save mode to
-// WIFI_PS_NONE (esp_wifi_get_ps / esp_wifi_set_ps), end puts the mode read
-// at begin back. Calls nest: the outermost begin switches, the matching
-// outermost end restores. begin changes nothing while the Bluetooth stack
-// runs (ble_transport_stack_running(): with Bluetooth enabled, WIFI_PS_NONE
-// makes the S3's WiFi library abort), when the mode cannot be read (WiFi not
-// running), or when it is WIFI_PS_NONE already. Every end matches one begin;
-// an end without one is logged and changes nothing. Called on the loop task
-// (the download) and on a module's task (net_bridge.cpp), which never run at
-// the same time.
+// Modem sleep off while it is held: a download (main.cpp), a module's
+// sockets (net_bridge.cpp), a plugin's awake call (plugin.cpp). Calls nest;
+// every end matches one begin (an end without one is logged and changes
+// nothing). One rule, kept under a lock, so any task may call: modem sleep
+// is off (WIFI_PS_NONE) exactly while at least one keep-awake is held AND
+// the Bluetooth stack is neither up nor starting. With Bluetooth enabled,
+// WIFI_PS_NONE makes the S3's WiFi library abort, so the Bluetooth side
+// reports first: wifi_radio_bt_starting() before every start of the stack
+// (it puts the mode that was on back before it returns),
+// wifi_radio_bt_stopped() after a stop or a failed start, once the stack is
+// down (it switches modem sleep off again while a keep-awake is held). Both
+// are called by ble_transport.cpp, the only place the stack starts and
+// stops. Turning modem sleep off needs a readable mode that is not
+// WIFI_PS_NONE already (WiFi running): otherwise nothing changes until the
+// next call. A stack found up without a start report is logged and treated
+// as starting. wifi_radio_awake_full(): modem sleep is off now.
 void wifi_radio_awake_begin(void);
 void wifi_radio_awake_end(void);
+bool wifi_radio_awake_full(void);
+void wifi_radio_bt_starting(void);
+void wifi_radio_bt_stopped(void);
