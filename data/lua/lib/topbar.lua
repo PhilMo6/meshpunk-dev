@@ -70,11 +70,11 @@ local function render_sat_indicator()
     end
 end
 
+-- The firmware's percent (src/power/battery.h: a fuel gauge, or the cell's
+-- discharge curve), the one its battery limits use.
 local function render_battery_pct()
-    local ok, mv = pcall(_get_battery_mv)
-    if not ok or not mv or mv <= 0 then return "?%" end
-    local pct = math.floor((mv - 3000) / 1200 * 100 + 0.5)
-    if pct < 0 then pct = 0 elseif pct > 100 then pct = 100 end
+    local ok, _, pct = pcall(_get_battery_mv)
+    if not ok or not pct then return "?%" end
     return pct .. "%"
 end
 

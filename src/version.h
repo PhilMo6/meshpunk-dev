@@ -952,6 +952,19 @@
 //                  `_nav_push` take the declared back as one more optional
 //                  argument (lib/nav: the `back` option of nav.replace and
 //                  nav.push, and nav.back_button).
+//                  ALSO this level: battery limits (src/power/battery.h).
+//                  `_get_battery_mv()` returns the firmware's last reading
+//                  plus the percent (a fuel gauge's, else a lithium cell's
+//                  discharge curve, averaged over a minute; nil without a
+//                  measurement) and outside power seen (Wio L2, T-Display
+//                  P4; false where a board cannot tell). `_battery_limits_
+//                  get()` -> warn %, power-off %; `_battery_limits_set(warn,
+//                  off)` -> true, or false + why (warn 5-50, power off 0-30
+//                  with 0 = never, warn at least 5 above). At the warn level
+//                  a notification; at the power-off level for a minute a
+//                  60 s countdown (outside power or charging ends it), a
+//                  running game is asked to quit and standby ends, then the
+//                  power menu's power off. The top bar shows that percent.
 //                  ALSO this level, plugin ABI 4 gains `awake(on)` at the end
 //                  of PluginHostApi: WiFi modem sleep off while a plugin
 //                  holds it, given way to Bluetooth (src/radio/wifi_radio.h:

@@ -29,6 +29,7 @@
 #include "input/input_zones.h"
 #include "input/punk_keyboard.h"
 #include "power/power_dev.h"
+#include "power/battery.h"
 #include "rtc/rtc_dev.h"
 #include "screenshot.h"
 #include "meshpunk_sync.h"
@@ -161,8 +162,10 @@ PunkBoard board;
 // (the ISR-era PunkSX1262Wrapper is retired; see radio/punk_polled_radio.h).
 PunkPolledRadio radio_driver;
 
-// Board battery reading for LoRa protocol modules (LoraHostApi batt_mv).
-uint16_t firmware_batt_mv() { return board.getBattMilliVolts(); }
+// Board battery reading for LoRa protocol modules (LoraHostApi batt_mv):
+// battery.h's last reading (the mesh task calls it; the loop task reads the
+// board).
+uint16_t firmware_batt_mv() { return battery_mv(); }
 
 // TX power is RADIATED dBm everywhere in the UI and prefs; boards with a PA
 // front-end map it to the chip's own output inside the radio HAL.
@@ -421,6 +424,11 @@ static void print_firmware_prefs(Print& f) {
   f.printf("standby_heartbeat_secs=%d\n", standby_heartbeat_secs);
   f.printf("auto_standby=%d\n", auto_standby ? 1 : 0);
   f.printf("auto_standby_mins=%d\n", auto_standby_mins);
+  {
+    int warn = 0, off = 0;
+    battery_limits(&warn, &off);
+    f.printf("batt_limits=%d,%d\n", warn, off);
+  }
   f.printf("notify_kbd=%d\n", notify_kbd_enabled ? 1 : 0);
   f.printf("notify_sound=%d\n", notify_sound_enabled ? 1 : 0);
   // Each protocol slot's saved choice, under the slot's pref_key.
@@ -574,6 +582,11 @@ static void firmware_prefs_load() {
     } else if (strcmp(key, "auto_standby_mins") == 0) {
       int v = atoi(val);
       if (v >= 1 && v <= 600) auto_standby_mins = (uint16_t)v;
+    } else if (strcmp(key, "batt_limits") == 0) {
+      int warn = 0, off = 0;
+      const char* why = sscanf(val, "%d,%d", &warn, &off) == 2
+                        ? battery_set_limits(warn, off) : "not two numbers";
+      if (why) SLog.printf("[PREFS] batt_limits=%s ignored: %s\n", val, why);
     } else if (strcmp(key, "notify_kbd") == 0) {
       notify_kbd_enabled = (atoi(val) == 1);
     } else if (strcmp(key, "notify_sound") == 0) {
@@ -4835,8 +4848,38 @@ void setupLuaVGL() {
     return 0;
   });
 
+  // The battery's last reading (power/battery.h): millivolts (0 = no
+  // measurement), the percent the firmware works with (nil without a
+  // measurement), outside power seen (false where the board cannot tell).
   lua_register(L, "_get_battery_mv", [](lua_State *L) -> int {
-    lua_pushinteger(L, power_dev_battery_mv());
+    lua_pushinteger(L, battery_mv());
+    const int pct = battery_pct();
+    if (pct >= 0) lua_pushinteger(L, pct);
+    else          lua_pushnil(L);
+    lua_pushboolean(L, battery_external());
+    return 3;
+  });
+
+  // The battery limits in percent (power/battery.h): warn at, power off at
+  // (0 = never). _set answers true, or false and what is wrong.
+  lua_register(L, "_battery_limits_get", [](lua_State *L) -> int {
+    int warn = 0;   // one declaration a line: lua_register is a macro
+    int off = 0;
+    battery_limits(&warn, &off);
+    lua_pushinteger(L, warn);
+    lua_pushinteger(L, off);
+    return 2;
+  });
+  lua_register(L, "_battery_limits_set", [](lua_State *L) -> int {
+    const char* why = battery_set_limits((int)luaL_checkinteger(L, 1),
+                                         (int)luaL_checkinteger(L, 2));
+    if (why) {
+      lua_pushboolean(L, false);
+      lua_pushstring(L, why);
+      return 2;
+    }
+    firmware_prefs_save();
+    lua_pushboolean(L, true);
     return 1;
   });
 
@@ -4858,7 +4901,7 @@ void setupLuaVGL() {
       default:               lua_pushstring(L, "none");   break;
     }
     lua_setfield(L, -2, "audio");
-    lua_pushboolean(L, power_dev_battery_mv() > 0);  lua_setfield(L, -2, "battery");
+    lua_pushboolean(L, battery_pct() >= 0);          lua_setfield(L, -2, "battery");
     lua_pushboolean(L, power_dev_usb_port_power()); lua_setfield(L, -2, "usb_power");
     lua_pushboolean(L, ethernet_available());      lua_setfield(L, -2, "eth");
     // absent = no microphone; "usb" = none on the board, and the build takes
@@ -7510,6 +7553,10 @@ void setup() {
   small_strip_create();
   log_boot_mem("after small-block strip");
 
+  // The battery's first reading (power/battery.h): the buses are up, and the
+  // protocols started below (the BLE companion's battery) and Lua take it.
+  battery_begin();
+
   // The LoRa protocol: selected and started here, after every other
   // long-lived PSRAM block of setup() and before the first Lua session, so
   // the block made for its module (proto_pool.h) borders the space the
@@ -7962,6 +8009,83 @@ static void system_shutdown() {
   power_dev_shutdown();   // never returns
 }
 
+// ── Battery limits (power/battery.h) ────────────────────────────────────────
+
+// lib/battery_notice's show(text[, ms]), or hide() with no text.
+static void battery_notice(const char* text, int ms) {
+  if (!L) return;
+  lua_getglobal(L, "require");
+  lua_pushstring(L, "lib/battery_notice");
+  if (lua_pcall(L, 1, 1, 0) != LUA_OK) {
+    SLog.printf("[BATT] lib/battery_notice: %s\n", lua_tostring(L, -1));
+    lua_pop(L, 1);
+    return;
+  }
+  lua_getfield(L, -1, text ? "show" : "hide");
+  lua_remove(L, -2);   // drop the module table
+  int n = 0;
+  if (text) {
+    lua_pushstring(L, text);
+    n = 1;
+    if (ms > 0) { lua_pushinteger(L, ms); n = 2; }
+  }
+  if (lua_pcall(L, n, 0, 0) != LUA_OK) {
+    SLog.printf("[BATT] battery_notice: %s\n", lua_tostring(L, -1));
+    lua_pop(L, 1);
+  }
+}
+
+// The battery's reading and limits each loop pass: the warning's toast, the
+// countdown's notice once a second, and the power off when the countdown
+// runs out. A USB drive or link session owns the hardware (the power menu's
+// power off is refused then): the power off waits for it to end.
+static void dispatch_battery() {
+  static uint32_t shown_s = 0;      // the countdown second on screen (0: none)
+  static bool     waiting = false;  // the power off waits for a session
+  battery_tick();
+  if (!L) return;
+  const int pct = battery_pct();
+  if (battery_take_warning()) {
+    char t[40];
+    snprintf(t, sizeof(t), "Battery low: %d%%", pct);
+    battery_notice(t, 6000);
+  }
+  switch (battery_state()) {
+    case BATT_COUNTDOWN: {
+      const uint32_t s = (battery_countdown_left_ms() + 999) / 1000;
+      if (s != shown_s) {
+        shown_s = s;
+        char t[80];
+        snprintf(t, sizeof(t), "Battery %d%%: powering off in %u s. Plug in to cancel.",
+                 pct, (unsigned)s);
+        battery_notice(t, 0);
+      }
+      break;
+    }
+    case BATT_EMPTY:
+      if (usbdrive_active() || mesh_task_paused) {
+        if (!waiting) {
+          waiting = true;
+          battery_notice("Battery empty: powering off when the USB drive or link session ends.", 0);
+          SLog.println("[BATT] power off waits for the USB drive or link session");
+        }
+        break;
+      }
+      battery_notice("Battery empty: powering off", 0);
+      lv_refr_now(NULL);
+      SLog.printf("[BATT] power off at %d%% (%u mV)\n", pct, (unsigned)battery_mv());
+      system_shutdown();   // never returns
+      break;
+    default:
+      if (shown_s || waiting) {   // the countdown ended (charging)
+        shown_s = 0;
+        waiting = false;
+        battery_notice(nullptr, 0);
+      }
+      break;
+  }
+}
+
 // ── Standby: screen off, mesh alive, wake on notification or button ────────
 // Manual light-sleep loop. Lua/LVGL stay frozen in RAM (no teardown); the
 // mesh task keeps running in the awake windows between sleeps, so the node
@@ -8115,6 +8239,14 @@ static void standby_run() {
     // An alert can fire before the first sleep (packet during the entry
     // window) — never sleep past one.
     if (notify_standby_alert_pending()) break;
+    // The battery at its power-off level ends standby: loop() then counts
+    // down and powers off (power/battery.h). Read at each wake (the 15 s
+    // timer wake bounds the gap).
+    battery_tick();
+    if (battery_state() >= BATT_COUNTDOWN) {
+      SLog.println("[POWER] standby ends: battery at its power-off level");
+      break;
+    }
     // Quiesce the mesh before freezing the chip: holding MESH_LOCK means the
     // dispatcher's current tick has COMPLETED — Core 1 is never frozen
     // mid-SPI, mid-TX-start or mid-persist, and the RX-mode check below
@@ -8413,6 +8545,9 @@ void loop() {
 
   // Alt+backspace home chord (same flag pattern).
   dispatch_home_shortcut();
+
+  // Battery limits: the reading, the warning, the countdown, the power off.
+  dispatch_battery();
 
   // Back: Esc, or Shift+Backspace on the board's keyboard (same flag pattern).
   dispatch_back();

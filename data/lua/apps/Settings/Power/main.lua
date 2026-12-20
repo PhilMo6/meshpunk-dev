@@ -170,6 +170,64 @@ if _auto_standby_mins_get then
     end)
 end
 
+-- ── Battery limits ──────────────────────────────────────────────────────────
+-- Warn at, and power off safely at, a battery percent (src/power/battery.h:
+-- warn 5-50, power off 0-30 with 0 = never, warn at least 5 above). Set or
+-- Enter saves both fields; a refusal puts the saved values back and the
+-- status line says why.
+if _battery_limits_get then
+    content:Label { text = "-- Battery limits --", w = lvgl.PCT(100), h = 16 }
+    local mv, pct, ext = _get_battery_mv()
+    if pct then
+        content:Label {
+            text = string.format("Battery now: %d%%, %.2f V%s", pct, mv / 1000,
+                                 ext and ", on outside power" or ""),
+            w = lvgl.PCT(100),
+        }
+    else
+        content:Label { text = "Not available: this device has no battery reading", w = lvgl.PCT(100) }
+    end
+
+    local function limit_field(title, value)
+        content:Label { text = title, w = lvgl.PCT(100) }
+        local input = content:Textarea {
+            one_line = true, text = tostring(value),
+            accepted_chars = "0123456789", max_length = 2,
+            w = lvgl.PCT(40), h = 30,
+        }
+        input:clear_flag(lvgl.FLAG.SCROLLABLE)
+        local btn = content:Button { w = lvgl.PCT(30), h = 30 }
+        btn:Label { text = "Set", align = lvgl.ALIGN.CENTER }
+        return input, btn
+    end
+    local warn0, off0 = _battery_limits_get()
+    local warn_input, warn_btn = limit_field("Warn at (%, 5-50):", warn0)
+    local off_input, off_btn = limit_field("Power off at (%, 0-30, 0 = never):", off0)
+
+    local function limits_apply()
+        local warn = math.tointeger(tonumber(warn_input.text))
+        local off = math.tointeger(tonumber(off_input.text))
+        local ok, why = false, "a whole number in each field"
+        if warn and off then ok, why = _battery_limits_set(warn, off) end
+        local w, o = _battery_limits_get()
+        warn_input.text = tostring(w)
+        off_input.text = tostring(o)
+        if not ok then
+            status.text = "Battery limits: " .. tostring(why)
+        elseif o > 0 then
+            status.text = "Warn at " .. w .. "%, power off at " .. o .. "%"
+        else
+            status.text = "Warn at " .. w .. "%, never power off"
+        end
+    end
+    for _, f in ipairs({ { warn_input, warn_btn }, { off_input, off_btn } }) do
+        f[2]:onClicked(limits_apply)
+        f[1]:onevent(lvgl.EVENT.KEY, function()
+            if lvgl.indev.get_act():get_key() == lvgl.KEY.ENTER then limits_apply() end
+        end)
+    end
+end
+
 -- ── Standby heartbeat ───────────────────────────────────────────────────────
 -- Periodic keyboard-backlight glow while in standby, showing the dark device
 -- is alive. Rides standby's own wake windows — it never wakes the chip.

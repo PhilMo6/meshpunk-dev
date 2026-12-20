@@ -57,6 +57,10 @@ uint16_t power_dev_battery_mv(void) {
   return board.getBattMilliVolts();
 }
 
+// No fuel gauge, and no charger or VBUS signal reaches the ESP32-S3.
+int  power_dev_battery_soc(void)     { return -1; }
+bool power_dev_external_power(void)  { return false; }
+
 void power_dev_shutdown(void) {
   // FEM off: PA enables low, then the FEM LDO itself, held through sleep.
   // (wadamesh leaves the LDO enable floating here — indeterminate; we don't.)

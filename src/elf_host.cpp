@@ -15,6 +15,7 @@
 #include "screenshot.h"    // screen capture staging + PNG writer
 #include "radio/proto_slot.h"   // proto_slot_find, proto_slot_launch_pause/_resume_all, proto_slot_running
 #include "radio/ble_slot.h"     // ble_slot(): _elf_launch_fits
+#include "power/battery.h"      // battery_tick / battery_state: the battery limits in a game
 
 #include <Arduino.h>
 #include <Ticker.h>
@@ -2135,6 +2136,15 @@ static int elf_workers_cleanup(void) {
 
 int host_should_exit(void) {
     if (s_quit_requested) return 1;
+    // The battery at its power-off level ends the game, which saves on the
+    // way out; the UI then counts down and powers off (power/battery.h).
+    // The module's main loop is the loop task, which reads the battery.
+    battery_tick();
+    if (battery_state() >= BATT_COUNTDOWN) {
+        SLog.println("[elf_host] battery at its power-off level: the game ends");
+        s_quit_requested = true;
+        return 1;
+    }
     return (esc_held && (millis() - esc_hold_start > ESC_EXIT_HOLD_MS)) ? 1 : 0;
 }
 

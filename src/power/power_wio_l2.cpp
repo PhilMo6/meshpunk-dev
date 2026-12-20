@@ -380,6 +380,21 @@ bool power_dev_usb_host_begin(void) {
 
 bool power_dev_usb_port_power(void) { return s_usbc_ok; }
 
+// No fuel gauge.
+int power_dev_battery_soc(void) { return -1; }
+
+// VBUS at the USB-C port while the board is not the one sourcing it (host
+// mode with a device attached): a charger or a computer.
+bool power_dev_external_power(void) {
+  if (!s_usbc_ok) return false;
+  bool vbus = false;
+  xSemaphoreTake(s_usb_mux, portMAX_DELAY);
+  const bool ours = s_usb_state == USB_SRC_SOURCING;
+  const bool read = ours ? false : aw35615_status(&vbus, nullptr);
+  xSemaphoreGive(s_usb_mux);
+  return read && vbus;
+}
+
 void power_dev_usb_host_tick(void) {
   if (!s_usbc_ok) return;
   uint32_t now = millis();

@@ -31,6 +31,7 @@
 #define BQ27220_ADDR          0x55
 #define BQ27220_CMD_VOLTAGE   0x08   // Voltage(): mV, 16-bit little-endian
 #define BQ27220_CMD_CURRENT   0x0C   // Current(): mA, signed 16-bit little-endian
+#define BQ27220_CMD_SOC       0x2C   // StateOfCharge(): %, 16-bit little-endian
 
 static i2c_master_dev_handle_t s_gauge = NULL;
 
@@ -203,6 +204,16 @@ bool power_dev_usb_port_power(void) {
   if (!gauge_read_u16(BQ27220_CMD_CURRENT, &raw)) return false;
   return (int16_t)raw >= 0;
 }
+
+int power_dev_battery_soc(void) {
+  uint16_t soc = 0;
+  if (!gauge_read_u16(BQ27220_CMD_SOC, &soc) || soc > 100) return -1;
+  return (int)soc;
+}
+
+// A cable on either USB-C port: the gauge's current is zero or positive (as
+// power_dev_usb_port_power above).
+bool power_dev_external_power(void) { return power_dev_usb_port_power(); }
 
 bool power_dev_usb_host_begin(void) { return power_dev_usb_port_power(); }
 void power_dev_usb_host_tick(void) {}

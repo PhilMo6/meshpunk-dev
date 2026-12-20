@@ -62,6 +62,10 @@ uint16_t power_dev_battery_mv(void) {
   return (uint16_t)(2 * raw);   // 1:2 divider
 }
 
+// No fuel gauge, and no charger or VBUS signal reaches the ESP32-S3.
+int  power_dev_battery_soc(void)     { return -1; }
+bool power_dev_external_power(void)  { return false; }
+
 void power_dev_shutdown(void) {
   // Kill the V3V rail deterministically: drive the latch input LOW and hold
   // it through deep sleep (an undriven pad would also park the rail off via

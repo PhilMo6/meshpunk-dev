@@ -13,10 +13,22 @@
 void power_dev_init(void);
 
 // Battery voltage in millivolts, or 0 on boards with no measurement path.
-// The single battery read for the whole firmware — UI topbar, Lua
-// (_get_battery_mv) and the BLE companion all come through here so they
-// can never report differently-scaled values.
+// Read only by src/power/battery.cpp's sampler, on the loop task: the rest
+// of the firmware (the top bar, Lua's _get_battery_mv, the BLE companion)
+// takes battery.cpp's last reading, so they never differ.
 uint16_t power_dev_battery_mv(void);
+
+// The battery's state of charge in percent from a fuel gauge, or -1 on a
+// board without one (battery.cpp then reads the voltage on its discharge
+// curve). T-Display P4: the BQ27220's StateOfCharge. Same task as above.
+int power_dev_battery_soc(void);
+
+// True while the board sees outside power (a charger or a USB cable);
+// false on the cell alone and on boards that cannot tell (T-Deck, Heltec:
+// battery.cpp then has the voltage only). Wio L2: VBUS at the USB-C port
+// while the board is not sourcing it itself. T-Display P4: the gauge's
+// current is zero or positive. Same task as above.
+bool power_dev_external_power(void);
 
 // Board tail of the power-off path: park board-specific peripherals/rails,
 // arm the wake button (GPIO0 on the S3 boards, active LOW), enter deep sleep.
