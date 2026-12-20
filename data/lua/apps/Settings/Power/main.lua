@@ -144,29 +144,32 @@ if _auto_standby_get then
     end)
 end
 
+-- Idle minutes before auto standby: a typed whole number in the range
+-- _auto_standby_mins_set keeps (1-600). Set or Enter saves it.
 if _auto_standby_mins_get then
-    local as_mins = _auto_standby_mins_get()
-    local function as_mins_text()
-        return "Auto standby after: " .. as_mins .. " min"
-    end
-    local asm_btn = content:Button { w = lvgl.PCT(100), h = 30 }
-    local asm_lbl = asm_btn:Label { text = as_mins_text(), align = lvgl.ALIGN.LEFT_MID }
+    content:Label { text = "Auto standby after (minutes, 1-600):", w = lvgl.PCT(100) }
+    local asm_input = content:Textarea {
+        one_line = true, text = tostring(_auto_standby_mins_get()),
+        accepted_chars = "0123456789", max_length = 3,
+        w = lvgl.PCT(40), h = 30,
+    }
+    asm_input:clear_flag(lvgl.FLAG.SCROLLABLE)
+    local asm_btn = content:Button { w = lvgl.PCT(30), h = 30 }
+    asm_btn:Label { text = "Set", align = lvgl.ALIGN.CENTER }
 
-    asm_btn:onClicked(function()
-        if as_mins == 5 then
-            as_mins = 10
-        elseif as_mins == 10 then
-            as_mins = 15
-        elseif as_mins == 15 then
-            as_mins = 30
-        elseif as_mins == 30 then
-            as_mins = 60
-        else
-            as_mins = 5
+    local function asm_apply()
+        local n = math.tointeger(tonumber(asm_input.text))
+        if not n or n < 1 or n > 600 then
+            status.text = "Auto standby: 1 to 600 minutes"
+            return
         end
-        _auto_standby_mins_set(as_mins)
-        asm_lbl:set({ text = as_mins_text() })
-        status.text = "Auto standby after " .. as_mins .. " minutes"
+        n = _auto_standby_mins_set(n)
+        asm_input.text = tostring(n)
+        status.text = "Auto standby after " .. n .. " min"
+    end
+    asm_btn:onClicked(asm_apply)
+    asm_input:onevent(lvgl.EVENT.KEY, function()
+        if lvgl.indev.get_act():get_key() == lvgl.KEY.ENTER then asm_apply() end
     end)
 end
 
@@ -262,26 +265,33 @@ if has_heartbeat and _standby_heartbeat_get then
     end)
 end
 
--- Heartbeat pacing: minimum seconds between standby glows (15/30/60 cycle).
+-- Heartbeat pacing: minimum seconds between standby glows, a typed whole
+-- number in the range _standby_heartbeat_secs_set keeps (5-600). Set or Enter
+-- saves it.
 if has_heartbeat and _standby_heartbeat_secs_get then
-    local hb_secs = _standby_heartbeat_secs_get()
-    local function hb_secs_text()
-        return "Heartbeat interval: " .. hb_secs .. "s"
-    end
-    local hbs_btn = content:Button { w = lvgl.PCT(100), h = 30 }
-    local hbs_lbl = hbs_btn:Label { text = hb_secs_text(), align = lvgl.ALIGN.LEFT_MID }
+    content:Label { text = "Heartbeat interval (seconds, 5-600):", w = lvgl.PCT(100) }
+    local hbs_input = content:Textarea {
+        one_line = true, text = tostring(_standby_heartbeat_secs_get()),
+        accepted_chars = "0123456789", max_length = 3,
+        w = lvgl.PCT(40), h = 30,
+    }
+    hbs_input:clear_flag(lvgl.FLAG.SCROLLABLE)
+    local hbs_btn = content:Button { w = lvgl.PCT(30), h = 30 }
+    hbs_btn:Label { text = "Set", align = lvgl.ALIGN.CENTER }
 
-    hbs_btn:onClicked(function()
-        if hb_secs == 15 then
-            hb_secs = 30
-        elseif hb_secs == 30 then
-            hb_secs = 60
-        else
-            hb_secs = 15
+    local function hbs_apply()
+        local n = math.tointeger(tonumber(hbs_input.text))
+        if not n or n < 5 or n > 600 then
+            status.text = "Heartbeat: 5 to 600 seconds"
+            return
         end
-        _standby_heartbeat_secs_set(hb_secs)
-        hbs_lbl:set({ text = hb_secs_text() })
-        status.text = "Standby heartbeat every " .. hb_secs .. "s"
+        n = _standby_heartbeat_secs_set(n)
+        hbs_input.text = tostring(n)
+        status.text = "Standby heartbeat every " .. n .. "s"
+    end
+    hbs_btn:onClicked(hbs_apply)
+    hbs_input:onevent(lvgl.EVENT.KEY, function()
+        if lvgl.indev.get_act():get_key() == lvgl.KEY.ENTER then hbs_apply() end
     end)
 end
 

@@ -59,7 +59,7 @@ local bar_row = content:Object {
     pad_column = 1,
 }
 bar_row:clear_flag(lvgl.FLAG.SCROLLABLE)
-bar_row:clear_flag(lvgl.FLAG.CLICKABLE)
+bar_row:clear_flag(lvgl.FLAG.CLICK_FOCUSABLE)
 local segs = {}
 for i = 1, 21 do
     segs[i] = bar_row:Object { w = math.min(13, math.floor((lvgl.HOR_RES() - 12) / 21) - 1), h = 14, border_width = 1, pad_all = 0,bg_color = "#24ba24"}
@@ -92,15 +92,29 @@ local function upd_mute_btn()
 end
 upd_mute_btn()
 
-btn_dn:onClicked(function()
-    if cur_vol > 0 then sound.setVolume(cur_vol - 1) end
+-- A stepper, as in Settings > Device: a tap on Vol - / Vol + moves one step
+-- (SHORT_CLICKED: LVGL sends CLICKED after a hold as well), holding one moves
+-- the volume on LVGL's long-press repeat, and a tap on the bar sets the volume
+-- under the finger. The bar takes taps but leaves the focus to the buttons
+-- (no CLICK_FOCUSABLE), so gridnav skips it.
+local function set_vol(v)
+    v = math.max(0, math.min(21, v))
+    if v == cur_vol then return end
+    sound.setVolume(v)
     refresh_ui(); upd_mute_btn()
     status.text = "Volume: " .. sound.getVolume()
-end)
-btn_up:onClicked(function()
-    if cur_vol < 21 then sound.setVolume(cur_vol + 1) end
-    refresh_ui(); upd_mute_btn()
-    status.text = "Volume: " .. sound.getVolume()
+end
+btn_dn:onevent(lvgl.EVENT.SHORT_CLICKED, function() set_vol(cur_vol - 1) end)
+btn_dn:onevent(lvgl.EVENT.LONG_PRESSED_REPEAT, function() set_vol(cur_vol - 1) end)
+btn_up:onevent(lvgl.EVENT.SHORT_CLICKED, function() set_vol(cur_vol + 1) end)
+btn_up:onevent(lvgl.EVENT.LONG_PRESSED_REPEAT, function() set_vol(cur_vol + 1) end)
+-- The tap's place along the segments (they can end short of the bar's width);
+-- the active input device here is the pointer that tapped.
+bar_row:onevent(lvgl.EVENT.CLICKED, function()
+    local px = lvgl.indev.get_act():get_point()
+    local first, last = segs[1]:get_coords(), segs[#segs]:get_coords()
+    local f = math.max(0, math.min(1, (px - first.x1) / (last.x2 - first.x1 + 1)))
+    set_vol(math.floor(f * #segs) + 1)
 end)
 btn_mute:onClicked(function()
     sound.toggleMute()

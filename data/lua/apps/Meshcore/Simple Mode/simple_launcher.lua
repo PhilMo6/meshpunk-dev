@@ -712,11 +712,15 @@ show_settings = function()
 
     -- Volume (same 21-step bar as Settings > Sound).
     local vol_label = passive(page:Label { text = "", w = lvgl.PCT(100) })
-    local bar_row = passive(page:Object {
+    -- The bar takes taps (a tap sets the volume) but leaves the focus to the
+    -- buttons (no CLICK_FOCUSABLE), so gridnav skips it.
+    local bar_row = page:Object {
         flex = { flex_direction = "row", flex_wrap = "nowrap" },
         w = lvgl.PCT(100), h = 18, border_width = 0,
         pad_hor = 0, pad_ver = 2, pad_column = 1, bg_opa = 0,
-    })
+    }
+    bar_row:clear_flag(lvgl.FLAG.SCROLLABLE)
+    bar_row:clear_flag(lvgl.FLAG.CLICK_FOCUSABLE)
     local segs = {}
     local seg_w = math.min(13, math.floor((W - 12) / 21) - 1)
     for i = 1, 21 do
@@ -738,15 +742,26 @@ show_settings = function()
         lbl_mute.text = muted and "Unmute" or "Mute"
     end
     refresh_volume()
-    btn_dn:onClicked(function()
-        local v = sound.getVolume()
-        if v > 0 then sound.setVolume(v - 1) end
+    -- A tap on Vol - / Vol + moves one step (SHORT_CLICKED: LVGL sends
+    -- CLICKED after a hold as well), holding one moves the volume on LVGL's
+    -- long-press repeat, and a tap on the bar sets the volume under the
+    -- finger: the tap's place along the segments, which can end short of the
+    -- bar's width (the active input device is the pointer that tapped).
+    local function set_volume(v)
+        v = math.max(0, math.min(21, v))
+        if v == sound.getVolume() then return end
+        sound.setVolume(v)
         refresh_volume()
-    end)
-    btn_up:onClicked(function()
-        local v = sound.getVolume()
-        if v < 21 then sound.setVolume(v + 1) end
-        refresh_volume()
+    end
+    btn_dn:onevent(lvgl.EVENT.SHORT_CLICKED, function() set_volume(sound.getVolume() - 1) end)
+    btn_dn:onevent(lvgl.EVENT.LONG_PRESSED_REPEAT, function() set_volume(sound.getVolume() - 1) end)
+    btn_up:onevent(lvgl.EVENT.SHORT_CLICKED, function() set_volume(sound.getVolume() + 1) end)
+    btn_up:onevent(lvgl.EVENT.LONG_PRESSED_REPEAT, function() set_volume(sound.getVolume() + 1) end)
+    bar_row:onevent(lvgl.EVENT.CLICKED, function()
+        local px = lvgl.indev.get_act():get_point()
+        local first, last = segs[1]:get_coords(), segs[#segs]:get_coords()
+        local f = math.max(0, math.min(1, (px - first.x1) / (last.x2 - first.x1 + 1)))
+        set_volume(math.floor(f * #segs) + 1)
     end)
     btn_mute:onClicked(function()
         sound.toggleMute()

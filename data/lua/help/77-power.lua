@@ -59,7 +59,7 @@ BATTERY LIMITS
 Settings > Power has two battery levels. At the warn level you get a notification and a "Battery low" message. When the battery stays at the power-off level for a minute, the device counts down for 60 seconds and then powers off safely; a game you are playing is closed first, so it saves. Plug in during the countdown to cancel it. Running a battery until it gives out shortens its life and can lose unsaved work, so this is on from the start: warn at 15%, power off at 5%, the same percent the top bar shows. Set power off to 0 to never power off, at your own risk.
 
 AUTO STANDBY
-In Settings > Power you can have the device enter Standby by itself after a period of no input - 5, 10, 15, 30 or 60 minutes. It is off by default. This is the setting that gets you the most battery life out of a day: the device spends its idle time dark and listening instead of lit.
+In Settings > Power you can have the device enter Standby by itself after a period of no input - type the minutes, from 1 to 600. It is off by default. This is the setting that gets you the most battery life out of a day: the device spends its idle time dark and listening instead of lit.
 
 ]]
 
@@ -77,7 +77,7 @@ if caps.kbd_backlight then
   body = body .. [[
 
 STANDBY HEARTBEAT
-While in standby, the keyboard backlight glows briefly every so often so you can tell a dark device is alive and listening rather than switched off. Turn it off, or change the interval (15, 30 or 60 seconds), in Settings > Power.
+While in standby, the keyboard backlight glows briefly every so often so you can tell a dark device is alive and listening rather than switched off. Turn it off, or change the interval (5 to 600 seconds), in Settings > Power.
 ]]
 end
 

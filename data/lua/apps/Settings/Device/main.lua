@@ -26,6 +26,23 @@ back_btn:Label { text = "Home", align = lvgl.ALIGN.CENTER }
 
 local status = content:Label { text = "", w = lvgl.PCT(100), h = 16 }
 
+-- Steppers (a bar of segments over two buttons). A tap on a button moves the
+-- value one step (SHORT_CLICKED: LVGL sends CLICKED after a hold as well);
+-- holding the button moves it 1 at a time on LVGL's long-press repeat. A tap
+-- on a bar's segment sets the value that fills the bar up to that segment.
+-- The bars take taps but leave the focus to the buttons (no CLICK_FOCUSABLE),
+-- so gridnav skips them.
+--
+-- Where a tap on a bar landed: 0 to 1 along its segments, which can end short
+-- of the bar's own width. Called from the bar's CLICKED handler, where the
+-- active input device is the pointer that tapped it.
+local function tap_fraction(segs)
+    local px = lvgl.indev.get_act():get_point()
+    local first = segs[1]:get_coords()
+    local last = segs[#segs]:get_coords()
+    return math.max(0, math.min(1, (px - first.x1) / (last.x2 - first.x1 + 1)))
+end
+
 -- ── Display Brightness ───────────────────────────────────────────────────────
 content:Label { text = "-- Screen --", w = lvgl.PCT(100), h = 16 }
 
@@ -39,7 +56,7 @@ local disp_bar = content:Object {
     pad_column = 1,
 }
 disp_bar:clear_flag(lvgl.FLAG.SCROLLABLE)
-disp_bar:clear_flag(lvgl.FLAG.CLICKABLE)
+disp_bar:clear_flag(lvgl.FLAG.CLICK_FOCUSABLE)
 local dsegs = {}
 for i = 1, DISP_SEGS do
     dsegs[i] = disp_bar:Object { w = math.min(16, math.floor((lvgl.HOR_RES() - 12) / DISP_SEGS) - 1), h = 14, border_width = 1, pad_all = 0, bg_color = "#24ba24"}
@@ -61,17 +78,19 @@ disp_dn:Label { text = "Screen -", align = lvgl.ALIGN.CENTER }
 local disp_up = content:Button { w = lvgl.PCT(45), h = 30 }
 disp_up:Label { text = "Screen +", align = lvgl.ALIGN.CENTER }
 
-disp_dn:onClicked(function()
-    local v = math.max(1, disp_val - 1)
+local function set_disp(v)
+    v = math.max(1, math.min(16, v))
+    if v == disp_val then return end
     _disp_set_brightness(v)
     refresh_disp()
-    status.text = "Screen: " .. _disp_get_brightness() .. "/16"
-end)
-disp_up:onClicked(function()
-    local v = math.min(16, disp_val + 1)
-    _disp_set_brightness(v)
-    refresh_disp()
-    status.text = "Screen: " .. _disp_get_brightness() .. "/16"
+    status.text = "Screen: " .. disp_val .. "/16"
+end
+disp_dn:onevent(lvgl.EVENT.SHORT_CLICKED, function() set_disp(disp_val - 1) end)
+disp_dn:onevent(lvgl.EVENT.LONG_PRESSED_REPEAT, function() set_disp(disp_val - 1) end)
+disp_up:onevent(lvgl.EVENT.SHORT_CLICKED, function() set_disp(disp_val + 1) end)
+disp_up:onevent(lvgl.EVENT.LONG_PRESSED_REPEAT, function() set_disp(disp_val + 1) end)
+disp_bar:onevent(lvgl.EVENT.CLICKED, function()
+    set_disp(math.floor(tap_fraction(dsegs) * DISP_SEGS) + 1)
 end)
 
 -- ── Screen Timeout ──────────────────────────────────────────────────────────
@@ -184,7 +203,7 @@ local kbd_bar = content:Object {
     w = lvgl.PCT(100), h = 18, border_width = 0, pad_hor = 0, pad_ver = 2,
 }
 kbd_bar:clear_flag(lvgl.FLAG.SCROLLABLE)
-kbd_bar:clear_flag(lvgl.FLAG.CLICKABLE)
+kbd_bar:clear_flag(lvgl.FLAG.CLICK_FOCUSABLE)
 local ksegs = {}
 for i = 1, KBD_SEGS do
     ksegs[i] = kbd_bar:Object { w = math.min(30, math.floor((lvgl.HOR_RES() - 12) / KBD_SEGS) - 1), h = 14, border_width = 1, pad_all = 0 , bg_color = "#24ba24" }
@@ -207,17 +226,20 @@ kbd_dn:Label { text = "Light -", align = lvgl.ALIGN.CENTER }
 local kbd_up = content:Button { w = lvgl.PCT(45), h = 30 }
 kbd_up:Label { text = "Light +", align = lvgl.ALIGN.CENTER }
 
-kbd_dn:onClicked(function()
-    local v = math.max(0, kbd_val - KBD_STEP)
+local function set_kbd(v)
+    v = math.max(0, math.min(255, v))
+    if v == kbd_val then return end
     _kbd_set_brightness(v)
     refresh_kbd()
-    status.text = "Keyboard: " .. _kbd_get_brightness() .. "/255"
-end)
-kbd_up:onClicked(function()
-    local v = math.min(255, kbd_val + KBD_STEP)
-    _kbd_set_brightness(v)
-    refresh_kbd()
-    status.text = "Keyboard: " .. _kbd_get_brightness() .. "/255"
+    status.text = "Keyboard: " .. kbd_val .. "/255"
+end
+kbd_dn:onevent(lvgl.EVENT.SHORT_CLICKED, function() set_kbd(kbd_val - KBD_STEP) end)
+kbd_dn:onevent(lvgl.EVENT.LONG_PRESSED_REPEAT, function() set_kbd(kbd_val - 1) end)
+kbd_up:onevent(lvgl.EVENT.SHORT_CLICKED, function() set_kbd(kbd_val + KBD_STEP) end)
+kbd_up:onevent(lvgl.EVENT.LONG_PRESSED_REPEAT, function() set_kbd(kbd_val + 1) end)
+kbd_bar:onevent(lvgl.EVENT.CLICKED, function()
+    local seg = math.min(KBD_SEGS, math.floor(tap_fraction(ksegs) * KBD_SEGS) + 1)
+    set_kbd(math.floor(seg * 255 / KBD_SEGS + 0.5))
 end)
 
 -- ── Keyboard Timeout ────────────────────────────────────────────────────────
@@ -358,7 +380,7 @@ if _cursor_speed_get then
         pad_column = 1,
     }
     cur_bar:clear_flag(lvgl.FLAG.SCROLLABLE)
-    cur_bar:clear_flag(lvgl.FLAG.CLICKABLE)
+    cur_bar:clear_flag(lvgl.FLAG.CLICK_FOCUSABLE)
     local csegs = {}
     for i = 1, CUR_SEGS do
         csegs[i] = cur_bar:Object { w = math.min(24, math.floor((lvgl.HOR_RES() - 12) / CUR_SEGS) - 1), h = 14, border_width = 1, pad_all = 0, bg_color = "#24ba24" }
@@ -380,15 +402,20 @@ if _cursor_speed_get then
     local cur_up = content:Button { w = lvgl.PCT(45), h = 30 }
     cur_up:Label { text = "Faster", align = lvgl.ALIGN.CENTER }
 
-    cur_dn:onClicked(function()
-        _cursor_speed_set(_cursor_speed_get() - 1)
+    -- The firmware's range is CURSOR_SPEED_MIN..CURSOR_SPEED_MAX = 1..10.
+    local function set_cur(v)
+        v = math.max(1, math.min(10, v))
+        if v == _cursor_speed_get() then return end
+        _cursor_speed_set(v)
         refresh_cur()
         status.text = "Cursor speed: " .. _cursor_speed_get()
-    end)
-    cur_up:onClicked(function()
-        _cursor_speed_set(_cursor_speed_get() + 1)
-        refresh_cur()
-        status.text = "Cursor speed: " .. _cursor_speed_get()
+    end
+    cur_dn:onevent(lvgl.EVENT.SHORT_CLICKED, function() set_cur(_cursor_speed_get() - 1) end)
+    cur_dn:onevent(lvgl.EVENT.LONG_PRESSED_REPEAT, function() set_cur(_cursor_speed_get() - 1) end)
+    cur_up:onevent(lvgl.EVENT.SHORT_CLICKED, function() set_cur(_cursor_speed_get() + 1) end)
+    cur_up:onevent(lvgl.EVENT.LONG_PRESSED_REPEAT, function() set_cur(_cursor_speed_get() + 1) end)
+    cur_bar:onevent(lvgl.EVENT.CLICKED, function()
+        set_cur(math.floor(tap_fraction(csegs) * CUR_SEGS) + 1)
     end)
 end
 
@@ -404,7 +431,7 @@ local trk_bar = content:Object {
     pad_column = 1,
 }
 trk_bar:clear_flag(lvgl.FLAG.SCROLLABLE)
-trk_bar:clear_flag(lvgl.FLAG.CLICKABLE)
+trk_bar:clear_flag(lvgl.FLAG.CLICK_FOCUSABLE)
 local tsegs = {}
 for i = 1, TRK_SEGS do
     tsegs[i] = trk_bar:Object { w = math.min(12, math.floor((lvgl.HOR_RES() - 12) / TRK_SEGS) - 1), h = 14, border_width = 1, pad_all = 0, bg_color = "#24ba24" }
@@ -427,17 +454,20 @@ trk_dn:Label { text = "Faster", align = lvgl.ALIGN.CENTER }
 local trk_up = content:Button { w = lvgl.PCT(45), h = 30 }
 trk_up:Label { text = "Slower", align = lvgl.ALIGN.CENTER }
 
-trk_dn:onClicked(function()
-    local v = math.max(0, trk_val - TRK_STEP)
+local function set_trk(v)
+    v = math.max(0, math.min(TRK_MAX, v))
+    if v == trk_val then return end
     _trackball_sensitivity_set(v)
     refresh_trk()
-    status.text = "Trackball: " .. _trackball_sensitivity_get() .. "ms"
-end)
-trk_up:onClicked(function()
-    local v = math.min(TRK_MAX, trk_val + TRK_STEP)
-    _trackball_sensitivity_set(v)
-    refresh_trk()
-    status.text = "Trackball: " .. _trackball_sensitivity_get() .. "ms"
+    status.text = "Trackball: " .. trk_val .. "ms"
+end
+trk_dn:onevent(lvgl.EVENT.SHORT_CLICKED, function() set_trk(trk_val - TRK_STEP) end)
+trk_dn:onevent(lvgl.EVENT.LONG_PRESSED_REPEAT, function() set_trk(trk_val - 1) end)
+trk_up:onevent(lvgl.EVENT.SHORT_CLICKED, function() set_trk(trk_val + TRK_STEP) end)
+trk_up:onevent(lvgl.EVENT.LONG_PRESSED_REPEAT, function() set_trk(trk_val + 1) end)
+trk_bar:onevent(lvgl.EVENT.CLICKED, function()
+    local seg = math.min(TRK_SEGS, math.floor(tap_fraction(tsegs) * TRK_SEGS) + 1)
+    set_trk(seg * TRK_STEP)
 end)
 
 -- ── Trackball Roll ───────────────────────────────────────────────────────────
@@ -453,7 +483,7 @@ local roll_bar = content:Object {
     pad_column = 1,
 }
 roll_bar:clear_flag(lvgl.FLAG.SCROLLABLE)
-roll_bar:clear_flag(lvgl.FLAG.CLICKABLE)
+roll_bar:clear_flag(lvgl.FLAG.CLICK_FOCUSABLE)
 local rsegs = {}
 for i = 1, ROLL_SEGS do
     rsegs[i] = roll_bar:Object { w = 8, h = 14, border_width = 1, pad_all = 0, bg_color = "#24ba24" }
@@ -480,17 +510,19 @@ roll_dn:Label { text = "Less", align = lvgl.ALIGN.CENTER }
 local roll_up = content:Button { w = lvgl.PCT(45), h = 30 }
 roll_up:Label { text = "More", align = lvgl.ALIGN.CENTER }
 
-roll_dn:onClicked(function()
-    local v = math.max(0, roll_val - ROLL_STEP)
+local function set_roll(v)
+    v = math.max(0, math.min(ROLL_MAX, v))
+    if v == roll_val then return end
     _trackball_roll_set(v)
     refresh_roll()
     status.text = "Roll: " .. (roll_val == 0 and "off" or (roll_val .. "ms"))
-end)
-roll_up:onClicked(function()
-    local v = math.min(ROLL_MAX, roll_val + ROLL_STEP)
-    _trackball_roll_set(v)
-    refresh_roll()
-    status.text = "Roll: " .. _trackball_roll_get() .. "ms"
+end
+roll_dn:onevent(lvgl.EVENT.SHORT_CLICKED, function() set_roll(roll_val - ROLL_STEP) end)
+roll_dn:onevent(lvgl.EVENT.LONG_PRESSED_REPEAT, function() set_roll(roll_val - 1) end)
+roll_up:onevent(lvgl.EVENT.SHORT_CLICKED, function() set_roll(roll_val + ROLL_STEP) end)
+roll_up:onevent(lvgl.EVENT.LONG_PRESSED_REPEAT, function() set_roll(roll_val + 1) end)
+roll_bar:onevent(lvgl.EVENT.CLICKED, function()
+    set_roll(math.floor(tap_fraction(rsegs) * ROLL_SEGS) + 1)
 end)
 
 -- ── Back ─────────────────────────────────────────────────────────────────────

@@ -482,6 +482,7 @@ end
 local function set_gain(g)
     if g < 0 then g = 0 end
     if g > 7 then g = 7 end
+    if g == cfg.gain then return end
     cfg.gain = g
     save_cfg()
     if st.session then _mic_set_gain(g) end
@@ -551,8 +552,17 @@ show_record = function()
         ui.status = c:Label { text = "", w = lvgl.PCT(100) }
         ui.rec_btn, ui.rec_lbl = button(c, "Record", lvgl.PCT(100), 40, toggle_record)
         ui.gain = c:Label { text = "", w = lvgl.PCT(100) }
-        button(c, "Gain -", lvgl.PCT(48), 26, function() set_gain(cfg.gain - 1) end)
-        button(c, "Gain +", lvgl.PCT(48), 26, function() set_gain(cfg.gain + 1) end)
+        -- Gain - / Gain +, steppers as in Settings > Device: a tap moves one
+        -- step (SHORT_CLICKED: LVGL sends CLICKED after a hold as well), and
+        -- holding one moves the gain on LVGL's long-press repeat.
+        local gain_dn = c:Button { w = lvgl.PCT(48), h = 26 }
+        gain_dn:Label { text = "Gain -", align = lvgl.ALIGN.CENTER }
+        gain_dn:onevent(lvgl.EVENT.SHORT_CLICKED, function() set_gain(cfg.gain - 1) end)
+        gain_dn:onevent(lvgl.EVENT.LONG_PRESSED_REPEAT, function() set_gain(cfg.gain - 1) end)
+        local gain_up = c:Button { w = lvgl.PCT(48), h = 26 }
+        gain_up:Label { text = "Gain +", align = lvgl.ALIGN.CENTER }
+        gain_up:onevent(lvgl.EVENT.SHORT_CLICKED, function() set_gain(cfg.gain + 1) end)
+        gain_up:onevent(lvgl.EVENT.LONG_PRESSED_REPEAT, function() set_gain(cfg.gain + 1) end)
         ui.where = c:Label { text = "", w = lvgl.PCT(70) }
         button(c, "Change", lvgl.PCT(28), 26, choose_folder)
         ui.space = c:Label { text = "", w = lvgl.PCT(100) }
