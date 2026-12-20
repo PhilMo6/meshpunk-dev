@@ -378,11 +378,12 @@ end
 -- ── The apps a driver works with ─────────────────────────────────────────────
 -- A driver's catalog entry can name apps (`apps`, as a protocol's does): the
 -- Gamepad app holds the gamepad driver's pad layouts and mapping. After a
--- driver installs or updates, the ones on neither drive are offered, the
--- user's choice: Install = the drive pick, then each installs as the App
--- Library installs a new app (lib/downloader, into
--- <drive>:<apps base>/<category>/<name>) and the launcher registry is
--- refreshed; Not now = nothing.
+-- driver installs or updates, the ones on neither drive and the installed
+-- ones the catalog has a newer version of are offered, the user's choice:
+-- Install / Update = the drive pick when one of them is new, then each
+-- installs or updates as the App Library does (lib/downloader; a new app
+-- goes into <drive>:<apps base>/<category>/<name>, an update stays in its
+-- folder) and the launcher registry is refreshed; Not now = nothing.
 
 -- An app's folder on drive loc (the App Library's target_dir).
 local function app_dir_for(ae, loc)
@@ -401,29 +402,56 @@ local function notice(text)
 end
 
 local function offer_driver_apps(e)
-    if not (dl_ok and dl.fw_required and dl.requires_unmet and apps.is_app and apps.paths) then return end
+    if not (dl_ok and dl.fw_required and dl.requires_unmet and dl.version_newer and dl.read_version
+            and apps.is_app and apps.paths) then return end
     if not (type(e.apps) == "table" and #e.apps > 0) then return end
     local cat = dl.load_cached_catalog() or dl.fetch_catalog()
-    local todo, names = {}, {}
+    -- todo: { ae = catalog entry } for a new app, plus loc and dir (its
+    -- installed folder) for an update.
+    local todo, new, upd, named = {}, {}, {}, {}
     for _, id in ipairs(e.apps) do
         for _, ae in ipairs((cat and cat.apps) or {}) do
-            if ae.id == id and not dl.fw_required(ae) and not dl.requires_unmet(ae)
-                    and not apps.is_app(app_dir_for(ae, "internal")) and not apps.is_app(app_dir_for(ae, "sd")) then
-                todo[#todo + 1] = ae
-                names[#names + 1] = ae.name
+            if ae.id == id and not dl.fw_required(ae) and not dl.requires_unmet(ae) then
+                local at = (apps.is_app(app_dir_for(ae, "internal")) and "internal")
+                        or (apps.is_app(app_dir_for(ae, "sd")) and "sd") or nil
+                if not at then
+                    todo[#todo + 1] = { ae = ae }
+                    new[#new + 1] = ae.name
+                    named[#named + 1] = ae.name
+                else
+                    local dir = app_dir_for(ae, at)
+                    local v = dl.read_version(dir)
+                    if v and dl.version_newer(ae.version, v.version) then
+                        todo[#todo + 1] = { ae = ae, loc = at, dir = dir }
+                        upd[#upd + 1] = ae.name
+                        named[#named + 1] = ae.name .. " " .. tostring(ae.version)
+                    end
+                end
             end
         end
     end
     if #todo == 0 then return end
-    local list = table.concat(names, ", ")
+    local new_list = table.concat(new, ", ")
     local function install(loc)
         local i, lines = 0, {}
         local function next_app()
             i = i + 1
-            local ae = todo[i]
-            if not ae then
+            local t = todo[i]
+            if not t then
                 pcall(apps.refresh)
                 notice(table.concat(lines, "\n"))
+                return
+            end
+            local ae = t.ae
+            if t.dir then
+                dl.run_install(root, {
+                    entry = ae, kind = "apps", loc = t.loc, final_dir = t.dir, old_dir = t.dir,
+                    on_done = function(err)
+                        lines[#lines + 1] = err and (ae.name .. ": " .. tostring(err))
+                                            or (ae.name .. " is updated.")
+                        next_app()
+                    end,
+                })
                 return
             end
             local dir = app_dir_for(ae, loc)
@@ -443,15 +471,30 @@ local function offer_driver_apps(e)
         end
         next_app()
     end
+    local ask, button
+    if #upd == 0 then
+        ask = (#todo > 1) and "Install them too?" or "Install it too?"
+        button = "Install " .. new_list
+    elseif #new == 0 then
+        ask = (#todo > 1) and "Update them too?" or "Update it too?"
+        button = "Update " .. table.concat(upd, ", ")
+    else
+        ask = "Install " .. new_list .. " and update " .. table.concat(upd, ", ") .. " too?"
+        button = "Install and update"
+    end
     modal(function(box, close)
-        box:Label { text = "The " .. (e.name or e.id) .. " driver works with " .. list
-                        .. ((#todo > 1) and ". Install them too?" or ". Install it too?"),
+        box:Label { text = "The " .. (e.name or e.id) .. " driver works with " .. table.concat(named, ", ")
+                        .. ". " .. ask,
                     w = lvgl.PCT(100) }
         local yes = box:Button { w = lvgl.PCT(100), h = 28 }
-        yes:Label { text = "Install " .. list, align = lvgl.ALIGN.CENTER }
+        yes:Label { text = button, align = lvgl.ALIGN.CENTER }
         yes:onClicked(function()
             close()
-            pick_location(function(loc) install(loc) end, list)
+            if #new == 0 then
+                install(nil)
+                return
+            end
+            pick_location(function(loc) install(loc) end, new_list)
         end)
         local no = box:Button { w = lvgl.PCT(100), h = 28 }
         no:Label { text = "Not now", align = lvgl.ALIGN.CENTER }

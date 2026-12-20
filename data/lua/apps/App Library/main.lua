@@ -1395,28 +1395,53 @@ end
 
 -- After drivers update: the apps their catalog entries name (`apps`; the
 -- Gamepad app holds the gamepad driver's pad layouts and mapping) that are
--- not installed, offered the same way: Yes = one location pick, then the
--- batch; No = nothing. USB Host makes the same offer after its installs.
-local function offer_driver_apps(drivers)
-    local todo, names, dnames, seen = {}, {}, {}, {}
+-- not installed, and with `updates` also the installed ones the catalog has
+-- an update for (update_offered), offered the same way: Yes = a location
+-- pick when one of them is new, then the batch (an update stays on the
+-- drive it is on); No = nothing. Update all passes no `updates`: its batch
+-- has run every app update already. USB Host makes the same offer after
+-- its installs.
+local function offer_driver_apps(drivers, updates)
+    local todo, new, upd, named_all, dnames, seen = {}, {}, {}, {}, {}, {}
     for _, de in ipairs(drivers) do
         local named = false
         for _, id in ipairs(de.apps or {}) do
             local ae = find_app(id)
-            if ae and not seen[id] and not fw_required(ae) and not requires_unmet(ae) and not find_inst(ae) then
-                seen[id] = true
-                named = true
-                todo[#todo + 1] = ae
-                names[#names + 1] = ae.name
+            if ae and not seen[id] and not fw_required(ae) and not requires_unmet(ae) then
+                local inst = find_inst(ae)
+                if not inst or (updates and update_offered(ae, inst)) then
+                    seen[id] = true
+                    named = true
+                    todo[#todo + 1] = ae
+                    if inst then
+                        upd[#upd + 1] = ae.name
+                        named_all[#named_all + 1] = ae.name .. " " .. tostring(ae.version)
+                    else
+                        new[#new + 1] = ae.name
+                        named_all[#named_all + 1] = ae.name
+                    end
+                end
             end
         end
         if named then dnames[#dnames + 1] = de.name or de.id end
     end
     if #todo == 0 then return end
+    local ask
+    if #upd == 0 then
+        ask = "Download " .. ((#todo > 1) and "them?" or "it?")
+    elseif #new == 0 then
+        ask = "Update " .. ((#todo > 1) and "them?" or "it?")
+    else
+        ask = "Download " .. table.concat(new, ", ") .. " and update " .. table.concat(upd, ", ") .. "?"
+    end
     confirm("The " .. table.concat(dnames, ", ") .. " driver" .. ((#dnames > 1) and "s work" or " works")
-            .. " with " .. table.concat(names, ", ") .. ". Download " .. ((#todo > 1) and "them?" or "it?"),
+            .. " with " .. table.concat(named_all, ", ") .. ". " .. ask,
         nil,
         function()
+            if #new == 0 then
+                install_app_batch(todo, nil, function() end)
+                return
+            end
             pick_location(function(loc)
                 install_app_batch(todo, loc, function() end)
             end)
@@ -1718,7 +1743,7 @@ local function driver_update_row(content, du)
                 end
                 toast("Updated driver " .. (de.name or de.id))
                 refresh_view()
-                offer_driver_apps({ de })
+                offer_driver_apps({ de }, true)
             end,
         })
     end)
