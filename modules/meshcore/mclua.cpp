@@ -2145,5 +2145,186 @@ static int lua_mesh_set_max_messages(lua_State *L) {
   return 1;
 }
 
+// ── App messages: direct messages between apps, apart from the chat ────────
+// The rules are in punkmesh.h (App messages). A 32-bit id does not survive
+// as a Lua number (32-bit floats and signed integers), so ACK ids and the
+// start id go to Lua as 8 hex digits.
+
+static int push_nil_reason(lua_State *L, const char *why) {
+  lua_pushnil(L);
+  lua_pushstring(L, why);
+  return 2;
+}
+
+// Claim (on = true) or release a tag: received DMs whose text starts with it
+// go to the app inbox. Holds until the package is unloaded.
+// Usage: _mesh_app_tag("LFG1|", true)  -> true | nil, reason
+static int lua_mesh_app_tag(lua_State *L) {
+  const char *tag = luaL_checkstring(L, 1);
+  bool on = lua_toboolean(L, 2);
+  const char *why = "mesh not ready";
+  MESH_LOCK();
+  bool ok = the_mesh && the_mesh->appTagSet(tag, on, &why);
+  MESH_UNLOCK();
+  if (!ok) return push_nil_reason(L, why);
+  lua_pushboolean(L, 1);
+  return 1;
+}
+
+// Send a plain DM to the contact with this full public key (64 hex digits),
+// not stored in the chat. attempt (0 to 3) makes each retry its own packet.
+// Usage: _mesh_app_send(key, text, attempt)
+//   -> ACK id, MeshCore's timeout estimate (ms), "flood" | "direct"
+//   | nil, reason
+static int lua_mesh_app_send(lua_State *L) {
+  size_t key_len, text_len;
+  const char *hex = luaL_checklstring(L, 1, &key_len);
+  const char *text = luaL_checklstring(L, 2, &text_len);
+  int attempt = (int)luaL_optinteger(L, 3, 0);
+  uint8_t key[PUB_KEY_SIZE];
+  bool hex_ok = key_len == PUB_KEY_SIZE * 2;
+  for (size_t i = 0; hex_ok && i < key_len; i++) {
+    char c = hex[i];
+    hex_ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+  }
+  if (!hex_ok || !mesh::Utils::fromHex(key, PUB_KEY_SIZE, hex))
+    return push_nil_reason(L, "the key must be 64 hex digits");
+  if (text_len == 0 || text_len > MAX_TEXT_LEN)
+    return push_nil_reason(L, "the text must be 1 to 160 bytes");
+  if (attempt < 0 || attempt > 3)
+    return push_nil_reason(L, "the attempt must be 0 to 3");
+
+  bool found = false;
+  int rc = MSG_SEND_FAILED;
+  uint32_t ack = 0, timeout = 0;
+  MESH_LOCK();
+  if (the_mesh) {
+    ContactInfo *c = the_mesh->lookupContactByPubKey(key, PUB_KEY_SIZE);
+    found = c != NULL;
+    if (c) rc = the_mesh->sendAppDM(*c, text, (uint8_t)attempt, ack, timeout);
+  }
+  MESH_UNLOCK();
+  if (!found) return push_nil_reason(L, "contact not found");
+  if (rc == MSG_SEND_FAILED) return push_nil_reason(L, "send failed");
+
+  char id[9];
+  snprintf(id, sizeof(id), "%08lx", (unsigned long)ack);
+  lua_pushstring(L, id);
+  lua_pushinteger(L, (lua_Integer)timeout);
+  lua_pushstring(L, rc == MSG_SEND_SENT_FLOOD ? "flood" : "direct");
+  return 3;
+}
+
+// The app inbox's entries newer than after_id (0 = all it still holds; it
+// keeps the newest 32). `start` changes when the package is loaded anew: the
+// ids then begin again at 1 and the tags must be claimed again.
+// Usage: _mesh_app_inbox(after_id) -> { start = "8 hex", last = id, items = {
+//   { id, ts, kind = "msg", key, name, text, hops, direct, snr, rssi },
+//   { id, ts, kind = "ack", key, ack = "8 hex", rtt = ms }, ... } }
+static int lua_mesh_app_inbox(lua_State *L) {
+  uint32_t after = (uint32_t)luaL_optinteger(L, 1, 0);
+  uint32_t start = 0, last = 0;
+  MESH_LOCK();
+  if (the_mesh) {
+    start = the_mesh->appStartId();
+    last  = the_mesh->appInboxLast();
+  }
+  MESH_UNLOCK();
+
+  char hex[PUB_KEY_SIZE * 2 + 1];
+  lua_createtable(L, 0, 3);
+  snprintf(hex, sizeof(hex), "%08lx", (unsigned long)start);
+  lua_pushstring(L, hex);
+  lua_setfield(L, -2, "start");
+  lua_pushinteger(L, (lua_Integer)last);
+  lua_setfield(L, -2, "last");
+  lua_newtable(L);
+
+  uint32_t first = last > (uint32_t)PunkMesh::APP_INBOX_SIZE
+                     ? last - PunkMesh::APP_INBOX_SIZE + 1 : 1;
+  int n = 0;
+  for (uint32_t id = after >= first ? after + 1 : first; id <= last; id++) {
+    PunkMesh::AppInboxEntry e;
+    MESH_LOCK();
+    bool got = the_mesh && the_mesh->appInboxGet(id, e);
+    MESH_UNLOCK();
+    if (!got) continue;   // replaced by a newer entry since `last` was read
+
+    lua_createtable(L, 0, 10);
+    lua_pushinteger(L, (lua_Integer)e.id);
+    lua_setfield(L, -2, "id");
+    lua_pushinteger(L, (lua_Integer)e.ts);
+    lua_setfield(L, -2, "ts");
+    mesh::Utils::toHex(hex, e.key, PUB_KEY_SIZE);
+    lua_pushstring(L, hex);
+    lua_setfield(L, -2, "key");
+    lua_pushstring(L, e.is_ack ? "ack" : "msg");
+    lua_setfield(L, -2, "kind");
+    if (e.is_ack) {
+      snprintf(hex, sizeof(hex), "%08lx", (unsigned long)e.ack);
+      lua_pushstring(L, hex);
+      lua_setfield(L, -2, "ack");
+      lua_pushinteger(L, (lua_Integer)e.rtt_ms);
+      lua_setfield(L, -2, "rtt");
+    } else {
+      lua_pushstring(L, e.name);
+      lua_setfield(L, -2, "name");
+      lua_pushstring(L, e.text);
+      lua_setfield(L, -2, "text");
+      lua_pushinteger(L, e.hops);
+      lua_setfield(L, -2, "hops");
+      lua_pushboolean(L, e.direct);
+      lua_setfield(L, -2, "direct");
+      lua_pushnumber(L, e.snr_q4 / 4.0f);
+      lua_setfield(L, -2, "snr");
+      lua_pushinteger(L, e.rssi);
+      lua_setfield(L, -2, "rssi");
+    }
+    lua_rawseti(L, -2, ++n);
+  }
+  lua_setfield(L, -2, "items");
+  return 1;
+}
+
+// The numbers the phone app's statistics command gets from this node, plus
+// activity counts since the package started (punkmesh.h).
+// Usage: _mesh_stats() -> { rx, tx, rx_flood, rx_direct, tx_flood, tx_direct,
+//   rx_air, tx_air (seconds), noise (dBm), uptime (seconds),
+//   msgs, adverts, acks }
+static int lua_mesh_stats(lua_State *L) {
+  uint32_t rxf = 0, rxd = 0, txf = 0, txd = 0, rx_air = 0, tx_air = 0;
+  uint32_t msgs = 0, adverts = 0, acks = 0;
+  int noise = 0;
+  MESH_LOCK();
+  if (the_mesh) {
+    rxf = the_mesh->getNumRecvFlood();
+    rxd = the_mesh->getNumRecvDirect();
+    txf = the_mesh->getNumSentFlood();
+    txd = the_mesh->getNumSentDirect();
+    rx_air = the_mesh->getReceiveAirTime() / 1000;
+    tx_air = the_mesh->getTotalAirTime() / 1000;
+    noise = the_mesh->getRadioNoiseFloor();
+    msgs = the_mesh->_stat_msgs_rx;
+    adverts = the_mesh->_stat_adverts_rx;
+    acks = the_mesh->_stat_acks_rx;
+  }
+  MESH_UNLOCK();
+  lua_createtable(L, 0, 13);
+  const struct { const char *name; lua_Integer v; } rows[] = {
+    { "rx", (lua_Integer)(rxf + rxd) }, { "tx", (lua_Integer)(txf + txd) },
+    { "rx_flood", (lua_Integer)rxf },   { "rx_direct", (lua_Integer)rxd },
+    { "tx_flood", (lua_Integer)txf },   { "tx_direct", (lua_Integer)txd },
+    { "rx_air", (lua_Integer)rx_air },  { "tx_air", (lua_Integer)tx_air },
+    { "noise", noise },                 { "uptime", (lua_Integer)(millis() / 1000) },
+    { "msgs", (lua_Integer)msgs },      { "adverts", (lua_Integer)adverts },
+    { "acks", (lua_Integer)acks },
+  };
+  for (const auto &r : rows) {
+    lua_pushinteger(L, r.v);
+    lua_setfield(L, -2, r.name);
+  }
+  return 1;
+}
+
 // Registration + drain (same TU: the bodies above are file-static).
 #include "mclua_reg.inc"

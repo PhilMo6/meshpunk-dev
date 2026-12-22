@@ -37,6 +37,10 @@ void mc_lua_register(lua_State* L) {
   lua_register(L, "_mesh_logout", lua_mesh_logout);
   lua_register(L, "_mesh_is_connected", lua_mesh_is_connected);
   lua_register(L, "_mesh_send_command", lua_mesh_send_command);
+  lua_register(L, "_mesh_app_tag", lua_mesh_app_tag);
+  lua_register(L, "_mesh_app_send", lua_mesh_app_send);
+  lua_register(L, "_mesh_app_inbox", lua_mesh_app_inbox);
+  lua_register(L, "_mesh_stats", lua_mesh_stats);
   lua_register(L, "_mesh_send_request", lua_mesh_send_request);
   lua_register(L, "_mesh_get_rx_info", lua_mesh_get_rx_info);
   lua_register(L, "_mesh_pkt_capture", lua_mesh_pkt_capture);

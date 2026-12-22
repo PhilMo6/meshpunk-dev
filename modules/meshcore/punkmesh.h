@@ -503,6 +503,47 @@ public:
                                         uint32_t& expected_ack);
   void sendDirectTracked(const ContactInfo& recipient, mesh::Packet* pkt);
 
+  // ── App messages ─────────────────────────────────────────────────
+  // Direct messages between apps. A received plain DM whose text starts with
+  // a tag an app has claimed goes to the app inbox: not to the chat store,
+  // the unread count, the notification or the phone. MeshCore acknowledges
+  // it as it does any DM. sendAppDM sends a plain DM that is not stored, not
+  // put on the retry ladder and not repeated-until-heard; when its ACK comes
+  // back, that goes to the inbox too. Tags and inbox last until the package
+  // is unloaded. Called with the mesh lock held.
+  static const int APP_TAG_COUNT  = 8;
+  static const int APP_TAG_SIZE   = 16;   // terminator included
+  static const int APP_INBOX_SIZE = 32;   // the oldest entry goes first
+  static const int APP_ACK_COUNT  = 8;    // app sends waiting for an ACK
+  struct AppInboxEntry {
+    uint32_t id;          // counts up from 1; 0 = empty
+    uint32_t ts;          // our clock at receipt
+    uint32_t ack;         // ACK entry: the id sendAppDM gave for the send
+    uint32_t rtt_ms;      // ACK entry: from the send to its ACK
+    int16_t  snr_q4;      // SNR * 4
+    int16_t  rssi;
+    uint8_t  is_ack;
+    uint8_t  hops;
+    uint8_t  direct;
+    uint8_t  key[PUB_KEY_SIZE];       // sender, or the ACK's sender
+    char     name[32];                // the contact's name; empty for an ACK
+    char     text[MAX_TEXT_LEN + 1];  // empty for an ACK
+  };
+  bool     appTagSet(const char* tag, bool on, const char** why);
+  int      sendAppDM(const ContactInfo& recipient, const char* text, uint8_t attempt,
+                     uint32_t& ack, uint32_t& est_timeout);
+  uint32_t appStartId() const { return _app_start_id; }   // random per package start
+  uint32_t appInboxLast() const { return _app_inbox_next - 1; }
+  bool     appInboxGet(uint32_t id, AppInboxEntry& out) const;
+
+  // ── Activity counts ──────────────────────────────────────────────
+  // Since the package started: text messages received (DM, channel, room;
+  // app messages not counted), adverts heard, ACKs of this node's sends.
+  // Packets sent and received are Dispatcher's own counters.
+  uint32_t _stat_msgs_rx    = 0;
+  uint32_t _stat_adverts_rx = 0;
+  uint32_t _stat_acks_rx    = 0;
+
   // ── Keep-alive session watch ─────────────────────────────────────
   // Servers we (or the phone) logged into with a keep-alive interval.
   // checkConnections() silently frees an expired slot; this watch turns that
@@ -628,6 +669,22 @@ public:
   bool _ble_send_unscoped = false;
 
 protected:
+  // App messages (see the public section).
+  struct AppAck {
+    uint32_t ack;
+    uint32_t sent_ms;
+    uint8_t  key[PUB_KEY_SIZE];   // the contact the send went to
+    bool     waiting;
+  };
+  char          _app_tags[APP_TAG_COUNT][APP_TAG_SIZE] = {};
+  AppInboxEntry _app_inbox[APP_INBOX_SIZE] = {};
+  uint32_t      _app_inbox_next = 1;   // the id the next entry gets
+  uint32_t      _app_start_id   = 0;
+  AppAck        _app_acks[APP_ACK_COUNT] = {};
+  uint8_t       _app_ack_next   = 0;   // the slot the next app send takes
+  bool           appTagMatch(const char* text) const;
+  AppInboxEntry& appInboxAdd();        // the next entry, with its id and time set
+
   void sendFloodScoped(const ContactInfo& recipient, mesh::Packet* pkt, uint32_t delay_millis=0) override;
   void sendFloodScoped(const mesh::GroupChannel& channel, mesh::Packet* pkt, uint32_t delay_millis=0) override;
   // Flood through a transport scope (region key) when one applies, else an

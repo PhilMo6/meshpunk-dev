@@ -2158,6 +2158,8 @@ bool PunkMesh::allowPacketForward(const mesh::Packet *packet)
 
 void PunkMesh::onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path_len, const uint8_t *path)
 {
+    _stat_adverts_rx++;
+
     // The base notifies us about excluded ("do not add") types too, with a temp
     // contact it didn't add. Ignore those completely so they don't pollute path
     // history or the UI contact list.
@@ -2294,6 +2296,25 @@ ContactInfo* PunkMesh::processAck(const uint8_t *data)
     }
 #endif
 
+    // An app send's ACK (sendAppDM) goes to the app inbox. Each app send has
+    // its own slot, so it never touches the chat's tracked send below.
+    uint32_t app_ack;
+    memcpy(&app_ack, data, 4);
+    for (int i = 0; i < APP_ACK_COUNT; i++) {
+        AppAck& a = _app_acks[i];
+        if (!a.waiting || a.ack != app_ack) continue;
+        a.waiting = false;
+        AppInboxEntry& e = appInboxAdd();
+        e.is_ack = 1;
+        e.ack    = app_ack;
+        e.rtt_ms = _ms->getMillis() - a.sent_ms;
+        memcpy(e.key, a.key, PUB_KEY_SIZE);
+        _stat_acks_rx++;
+        SLog.printf("[MESH RX] ACK for app message %08lx (%lu ms)\n",
+                    (unsigned long)app_ack, (unsigned long)e.rtt_ms);
+        return lookupContactByPubKey(a.key, PUB_KEY_SIZE);
+    }
+
     // Match the tracked send: with the retry ladder active, an ack for ANY
     // attempt counts — repeat-until-heard (level 1) can deliver an older
     // attempt long after the ladder (level 2) moved on, and that late
@@ -2310,6 +2331,7 @@ ContactInfo* PunkMesh::processAck(const uint8_t *data)
 
     if (matched)
     {
+        _stat_acks_rx++;
         uint32_t rtt = _ms->getMillis() - last_msg_sent;
         uint32_t ui_ack = expected_ack_crc;
         SLog.printf("   Got ACK! (round trip: %d millis)\n", rtt);
@@ -2356,6 +2378,23 @@ void PunkMesh::onMessageRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_
     }
 
     markConnectionActive(from);   // in case this is a logged-in server talking to us
+
+    // An app message: into the app inbox only (punkmesh.h). The path it came
+    // by is recorded as for any DM.
+    if (appTagMatch(text)) {
+        AppInboxEntry& e = appInboxAdd();
+        e.snr_q4 = (int16_t)(last_rx_snr * 4);
+        e.rssi   = (int16_t)last_rx_rssi;
+        e.hops   = pkt->getPathHashCount();
+        e.direct = pkt->isRouteDirect();
+        memcpy(e.key, from.id.pub_key, PUB_KEY_SIZE);
+        strncpy(e.name, from.name, sizeof(e.name) - 1);
+        strncpy(e.text, text, sizeof(e.text) - 1);
+        recordPath(from.id.pub_key, pkt->path_len, pkt->path,
+                   last_rx_snr, last_rx_rssi, PATH_SRC_MSG_RX, pkt->isRouteDirect());
+        return;
+    }
+    _stat_msgs_rx++;
 
     // Normalize UTF-8 smart quotes to ASCII so they render from montserrat
     // instead of tofu. Do it once, before both persistence and Lua dispatch.
@@ -2521,6 +2560,7 @@ void PunkMesh::onSignedMessageRecv(const ContactInfo &from, mesh::Packet *pkt, u
     SLog.printf("[MESH RX] Text: \"%s\"\n", text);
 
     markConnectionActive(from);
+    _stat_msgs_rx++;
     // BaseChatMesh already advanced from.sync_since before calling us —
     // schedule the cursor's lazy persist regardless of what we do below.
     markRoomSyncDirty();
@@ -2618,6 +2658,7 @@ void PunkMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Pac
     SLog.printf("[MESH RX] Raw text: \"%s\"\n", text);
     SLog.printf("[MESH RX] Route: %s, hops: %d, timestamp: %u\n",
         pkt->isRouteDirect() ? "DIRECT" : "FLOOD", pkt->getPathHashCount(), timestamp);
+    _stat_msgs_rx++;
 
     // Parse "sender: message" format used by group messages
     const char *colon = strstr(text, ": ");
@@ -3414,6 +3455,94 @@ int PunkMesh::sendCommandTracked(const ContactInfo& recipient, uint32_t timestam
     return MSG_SEND_SENT_DIRECT;
 }
 
+// ── App messages (punkmesh.h) ─────────────────────────────────────
+
+bool PunkMesh::appTagSet(const char* tag, bool on, const char** why)
+{
+    size_t len = strlen(tag);
+    if (len == 0 || len >= (size_t)APP_TAG_SIZE) {
+        *why = "a tag is 1 to 15 characters";
+        return false;
+    }
+    int empty = -1;
+    for (int i = 0; i < APP_TAG_COUNT; i++) {
+        if (strcmp(_app_tags[i], tag) == 0) {
+            if (!on) _app_tags[i][0] = '\0';
+            return true;
+        }
+        if (empty < 0 && _app_tags[i][0] == '\0') empty = i;
+    }
+    if (!on) return true;
+    if (empty < 0) {
+        *why = "every app tag is taken";
+        return false;
+    }
+    strcpy(_app_tags[empty], tag);
+    SLog.printf("[MESH] app tag \"%s\" claimed\n", tag);
+    return true;
+}
+
+bool PunkMesh::appTagMatch(const char* text) const
+{
+    for (int i = 0; i < APP_TAG_COUNT; i++) {
+        size_t len = strlen(_app_tags[i]);
+        if (len > 0 && strncmp(text, _app_tags[i], len) == 0) return true;
+    }
+    return false;
+}
+
+PunkMesh::AppInboxEntry& PunkMesh::appInboxAdd()
+{
+    AppInboxEntry& e = _app_inbox[(_app_inbox_next - 1) % APP_INBOX_SIZE];
+    memset(&e, 0, sizeof(e));
+    e.id = _app_inbox_next++;
+    e.ts = getRTCClock()->getCurrentTime();
+    return e;
+}
+
+bool PunkMesh::appInboxGet(uint32_t id, AppInboxEntry& out) const
+{
+    if (id == 0 || id >= _app_inbox_next) return false;
+    const AppInboxEntry& e = _app_inbox[(id - 1) % APP_INBOX_SIZE];
+    if (e.id != id) return false;   // overwritten by a newer entry
+    out = e;
+    return true;
+}
+
+// The same packet BaseChatMesh::sendMessage builds, without the chat's
+// storage, retry ladder and repeat-until-heard. Each attempt (0 to 3) is a
+// different packet with a different ACK id.
+int PunkMesh::sendAppDM(const ContactInfo& recipient, const char* text, uint8_t attempt,
+                        uint32_t& ack, uint32_t& est_timeout)
+{
+    uint32_t timestamp = getRTCClock()->getCurrentTime();
+    mesh::Packet* pkt = composeTrackedMsgPacket(recipient, timestamp, attempt, text, ack);
+    if (pkt == NULL) return MSG_SEND_FAILED;
+
+    uint32_t t = _radio->getEstAirtimeFor(pkt->getRawLength());
+    int rc;
+    if (recipient.out_path_len == OUT_PATH_UNKNOWN) {
+        sendFloodWithScope(pkt, 0);
+        est_timeout = calcFloodTimeoutMillisFor(t);
+        rc = MSG_SEND_SENT_FLOOD;
+    } else {
+        sendDirect(pkt, recipient.out_path, recipient.out_path_len);
+        est_timeout = calcDirectTimeoutMillisFor(t, recipient.out_path_len);
+        rc = MSG_SEND_SENT_DIRECT;
+    }
+
+    AppAck& a = _app_acks[_app_ack_next];
+    _app_ack_next = (_app_ack_next + 1) % APP_ACK_COUNT;
+    a.ack     = ack;
+    a.sent_ms = _ms->getMillis();
+    memcpy(a.key, recipient.id.pub_key, PUB_KEY_SIZE);
+    a.waiting = true;
+    SLog.printf("[MESH TX] app message to %s (%s, attempt %u, ack %08lx)\n",
+                recipient.name, rc == MSG_SEND_SENT_FLOOD ? "flood" : "direct",
+                attempt, (unsigned long)ack);
+    return rc;
+}
+
 // ── Message repeat ───────────────────────────────────────────────
 
 void PunkMesh::registerPendingRepeat(const uint8_t* hash, uint8_t header,
@@ -3571,6 +3700,9 @@ uint8_t PunkMesh::getCodingRatePref() const { return _prefs.coding_rate; }
 void PunkMesh::begin()
 {
     BaseChatMesh::begin();
+
+    // Tells an app reading the inbox that it is a new one (ids restart).
+    getRNG()->random((uint8_t*)&_app_start_id, sizeof(_app_start_id));
 
     // Try to load saved identity from storage (SD or LittleFS)
     String idPath = storagePath(_storage_prefix, "/identity");
