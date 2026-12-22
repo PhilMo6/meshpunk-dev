@@ -42,6 +42,8 @@ void gps_dev_update_baud(uint32_t baud) {
 
 Stream& gps_dev_stream(void) { return GPSSerial; }
 
+void gps_dev_discard_input(void) { GPSSerial.flush(false); }
+
 void gps_dev_chip_init(void) {}
 
 void gps_dev_power_down(void) { tdp4_exp_set(TDP4_IO_GPS_WAKE, false); }

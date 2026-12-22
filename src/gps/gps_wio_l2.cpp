@@ -36,6 +36,8 @@ void gps_dev_update_baud(uint32_t baud) {
 
 Stream& gps_dev_stream(void) { return GPSSerial; }
 
+void gps_dev_discard_input(void) { GPSSerial.flush(false); }
+
 void gps_dev_chip_init(void) {
   // Factory defaults at bring-up; PCAS tuning can go here later.
 }

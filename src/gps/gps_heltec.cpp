@@ -33,6 +33,8 @@ void gps_dev_update_baud(uint32_t baud) {
 
 Stream& gps_dev_stream(void) { return GPSSerial; }
 
+void gps_dev_discard_input(void) { GPSSerial.flush(false); }
+
 void gps_dev_chip_init(void) {
   // Nothing to drive at bring-up: power/wake rails default ON via hardware
   // pull-ups (GPIO40/42 — never drive 40 low here, it would also cut the

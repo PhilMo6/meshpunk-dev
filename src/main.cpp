@@ -751,7 +751,9 @@ static void gps_start_probe_at_current_baud() {
     gps_dev_chip_init();
     gps_serial_active = true;
   }
-  gps_dev_stream().flush();
+  // Every sync cycle and every probe step starts here: the parser must see
+  // only bytes received from now on, at this rate.
+  gps_dev_discard_input();
   gps_baud_probe_start_ms = millis();
   gps_baud_probe_chars_start = gps_tinygps.charsProcessed();
   SLog.printf("[GPS] probing baud=%u (candidate %u/%u)\n",

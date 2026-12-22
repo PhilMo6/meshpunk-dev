@@ -20,6 +20,13 @@ void gps_dev_update_baud(uint32_t baud);
 // wake-up bytes.
 Stream& gps_dev_stream(void);
 
+// Wait for pending output to leave, then drop every received byte not yet
+// read. The receive buffer keeps its OLDEST bytes once full, so after any
+// stretch without reads (between sync cycles, between begin() and the first
+// read) it holds sentences as old as that stretch, and after a baud change
+// it holds bytes framed at the previous rate.
+void gps_dev_discard_input(void);
+
 // Send whatever configuration commands this chip needs after begin().
 // T-Deck: currently empty — the receiver is a u-blox MIA-M10Q whose command
 // language is UBX (text dialects are silently discarded foreign framing);
