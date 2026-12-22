@@ -93,6 +93,18 @@ typedef struct {
  */
 typedef void (*usb_host_client_event_cb_t)(const usb_host_client_event_msg_t *event_msg, void *arg);
 
+/**
+ * @brief MESHPUNK: Report callback
+ *
+ * - Called with one line of text (at most 95 characters) when an enumeration starts, when an enumeration attempt
+ *   fails, when an enumeration ends without a device (a refusal by the enumeration filter excepted), for a root port
+ *   disconnection, port error or overcurrent, for a root port reset that fails, for a device the root port or a hub
+ *   does not add, for a hub port's errors, and for a hub released or stopped for an error
+ * - Run from the task that calls usb_host_lib_handle_events() or usb_host_device_free_all(), inside the library's
+ *   processing: the callback must not call the library
+ */
+typedef void (*usb_host_report_cb_t)(const char *line, void *arg);
+
 // -------------------- Configurations ---------------------
 
 /**
@@ -128,6 +140,8 @@ typedef struct {
                                        - On Full-Speed only targets, the default is the Full-Speed peripheral.
                                        - Example: peripheral_map = BIT1; installs USB host on peripheral 1.
                                        - The mapping of bits to specific peripherals is defined in the USB_DWC_LL_GET_HW() macro. */
+    usb_host_report_cb_t report_cb;     /**< MESHPUNK: report callback (see usb_host_report_cb_t). NULL: no reports */
+    void *report_cb_arg;                /**< MESHPUNK: report callback argument */
 } usb_host_config_t;
 
 /**
@@ -243,6 +257,25 @@ esp_err_t usb_host_lib_info(usb_host_lib_info_t *info_ret);
  */
 esp_err_t usb_host_lib_set_root_port_power(bool enable);
 
+/**
+ * @brief MESHPUNK: Get the host controller's channel counts
+ *
+ * Every pipe holds one host channel: a device's default pipe from its enumeration to its removal, and each endpoint of
+ * a claimed interface from the claim to the release. A pipe that finds no free channel is refused
+ * (ESP_ERR_NOT_SUPPORTED).
+ *
+ * @note This function should only be called from the task that installs and uninstalls the USB Host Library
+ *
+ * @param[out] total Channels the controller has
+ * @param[out] in_use Channels allocated now
+ *
+ * @return
+ *    - ESP_OK: Counts obtained
+ *    - ESP_ERR_INVALID_STATE: USB Host Library is not installed
+ *    - ESP_ERR_INVALID_ARG: Invalid argument
+ */
+esp_err_t usb_host_lib_channels(int *total, int *in_use);
+
 // ------------------------------------------------ Client Functions ---------------------------------------------------
 
 /**
@@ -344,6 +377,25 @@ esp_err_t usb_host_device_open(usb_host_client_handle_t client_hdl, uint8_t dev_
  *    - ESP_ERR_INVALID_STATE: The client has not released all interfaces from the device
  */
 esp_err_t usb_host_device_close(usb_host_client_handle_t client_hdl, usb_device_handle_t dev_hdl);
+
+/**
+ * @brief MESHPUNK: Cancel the control transfers in flight on a device the client has opened
+ *
+ * ESP-IDF 5.5.6 gives a client no way to end a control transfer that the device never finishes (the controller
+ * repeats a NAKed stage), and usb_host_device_close() asserts on a device with one in flight. This flushes the
+ * device's default endpoint: every control transfer in flight on it returns through its callback with
+ * USB_TRANSFER_STATUS_CANCELED, when the library's events are next handled, and the endpoint takes transfers again.
+ *
+ * @note Callable from any task. The transfers are not canceled yet when it returns.
+ * @param[in] client_hdl Client handle
+ * @param[in] dev_hdl Device handle
+ *
+ * @return
+ *    - ESP_OK: Cancellation scheduled, or no control transfer is in flight
+ *    - ESP_ERR_INVALID_ARG: Invalid argument
+ *    - ESP_ERR_NOT_FOUND: The client never opened the device
+ */
+esp_err_t usb_host_device_cancel_control(usb_host_client_handle_t client_hdl, usb_device_handle_t dev_hdl);
 
 /**
  * @brief Indicate that all devices can be freed when possible
@@ -500,6 +552,30 @@ esp_err_t usb_host_free_config_desc(const usb_config_desc_t *config_desc);
  *    - ESP_ERR_NO_MEM: Insufficient memory
  */
 esp_err_t usb_host_interface_claim(usb_host_client_handle_t client_hdl, usb_device_handle_t dev_hdl, uint8_t bInterfaceNumber, uint8_t bAlternateSetting);
+
+/**
+ * @brief MESHPUNK: Function for a client to claim a device's interface with only the listed endpoints allocated
+ *
+ * As usb_host_interface_claim(), but an endpoint of the alternate setting that is not listed is not allocated: it
+ * holds no host channel, and a transfer submitted to it is refused (ESP_ERR_NOT_FOUND).
+ * usb_host_interface_release() releases the interface.
+ *
+ * @note This function can block
+ * @param[in] client_hdl Client handle
+ * @param[in] dev_hdl Device handle
+ * @param[in] bInterfaceNumber Interface number
+ * @param[in] bAlternateSetting Interface alternate setting number
+ * @param[in] ep_addrs Addresses (bEndpointAddress) of the endpoints to allocate, each listed once
+ * @param[in] num_eps Number of addresses in ep_addrs
+ *
+ * @return
+ *    - ESP_OK: Interface claimed successfully
+ *    - ESP_ERR_INVALID_ARG: Invalid argument
+ *    - ESP_ERR_INVALID_STATE: USB Host is not a correct state to claim an interface
+ *    - ESP_ERR_NOT_FOUND: Interface not found, or a listed address is not an endpoint of the alternate setting
+ *    - ESP_ERR_NO_MEM: Insufficient memory
+ */
+esp_err_t usb_host_interface_claim_endpoints(usb_host_client_handle_t client_hdl, usb_device_handle_t dev_hdl, uint8_t bInterfaceNumber, uint8_t bAlternateSetting, const uint8_t *ep_addrs, int num_eps);
 
 /**
  * @brief Function for a client to release a previously claimed interface

@@ -37,6 +37,7 @@
 #include <Arduino.h>
 #include <usb/usb_host.h>
 #include <esp_heap_caps.h>
+#include <esp_system.h>               // esp_system_abort: a host stop that cannot finish
 #if CONFIG_IDF_TARGET_ESP32S3
 #include <soc/rtc_cntl_struct.h>    // the S3's PHY select (restore_serial_jtag_phy)
 #include <soc/usb_serial_jtag_struct.h>
@@ -675,15 +676,52 @@ void restore_serial_jtag_phy() {
 // usbcore_ctrl_req's transfer has completed (usb_task). A transfer the
 // request gave up on carries itself as its context and is freed here: the
 // host library holds a submitted transfer until its completion, and
-// usb_host_transfer_free does not test for that. The completion comes when
-// the device answers or is unplugged; the library has no call that cancels
-// a control transfer, and closing the device before then (host stop, a host
-// reinstall) stops at the library's own assert on control transfers in
-// flight (usbh_dev_close).
+// usb_host_transfer_free does not test for that. A transfer given up on is
+// canceled where it is given up (ctrl_given_up), so its completion comes at
+// the library's next processing, not when the device answers or is unplugged.
 static volatile bool s_ctrl_done = false;
+
+// Control transfers given up on and not yet returned by the host library.
+// usb_host_device_close asserts on a device with a control transfer in
+// flight (usbh_dev_close), so device_release waits for them
+// (ctrl_orphans_drain).
+static portMUX_TYPE s_orphan_lock = portMUX_INITIALIZER_UNLOCKED;
+static int s_ctrl_orphans = 0;
+static void ctrl_orphans_add(int n) {
+    portENTER_CRITICAL(&s_orphan_lock);
+    s_ctrl_orphans += n;
+    portEXIT_CRITICAL(&s_orphan_lock);
+}
+
+// A control transfer nobody waits for any more (its context is already the
+// transfer itself): counted, and canceled in the host library
+// (usb_host_device_cancel_control: the device's default endpoint is flushed),
+// which returns it through its callback. Any task.
+static void ctrl_given_up(usb_device_handle_t dev) {
+    ctrl_orphans_add(1);
+    usb_host_device_cancel_control(s_client, dev);
+}
+
+// Before a device is closed (usb_task): the transfers given up on come back.
+// Each was canceled where it was given up; the library returns them as it
+// processes, which the passes here let it do, for up to 1 s. One that stays
+// out on this device ends in the library's assert at the close.
+static void ctrl_orphans_drain(usb_device_handle_t dev) {
+    if (s_ctrl_orphans <= 0) return;
+    usb_host_device_cancel_control(s_client, dev);
+    for (int i = 0; i < 100 && s_ctrl_orphans > 0; i++) {
+        uint32_t f = 0;
+        usb_host_lib_handle_events(0, &f);
+        usb_host_client_handle_events(s_client, pdMS_TO_TICKS(10));
+    }
+    if (s_ctrl_orphans > 0)
+        ulog("USB: %d control transfer(s) not returned after their cancel", s_ctrl_orphans);
+}
+
 static void ctrl_cb(usb_transfer_t* t) {
     if (t->context) {
         usb_host_transfer_free(t);
+        ctrl_orphans_add(-1);
         return;
     }
     s_ctrl_done = true;
@@ -774,6 +812,7 @@ bool usbcore_ctrl_req(uint8_t bmReqType, uint8_t bReq, uint16_t wValue,
     }
     if (!s_ctrl_done) {
         t->context = t;                 // still with the host library: ctrl_cb frees it
+        ctrl_given_up(t->device_handle);
         ulog("ctrl %02X/%u: no answer in 1 s, given up", bmReqType, bReq);
         return false;
     }
@@ -1131,6 +1170,7 @@ static void ctrlx_cb(usb_transfer_t* t) {
     portEXIT_CRITICAL(&s_ctrlx_lock);
     if (given_up) {
         usb_host_transfer_free(t);
+        ctrl_orphans_add(-1);
         return;
     }
     xSemaphoreGive(s_ctrlx_sem);
@@ -1173,6 +1213,7 @@ static bool core_control_dev(usb_device_handle_t dev, uint8_t bmReqType, uint8_t
                          xfer_status_name(t->status));
                 usb_host_transfer_free(t);
             } else {
+                ctrl_given_up(dev);
                 ulog("ctrl %02X/%u: no answer in 5 s, given up", bmReqType, bReq);
             }
         } else {
@@ -2632,6 +2673,16 @@ static void port_off(uint8_t addr) {
 
 // ── Host task ────────────────────────────────────────────────────────────────
 
+// The host library's report lines (usb_host_config_t.report_cb): each
+// enumeration's start, its failed attempts and an end without a device; the
+// board port's disconnections, port errors and failed resets; the devices a
+// port does not add; a hub port's errors; a hub released or stopped for an
+// error. Called in usb_task, inside the library's processing.
+static void lib_report(const char* line, void* arg) {
+    (void)arg;
+    ulog("%s", line);
+}
+
 // Installs the host library (the S3: with the split s_split names) and
 // registers this core's client. Runs in usb_task: esp_intr_alloc binds the
 // host interrupt to the calling core, core 1.
@@ -2639,6 +2690,7 @@ static esp_err_t host_install(void) {
     usb_host_config_t host_cfg = {};
     host_cfg.skip_phy_setup = false;
     host_cfg.intr_flags     = 0;
+    host_cfg.report_cb      = lib_report;
 #if CONFIG_IDF_TARGET_ESP32S3
     host_cfg.fifo_settings_custom.rx_fifo_lines = fifo_rx_lines(s_split);
     if (s_split == SPLIT_CAMERA) {
@@ -2704,37 +2756,98 @@ static void device_release(UsbDev* ud, bool present) {
         s_drv[i].dev    = -1;
     }
     dyn_unload_unprobed();              // stopped above; pool space returns here
-    if (ud->dev) usb_host_device_close(s_client, ud->dev);
+    if (ud->dev) {
+        ctrl_orphans_drain(ud->dev);
+        usb_host_device_close(s_client, ud->dev);
+    }
     memset(ud, 0, sizeof(*ud));
     s_wait_logged = false;
 }
 
+// A step of host_release that did not finish within its bound: the line goes
+// to the USB log, the step and its error to the crash record (abort).
+[[noreturn]] static void host_release_fault(const char* step, esp_err_t err) {
+    char msg[96];
+    snprintf(msg, sizeof(msg), "USB host stop: %s: %s", step, esp_err_to_name(err));
+    ulog("%s", msg);
+    esp_system_abort(msg);
+}
+
+#define HOST_RELEASE_DEREG_PASSES 100   // client deregistration tries, 10 ms apart
+#define HOST_RELEASE_FREE_MS      2000  // wait for ALL_FREE after a free-all
+#define HOST_RELEASE_ROUNDS       5     // free-all rounds (a device or an event came during the last one)
+
 // Every device released, the client gone and the host library uninstalled,
-// in the order usb_host.h requires.
-static esp_err_t host_release(void) {
+// in the order usb_host.h requires: the client deregistered, every device
+// freed (usb_host_device_free_all(), which also ends an enumeration in
+// progress, then ALL_FREE), then the uninstall. A device that attaches or
+// leaves meanwhile makes the uninstall refuse (a device object or a pending
+// event): the devices are freed again. A step that does not finish within its
+// bound ends in host_release_fault.
+static void host_release(void) {
     for (int k = 0; k < USB_MAX_DEVICES; k++)
         if (s_devs[k].dev) device_release(&s_devs[k], true);
     dyn_unload_all();
     s_new_count = 0;
-    usb_host_client_deregister(s_client);
-    s_client = NULL;
-    usb_host_device_free_all();
-    for (int i = 0; i < 40; i++) {
+
+    // The client's remaining events (completions, endpoint events) are handled
+    // before it deregisters; deregistration refuses while it has any.
+    esp_err_t err = ESP_FAIL;
+    for (int i = 0; i < HOST_RELEASE_DEREG_PASSES; i++) {
         uint32_t f = 0;
-        usb_host_lib_handle_events(pdMS_TO_TICKS(50), &f);
-        if (f & USB_HOST_LIB_EVENT_FLAGS_ALL_FREE) break;
+        usb_host_lib_handle_events(0, &f);
+        usb_host_client_handle_events(s_client, 0);
+        err = usb_host_client_deregister(s_client);
+        if (err == ESP_OK) break;
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
-    const esp_err_t err = usb_host_uninstall();
+    if (err != ESP_OK) host_release_fault("client deregistration", err);
+    s_client = NULL;
+    s_new_count = 0;                    // a NEW_DEV handled in the loop above names no device of the next session
+
+    const char* refused = "";           // why the last round did not end in the uninstall
+    for (int round = 0;; round++) {
+        if (round >= HOST_RELEASE_ROUNDS) host_release_fault(refused, err);
+        err = usb_host_device_free_all();
+        if (err == ESP_ERR_NOT_FINISHED) {
+            bool all_free = false;
+            const TickType_t t0 = xTaskGetTickCount();
+            while (!all_free && xTaskGetTickCount() - t0 < pdMS_TO_TICKS(HOST_RELEASE_FREE_MS)) {
+                uint32_t f = 0;
+                usb_host_lib_handle_events(pdMS_TO_TICKS(50), &f);
+                all_free = (f & USB_HOST_LIB_EVENT_FLAGS_ALL_FREE) != 0;
+            }
+            if (!all_free) host_release_fault("devices not freed", ESP_ERR_TIMEOUT);
+        } else if (err != ESP_OK) {
+            host_release_fault("free all", err);
+        }
+        // The library's pending events and flags (NO_CLIENTS from the
+        // deregistration) are handled before the uninstall checks them.
+        uint32_t f = 0;
+        usb_host_lib_handle_events(0, &f);
+        // Device objects come only from the library's processing in this
+        // task, so none can appear between this count and the uninstall.
+        usb_host_lib_info_t info;
+        err = usb_host_lib_info(&info);
+        if (err != ESP_OK) host_release_fault("library info", err);
+        if (info.num_devices > 0) {
+            err = ESP_ERR_INVALID_STATE;    // a device attached after this round's free-all
+            refused = "devices still attached after the free-all rounds";
+            continue;
+        }
+        err = usb_host_uninstall();
+        if (err == ESP_OK) break;
+        if (err != ESP_ERR_INVALID_STATE) host_release_fault("uninstall", err);
+        refused = "uninstall still refused after the free-all rounds";
+    }
     s_installed = false;
-    return err;
 }
 
 #if CONFIG_IDF_TARGET_ESP32S3
 // The host library installed again with the split `sp`: the attached devices
 // enumerate again under it. A failed install ends host mode.
 static void host_reinstall(FifoSplit sp) {
-    const esp_err_t uerr = host_release();
-    if (uerr != ESP_OK) ulog("FIFO change: uninstall: %s", esp_err_to_name(uerr));
+    host_release();
     s_split = sp;
     if (host_install() != ESP_OK) {
         ulog("FIFO change: host did not come back, host mode stops");
@@ -2748,8 +2861,7 @@ static void host_reinstall(FifoSplit sp) {
 // the attached devices enumerate again under it. A failed install ends host
 // mode.
 static void host_reinstall_fs(bool on) {
-    const esp_err_t uerr = host_release();
-    if (uerr != ESP_OK) ulog("Full speed only: uninstall: %s", esp_err_to_name(uerr));
+    host_release();
     s_fs_only  = on;
     s_fs_idle  = false;
     s_fs_leave = false;
@@ -2909,12 +3021,13 @@ static void usb_task(void*) {
 
     // Teardown in the order usb_host.h requires. The host library is not
     // installed here only after a FIFO change whose install failed.
-    const esp_err_t uerr = s_installed ? host_release() : ESP_ERR_INVALID_STATE;
+    const bool released = s_installed;
+    if (released) host_release();
     cam_service();                      // a request still waiting: every driver has stopped
     mic_service();
     restore_serial_jtag_phy();
     power_dev_usb_host_end();
-    ulog("Host stopped (%s). USB serial restored", uerr == ESP_OK ? "clean" : esp_err_to_name(uerr));
+    ulog("Host stopped (%s). USB serial restored", released ? "clean" : "host library was not installed");
     ulog("(replug the PC cable if it doesn't show).");
 
     s_running = false;

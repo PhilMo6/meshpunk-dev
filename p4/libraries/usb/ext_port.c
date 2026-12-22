@@ -54,6 +54,7 @@ typedef enum {
 struct ext_port_s {
     /**< Single thread members don't require a critical section so long as they are never accessed from multiple threads */
     TAILQ_ENTRY(ext_port_s) tailq_entry;
+    TAILQ_ENTRY(ext_port_s) wait_entry;     /**< MESHPUNK: entry in the list of ports waiting for a free channel */
     union {
         struct {
             uint32_t in_pending_list: 1;    /**< Port in pending list */
@@ -63,7 +64,10 @@ struct ext_port_s {
             uint32_t has_enum_device: 1;    /**< Port has an enumerated device */
             uint32_t waiting_recycle: 1;    /**< Port is waiting to be recycled */
             uint32_t waiting_free: 1;       /**< Port is waiting to be freed */
-            uint32_t reserved25: 25;        /**< Reserved */
+            uint32_t wait_channel: 1;       /**< MESHPUNK: the port's device was refused for want of a free channel; the port is in the wait list */
+            uint32_t retry_due: 1;          /**< MESHPUNK: a channel came free while the waiting port was handled */
+            uint32_t req_inflight: 1;       /**< MESHPUNK: a request for this port is with the parent hub (its one control URB) until set_status() or req_process() */
+            uint32_t reserved22: 22;        /**< Reserved */
         };
         uint32_t val;                       /**< Ports' flags value */
     } flags;                                /**< Ports' flags */
@@ -95,6 +99,7 @@ typedef struct ext_port_s ext_port_t;
 typedef struct {
     struct {
         TAILQ_HEAD(ext_ports, ext_port_s)       pending_tailq;           /**< External Ports require handling */
+        TAILQ_HEAD(ext_ports_wait, ext_port_s)  wait_channel_tailq;      /**< MESHPUNK: External Ports whose device waits for a free channel */
     } single_thread;                            /**< Single thread members don't require a critical section so long as they are never accessed from multiple threads */
 
     struct {
@@ -247,6 +252,7 @@ static esp_err_t port_request_status(ext_port_t* ext_port)
     }
     // Port is requesting status, lock the status
     ext_port->flags.status_lock = 1;
+    ext_port->flags.req_inflight = 1;   // MESHPUNK
     return ESP_OK;
 }
 
@@ -282,6 +288,7 @@ static esp_err_t port_set_feature(ext_port_t *ext_port, const usb_hub_port_featu
     }
     // Every set feature requires status update
     ext_port->flags.status_outdated = 1;
+    ext_port->flags.req_inflight = 1;   // MESHPUNK
     switch (feature) {
     case USB_FEATURE_PORT_POWER:
         // PowerOn to PowerGood delay for port
@@ -329,6 +336,7 @@ static esp_err_t port_clear_feature(ext_port_t *ext_port, const usb_hub_port_fea
     }
     // Every clearing feature requires status update
     ext_port->flags.status_outdated = 1;
+    ext_port->flags.req_inflight = 1;   // MESHPUNK
     return ret;
 }
 
@@ -394,6 +402,69 @@ static void port_stop_handling(ext_port_t *ext_port)
                  ext_port->action_flags);
     }
     ext_port->action_flags = 0;
+}
+
+/**
+ * @brief MESHPUNK: Ends the port's wait for a free channel
+ *
+ * Removes the port from the list of ports whose device waits for a free channel, if it is there. The refused device
+ * has no device object, so no recycle comes for the disable that parked the port: waiting_recycle is cleared with it.
+ *
+ * @note
+ *    - The External Port Driver is a single threaded driver
+ *    - All calls are made from USB Host related task
+ *    - Does not need critical section
+ *
+ * @param[in] ext_port      Port object
+ */
+static void port_wait_channel_end(ext_port_t *ext_port)
+{
+    if (ext_port->flags.wait_channel) {
+        TAILQ_REMOVE(&p_ext_port_driver->single_thread.wait_channel_tailq, ext_port, wait_entry);
+        ext_port->flags.wait_channel = 0;
+        ext_port->flags.waiting_recycle = 0;
+    }
+    ext_port->flags.retry_due = 0;
+}
+
+/**
+ * @brief MESHPUNK: Tries again a port whose device was refused for want of a free channel
+ *
+ * The port leaves the wait list. A port that is still disabled, with its device attached, no device object and its
+ * hub present, is then handled as a new connection (as in handle_port_connection()): its status is requested, the
+ * port is reset and the device is announced again (EXT_PORT_CONNECTED).
+ *
+ * @note
+ *    - The External Port Driver is a single threaded driver
+ *    - All calls are made from USB Host related task
+ *    - Does not need critical section
+ *
+ * @param[in] ext_port      Port object
+ * @return
+ *    - true:   The port is handled again
+ *    - false:  The port is not parked the way a refusal leaves it; it only left the wait list
+ */
+static bool port_channel_retry(ext_port_t *ext_port)
+{
+    port_wait_channel_end(ext_port);
+
+    if (ext_port->flags.is_gone ||
+            ext_port->flags.waiting_recycle ||
+            ext_port->flags.status_lock ||
+            ext_port->state != USB_PORT_STATE_DISABLED ||
+            ext_port->dev_state != PORT_DEV_NOT_PRESENT ||
+            !port_has_connection(ext_port)) {
+        return false;
+    }
+
+    usb_host_report("Hub %u port %u: a channel is free; port reset",
+                    ext_port->constant.parent_dev_addr, ext_port->constant.port_num);
+    // As a new connection
+    ext_port->dev_reset_attempts = 0;
+    ext_port->state = USB_PORT_STATE_RESETTING;
+    ext_port->flags.has_enum_device = 0;
+    port_set_actions(ext_port, PORT_ACTION_GET_STATUS);
+    return true;
 }
 
 /**
@@ -612,6 +683,9 @@ static void handle_port_connection(ext_port_t *ext_port)
 {
     bool has_device = false;
 
+    // MESHPUNK: a device waiting for a free channel has left, or another one came: the port is handled as any other
+    port_wait_channel_end(ext_port);
+
     switch (ext_port->state) {
     case USB_PORT_STATE_POWERED_OFF:
         if (!port_is_powered(ext_port)) {
@@ -642,6 +716,8 @@ static void handle_port_connection(ext_port_t *ext_port)
                 ESP_LOGE(EXT_PORT_TAG, "[%d:%d] Failed to issue downstream port reset",
                          ext_port->constant.parent_dev_addr,
                          ext_port->constant.port_num);
+                usb_host_report("Hub %u port %u: device left during the port reset",    // MESHPUNK
+                                ext_port->constant.parent_dev_addr, ext_port->constant.port_num);
                 has_device = true;
             } else {
                 ext_port->state = USB_PORT_STATE_DISCONNECTED;
@@ -690,6 +766,8 @@ static bool handle_port_changes(ext_port_t *ext_port)
                  ext_port->constant.port_num,
                  ext_port->state,
                  ext_port->dev_state == PORT_DEV_PRESENT);
+        usb_host_report("Hub %u port %u: port error, the hub disabled the port",    // MESHPUNK
+                        ext_port->constant.parent_dev_addr, ext_port->constant.port_num);
         port_clear_feature(ext_port, USB_FEATURE_C_PORT_ENABLE);
         need_processing = true;
     } else if (port_has_finished_reset(ext_port)) {
@@ -737,6 +815,8 @@ static void handle_port_state(ext_port_t *ext_port)
                 ESP_LOGE(EXT_PORT_TAG, "[%d:%d] Unable to reset the device",
                          ext_port->constant.parent_dev_addr,
                          ext_port->constant.port_num);
+                usb_host_report("Hub %u port %u: device not reset, no reset attempt left",    // MESHPUNK
+                                ext_port->constant.parent_dev_addr, ext_port->constant.port_num);
             }
         }
         break;
@@ -748,6 +828,11 @@ static void handle_port_state(ext_port_t *ext_port)
                 // Port was disabled before enumeration, so the USBH device object was not created.
                 // Clean the recycle flag and complete port handling with device attached.
                 ext_port->flags.waiting_recycle = 0;
+            }
+            // MESHPUNK: the device waits for a free channel and one came free while the port was handled: the
+            // device is tried again instead of the port's handling completing
+            if (ext_port->flags.wait_channel && ext_port->flags.retry_due) {
+                need_handling = port_channel_retry(ext_port);
             }
         }
         break;
@@ -770,6 +855,8 @@ static void handle_port_state(ext_port_t *ext_port)
             ESP_LOGE(EXT_PORT_TAG, "[%d:%d] Device gone during port reset, recover port",
                      ext_port->constant.parent_dev_addr,
                      ext_port->constant.port_num);
+            usb_host_report("Hub %u port %u: device gone during the port reset",    // MESHPUNK
+                            ext_port->constant.parent_dev_addr, ext_port->constant.port_num);
             new_state = USB_PORT_STATE_DISCONNECTED;
         }
         break;
@@ -1146,6 +1233,40 @@ static esp_err_t port_disable(void *port_hdl)
 }
 
 /**
+ * @brief MESHPUNK: Indicate to the External Port Driver that the port's device was refused for want of a free channel
+ *
+ * The port is disabled as by port_disable() and joins the list of ports whose device waits for a free channel:
+ * ext_port_channel_freed() tries the device again.
+ *
+ * @note This function should only be called from the External Hub Driver
+ *
+ * @param[in] port_hdl      Port object handle
+ * @return
+ *    - ESP_ERR_NOT_ALLOWED:    The External Port Driver has not been installed
+ *    - ESP_ERR_INVALID_ARG:    The port handle can't be NULL
+ *    - ESP_ERR_INVALID_STATE:  The port is not enabled
+ *    - ESP_OK:                 Port disable requested, the port waits for a free channel
+ */
+static esp_err_t port_wait_channel(void *port_hdl)
+{
+    EXT_PORT_CHECK(p_ext_port_driver != NULL, ESP_ERR_NOT_ALLOWED);
+    EXT_PORT_CHECK(port_hdl != NULL, ESP_ERR_INVALID_ARG);
+    ext_port_t *ext_port = (ext_port_t *) port_hdl;
+
+    EXT_PORT_CHECK(ext_port->state == USB_PORT_STATE_ENABLED, ESP_ERR_INVALID_STATE);
+
+    if (!ext_port->flags.wait_channel) {
+        TAILQ_INSERT_TAIL(&p_ext_port_driver->single_thread.wait_channel_tailq, ext_port, wait_entry);
+        ext_port->flags.wait_channel = 1;
+    }
+    ext_port->flags.retry_due = 0;
+    // The refused device was not enumerated (the flag can be left from a device this port had before)
+    ext_port->flags.has_enum_device = 0;
+    port_set_actions(ext_port, PORT_ACTION_DISABLE);
+    return ESP_OK;
+}
+
+/**
  * @brief Deletes the port object
  *
  * @note This function should only be called from the External Hub Driver
@@ -1164,6 +1285,7 @@ static esp_err_t port_delete(void *port_hdl)
     // Sanity checks
     assert(ext_port->dev_state == PORT_DEV_NOT_PRESENT);    // Port should not have a device
     assert(ext_port->flags.in_pending_list == 0);           // Port should not be in pending list
+    assert(ext_port->flags.wait_channel == 0);              // MESHPUNK: Port should not be in the wait list
 
     ESP_LOGD(EXT_PORT_TAG, "[%d:%d] Freeing",
              ext_port->constant.parent_dev_addr,
@@ -1202,6 +1324,8 @@ static esp_err_t port_gone(void *port_hdl)
 
     ext_port->flags.is_gone = 1;
     ext_port->flags.waiting_free = 1;
+    // MESHPUNK: a device waiting for a free channel goes with its hub
+    port_wait_channel_end(ext_port);
 
     switch (ext_port->state) {
     case USB_PORT_STATE_ENABLED:
@@ -1282,6 +1406,7 @@ static esp_err_t port_set_status(void* port_hdl, const usb_port_status_t *port_s
     ext_port->flags.status_outdated = 0;
     // Remove status lock
     ext_port->flags.status_lock = 0;
+    ext_port->flags.req_inflight = 0;   // MESHPUNK: the status request is back
     // Request port handling
     port_set_actions(ext_port, PORT_ACTION_HANDLE);
     return ESP_OK;
@@ -1304,6 +1429,7 @@ static esp_err_t port_req_process(void* port_hdl)
     EXT_PORT_CHECK(port_hdl != NULL, ESP_ERR_INVALID_ARG);
     ext_port_t *ext_port = (ext_port_t *)port_hdl;
 
+    ext_port->flags.req_inflight = 0;   // MESHPUNK: the feature request is back
     if (ext_port->flags.status_outdated) {
         port_set_actions(ext_port, PORT_ACTION_GET_STATUS);
     } else {
@@ -1331,6 +1457,7 @@ const ext_port_driver_api_t ext_port_driver = {
     .get_status = port_get_status,
     .set_status = port_set_status,
     .req_process = port_req_process,
+    .wait_channel = port_wait_channel,  // MESHPUNK
 };
 
 esp_err_t ext_port_install(const ext_port_driver_config_t *config)
@@ -1352,6 +1479,7 @@ esp_err_t ext_port_install(const ext_port_driver_config_t *config)
     ext_port_drv->constant.hub_request_cb = config->hub_request_cb;
     ext_port_drv->constant.hub_request_cb_arg = config->hub_request_cb_arg;
     TAILQ_INIT(&ext_port_drv->single_thread.pending_tailq);
+    TAILQ_INIT(&ext_port_drv->single_thread.wait_channel_tailq);    // MESHPUNK
 
     p_ext_port_driver = ext_port_drv;
 
@@ -1363,6 +1491,7 @@ esp_err_t ext_port_uninstall(void)
 {
     EXT_PORT_CHECK(p_ext_port_driver != NULL, ESP_ERR_NOT_ALLOWED);
     EXT_PORT_CHECK(TAILQ_EMPTY(&p_ext_port_driver->single_thread.pending_tailq), ESP_ERR_INVALID_STATE);
+    EXT_PORT_CHECK(TAILQ_EMPTY(&p_ext_port_driver->single_thread.wait_channel_tailq), ESP_ERR_INVALID_STATE); // MESHPUNK
     ext_port_driver_t *ext_port_drv = p_ext_port_driver;
     p_ext_port_driver = NULL;
 
@@ -1413,7 +1542,18 @@ esp_err_t ext_port_process(void)
         * - further request of new port status via get_status(), except PORT_ACTION_GET_STATUS itself
         */
         if (action_flags & PORT_ACTION_GET_STATUS) {
-            port_request_status(ext_port);
+            /*
+            MESHPUNK: no status request while a request for this port is with the hub, which has one control URB: a
+            second one overwrites it, is refused, and the hub is released for the error. It happens when the hub
+            reports a change of this port (get_status()) while the port is handled with the hub's interrupt URB on
+            the bus: a retry after a freed channel (port_channel_retry(), whose reset the hub reports) or a disable
+            outside a status change. Nothing is lost: a feature request's completion asks for the status
+            (req_process(), status_outdated), and a change newer than a status request already out stays set in
+            the hub, which reports it again once this port's handling is complete.
+            */
+            if (!ext_port->flags.req_inflight) {
+                port_request_status(ext_port);
+            }
         } else if (action_flags & PORT_ACTION_RESET) {
             if (ext_port->state != USB_PORT_STATE_RESETTING) {
                 /*
@@ -1434,6 +1574,26 @@ esp_err_t ext_port_process(void)
         ext_port->action_flags = 0;
     }
 
+    return ESP_OK;
+}
+
+esp_err_t ext_port_channel_freed(void)
+{
+    // MESHPUNK: see ext_port.h
+    EXT_PORT_CHECK(p_ext_port_driver != NULL, ESP_ERR_NOT_ALLOWED);
+
+    // Manual traversal: a retry removes the port from the list
+    ext_port_t *ext_port = TAILQ_FIRST(&p_ext_port_driver->single_thread.wait_channel_tailq);
+    while (ext_port != NULL) {
+        ext_port_t *ext_port_next = TAILQ_NEXT(ext_port, wait_entry);
+        if (ext_port->flags.in_pending_list) {
+            // Being handled: tried again where its handling would complete (handle_port_state())
+            ext_port->flags.retry_due = 1;
+        } else {
+            port_channel_retry(ext_port);
+        }
+        ext_port = ext_port_next;
+    }
     return ESP_OK;
 }
 

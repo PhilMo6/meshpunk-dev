@@ -276,6 +276,8 @@ static void interrupt_transfer_complete_cb(usb_transfer_t *intr_xfer)
     default:
         // Any other error
         ESP_LOGE(EXT_HUB_TAG, "[%d] Interrupt transfer failed, status %d", ext_hub_dev->constant.dev_addr, intr_xfer->status);
+        usb_host_report("Hub %u: interrupt transfer failed (status %d); hub released",    // MESHPUNK
+                        ext_hub_dev->constant.dev_addr, (int)intr_xfer->status);
         device_error(ext_hub_dev);
         break;
     }
@@ -340,6 +342,8 @@ static esp_err_t device_enable_int_ep(ext_hub_dev_t *ext_hub_dev)
         esp_err_t ret = usbh_ep_enqueue_urb(ext_hub_dev->constant.ep_in_hdl, ext_hub_dev->constant.in_urb);
         if (ret != ESP_OK) {
             ESP_LOGE(EXT_HUB_TAG, "[%d] Failed to submit in urb: %s", ext_hub_dev->constant.dev_addr, esp_err_to_name(ret));
+            usb_host_report("Hub %u: interrupt transfer not submitted (%s); hub released",    // MESHPUNK
+                            ext_hub_dev->constant.dev_addr, esp_err_to_name(ret));
             device_error(ext_hub_dev);
         } else {
             ext_hub_dev->constant.in_urb->usb_host_inflight = true;
@@ -1088,6 +1092,8 @@ static bool device_set_next_stage(ext_hub_dev_t *ext_hub_dev, bool last_stage_pa
     } else {
         // Device has an error
         ESP_LOGE(EXT_HUB_TAG, "Stage %s FAILED", ext_hub_stage_strings[last_stage]);
+        usb_host_report("Hub %u: %s failed; hub stops until it is unplugged",    // MESHPUNK
+                        ext_hub_dev->constant.dev_addr, ext_hub_stage_strings[last_stage]);
         // Set error and wait device to be removed
         EXT_HUB_ENTER_CRITICAL();
         call_proc_req_cb = _device_set_actions(ext_hub_dev, DEV_ACTION_ERROR);
@@ -1605,6 +1611,16 @@ esp_err_t ext_hub_port_recycle(ext_hub_handle_t ext_hub_hdl, uint8_t port_num)
 
     esp_err_t ret;
     if (release_port) {
+        if (ext_hub_dev->constant.ports[port_idx] == NULL) {
+            /*
+            MESHPUNK: the port was freed with its hub's release before this device was freed. The device had left the
+            port already (a disable or a disconnection: dev_state NOT_PRESENT, waiting for this free), so port_gone()
+            found no device on it and device_release_port() freed it at once. The device's free leaves nothing to
+            recycle.
+            */
+            ESP_LOGD(EXT_HUB_TAG, "[%d:%d] Port freed with its hub before its device", ext_hub_dev->constant.dev_addr, port_num);
+            return ESP_OK;
+        }
         ret = device_release_port(ext_hub_dev, port_idx);
     } else {
         // Parent still present, recycle the port
@@ -1663,6 +1679,24 @@ esp_err_t ext_hub_port_disable(ext_hub_handle_t ext_hub_hdl, uint8_t port_num)
     return p_ext_hub_driver->constant.port_driver->disable(ext_hub_dev->constant.ports[port_idx]);
 }
 
+esp_err_t ext_hub_port_wait_channel(ext_hub_handle_t ext_hub_hdl, uint8_t port_num)
+{
+    // MESHPUNK: see ext_hub.h
+    EXT_HUB_ENTER_CRITICAL();
+    EXT_HUB_CHECK_FROM_CRIT(p_ext_hub_driver != NULL, ESP_ERR_NOT_ALLOWED);
+    EXT_HUB_EXIT_CRITICAL();
+
+    EXT_HUB_CHECK(ext_hub_hdl != NULL, ESP_ERR_INVALID_ARG);
+    ext_hub_dev_t *ext_hub_dev = (ext_hub_dev_t *)ext_hub_hdl;
+    uint8_t port_idx = port_num - 1;
+    EXT_HUB_CHECK(port_idx < ext_hub_dev->constant.hub_desc->bNbrPorts, ESP_ERR_INVALID_SIZE);
+    EXT_HUB_CHECK(p_ext_hub_driver->constant.port_driver != NULL, ESP_ERR_NOT_SUPPORTED);
+    EXT_HUB_CHECK(ext_hub_dev->single_thread.state == EXT_HUB_STATE_CONFIGURED ||
+                  ext_hub_dev->single_thread.state == EXT_HUB_STATE_SUSPENDED, ESP_ERR_INVALID_STATE);
+
+    return p_ext_hub_driver->constant.port_driver->wait_channel(ext_hub_dev->constant.ports[port_idx]);
+}
+
 esp_err_t ext_hub_port_get_speed(ext_hub_handle_t ext_hub_hdl, uint8_t port_num, usb_speed_t *speed)
 {
     EXT_HUB_ENTER_CRITICAL();
@@ -1714,6 +1748,8 @@ static esp_err_t ext_hub_control_request(ext_hub_dev_t *ext_hub_dev, uint8_t por
         ESP_LOGE(EXT_HUB_TAG, "Request %X, port %d, feature %d: failed to submit ctrl urb: %s",
                  request, port1, feature,
                  esp_err_to_name(ret));
+        usb_host_report("Hub %u port %u: request %X not submitted (%s); hub released",    // MESHPUNK
+                        ext_hub_dev->constant.dev_addr, port1, request, esp_err_to_name(ret));
         device_error(ext_hub_dev);
     }
     return ret;

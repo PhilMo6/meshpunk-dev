@@ -116,6 +116,16 @@ CONFIG_USB_HOST_HUBS_SUPPORTED=y
 # camera's configuration descriptor runs to a few kilobytes; IDF's default
 # is 256 bytes. 4096 is the value of Espressif's usb_host_uvc example.
 CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=4096
+# Root port reset: USB 2.0 section 7.1.7.5 requires at least 50 ms from a root
+# port (TDRSTR); the library's default is 30.
+CONFIG_USB_HOST_RESET_HOLD_MS=50
+# Enumeration (p4/libraries/usb/MESHPUNK.md): a request that has not finished
+# in 1000 ms is canceled; the enumeration restarts after a port reset when a
+# request times out or the first request fails, at most 2 times (3 attempts).
+# USB 2.0 section 9.2.6.4 gives a device 500 ms for the first data packet of a
+# standard request.
+CONFIG_USB_HOST_ENUM_CTRL_TRANSFER_TIMEOUT_MS=1000
+CONFIG_USB_HOST_ENUM_TIMEOUT_RETRIES=2
 CONFIG_TINYUSB_MSC_ENABLED=y
 CONFIG_TINYUSB_DESC_MANUFACTURER_STRING="MeshPunk"
 CONFIG_TINYUSB_DESC_PRODUCT_STRING="T-Display P4 SD"

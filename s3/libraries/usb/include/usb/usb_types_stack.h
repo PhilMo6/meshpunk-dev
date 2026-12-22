@@ -63,12 +63,14 @@ typedef struct usb_device_handle_s *usb_device_handle_t;
  * @attention This callback must not submit any USB transfers
  * @param[in] dev_desc Device descriptor of the device to enumerate
  * @param[out] bConfigurationValue Configuration number to use when enumerating the device (starts with 1)
+ * @param[in] hub_port MESHPUNK: the port of the hub the device is behind (1 = the hub's first port), 0 for a
+ *                     device on the root port
  *
  * @return bool
  *  - true:  USB device will be enumerated
  *  - false: USB device will not be enumerated
  */
-typedef bool (*usb_host_enum_filter_cb_t)(const usb_device_desc_t *dev_desc, uint8_t *bConfigurationValue);
+typedef bool (*usb_host_enum_filter_cb_t)(const usb_device_desc_t *dev_desc, uint8_t *bConfigurationValue, uint8_t hub_port);
 
 /**
  * @brief Parent device information

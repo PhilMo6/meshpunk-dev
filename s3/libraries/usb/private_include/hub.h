@@ -129,6 +129,21 @@ esp_err_t hub_root_start(void);
 esp_err_t hub_root_stop(void);
 
 /**
+ * @brief MESHPUNK: Get the root port's host channel counts (hcd_port_get_channels())
+ *
+ * @note This function should only be called from the task that installs and uninstalls the Host Library
+ *
+ * @param[out] total Channels the controller has
+ * @param[out] in_use Channels allocated now
+ *
+ * @return
+ *    - ESP_OK: Counts obtained
+ *    - ESP_ERR_INVALID_STATE: Hub driver is not installed
+ *    - ESP_ERR_INVALID_ARG: Invalid arguments
+ */
+esp_err_t hub_root_get_channels(int *total, int *in_use);
+
+/**
  * @brief Indicate to the Hub driver that a device's port can be recycled
  *
  * The device connected to the port has been freed. The Hub driver can now recycled the port
@@ -235,6 +250,20 @@ esp_err_t hub_dev_gone(uint8_t dev_addr);
  *    - ESP_ERR_INVALID_STATE: Hub driver is not in a correct state
  */
 esp_err_t hub_notify_all_free(void);
+
+/**
+ * @brief MESHPUNK: Notify Hub driver that a host channel has come free (a pipe was freed)
+ *
+ * The devices behind a hub that were refused for want of a free channel are tried again (ext_port_channel_freed()),
+ * in the Hub driver's processing.
+ *
+ * @note This function can be called from any task
+ *
+ * @return
+ *    - ESP_OK: The Hub driver will try the waiting devices again
+ *    - ESP_ERR_INVALID_STATE: Hub driver is not installed
+ */
+esp_err_t hub_channel_freed(void);
 #endif // ENABLE_USB_HUBS
 
 /**

@@ -38,6 +38,7 @@ typedef struct {
     esp_err_t (*get_status)(void *port_hdl);
     esp_err_t (*set_status)(void *port_hdl, const usb_port_status_t *status);
     esp_err_t (*req_process)(void *port_hdl);
+    esp_err_t (*wait_channel)(void *port_hdl);  /**< MESHPUNK: disable, and the device waits for a free channel */
 } ext_port_driver_api_t;
 
 // ------------------------------ Events ---------------------------------------
@@ -175,6 +176,22 @@ esp_err_t ext_port_uninstall(void);
  *    - ESP_OK:                     The Driver processed completed
  */
 esp_err_t ext_port_process(void);
+
+/**
+ * @brief MESHPUNK: A host channel has come free: the devices waiting for one are tried again
+ *
+ * @note This function should only be called from the Hub Driver, in the task that handles the library's events
+ *
+ * A port whose device was refused for want of a free channel (the driver API's wait_channel()) is reset, and the
+ * device is announced again (EXT_PORT_CONNECTED). A waiting port that is being handled is tried again when its
+ * handling would complete. Several waiting ports are tried one after another; one that finds no free channel waits
+ * again.
+ *
+ * @return
+ *    - ESP_ERR_NOT_ALLOWED:        The Driver was not installed
+ *    - ESP_OK:                     The waiting ports were tried again
+ */
+esp_err_t ext_port_channel_freed(void);
 
 /**
  * @brief Returns External Port Driver's API

@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <stdio.h>
 #include <string.h>
 #include <stdint.h>
 #include "esp_err.h"
@@ -11,12 +12,17 @@
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/timers.h"
+#include "esp_private/critical_section.h"
 #include "usb_private.h"
 #include "usbh.h"
 #include "enum.h"
 #include "usb/usb_helpers.h"
 
 #define SET_ADDR_RECOVERY_INTERVAL_MS               CONFIG_USB_HOST_SET_ADDR_RECOVERY_MS
+#define ENUM_CTRL_TRANSFER_TIMEOUT_MS               CONFIG_USB_HOST_ENUM_CTRL_TRANSFER_TIMEOUT_MS
+#define ENUM_TIMEOUT_RETRIES                        CONFIG_USB_HOST_ENUM_TIMEOUT_RETRIES
+#define ENUM_RETRY_DELAY_MS                         CONFIG_USB_HOST_ENUM_RETRY_DELAY_MS     // MESHPUNK
 
 #define ENUM_CTRL_TRANSFER_MAX_DATA_LEN             CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE
 #define ENUM_INIT_VALUE_DEV_ADDR                    1       // Init value for device address
@@ -36,6 +42,8 @@
  * - Must start with 0 as enum is also used as an index
  * - The short descriptor stages are used to fetch the start particular descriptors that don't have a fixed length in order to determine the full descriptors length
  * - Any state of Get String Descriptor could be STALLed by the device. In that case we just don't fetch them and treat enumeration as successful
+ * - Recovery stages are only entered when a control transfer times out, or (MESHPUNK) when the first request
+ *   (CHECK_SHORT_DEV_DESC) fails. They reset the port and restart from ENUM_STAGE_GET_SHORT_DEV_DESC
  */
 typedef enum {
     ENUM_STAGE_IDLE = 0,                    /**< There is no device awaiting enumeration */
@@ -77,6 +85,9 @@ typedef enum {
     // Terminal stages
     ENUM_STAGE_COMPLETE,                    /**< Successful enumeration complete. */
     ENUM_STAGE_CANCEL,                      /**< Cancel enumeration. Free device resources */
+    // Recovery stages
+    ENUM_STAGE_RECOVERY_RESET,              /**< Revert the device object to the default state and reset the port after a control transfer timeout */
+    ENUM_STAGE_RECOVERY_RESET_COMPLETE,     /**< Reset completed, restart enumeration from ENUM_STAGE_GET_SHORT_DEV_DESC */
 } enum_stage_t;
 
 const char *const enum_stage_strings[] = {
@@ -115,7 +126,20 @@ const char *const enum_stage_strings[] = {
     "CHECK_CONFIG",
     "COMPLETE",
     "CANCEL",
+    "RECOVERY_RESET",
+    "RECOVERY_RESET_COMPLETE",
 };
+
+/**
+ * @brief MESHPUNK: Why an enumeration ended without a device, for the report
+ */
+typedef enum {
+    ENUM_END_NONE = 0,                      /**< Not ended, or ended with a device */
+    ENUM_END_FAILED,                        /**< A stage failed; reported where the failure is decided */
+    ENUM_END_GONE,                          /**< The device left (hub driver's disconnection) */
+    ENUM_END_FILTERED,                      /**< The enumeration filter refused the device; the filter's owner reports it */
+    ENUM_END_STOPPED,                       /**< usb_host_device_free_all() ended it */
+} enum_end_t;
 
 typedef struct {
     // Constant
@@ -143,11 +167,22 @@ typedef struct {
         enum_device_params_t dev_params;            /**< Parameters of device under enumeration */
         int expect_num_bytes;                       /**< Expected number of bytes for IN transfers stages. Set to 0 for OUT transfer */
         uint8_t next_dev_addr;                      /**< Device address for device under enumeration */
+        int timeout_retries;                        /**< Number of recoveries already done after a control transfer timeout (MESHPUNK: or a failed first request) */
+        enum_end_t end;                             /**< MESHPUNK: why the enumeration ends without a device */
+        enum_stage_t end_stage;                     /**< MESHPUNK: the stage enum_cancel() found */
+        bool reset_pending;                         /**< MESHPUNK: a port reset was requested and enum_proceed() has not come */
     } single_thread;                                /**< Single thread members don't require a critical section so long as they are never accessed from multiple threads */
+
+    struct {
+        bool ctrl_xfer_inflight;                    /**< Enumeration control transfer is submitted and not yet returned */
+        bool ctrl_xfer_timed_out;                   /**< Timeout expired before the in-flight control transfer returned */
+        TickType_t ctrl_xfer_submit_tick;           /**< Tick count when the in-flight control transfer was submitted */
+    } dynamic;                                      /**< Dynamic members shared with the timeout timer callback. Require a critical section */
 
     struct {
         // Internal objects
         urb_t *urb;                                 /**< URB used for enumeration control transfers. Max data length of ENUM_CTRL_TRANSFER_MAX_DATA_LEN */
+        TimerHandle_t ctrl_xfer_timer;              /**< One-shot timer to detect control transfers that never return */
         // Callbacks
         usb_proc_req_cb_t proc_req_cb;              /**< USB Host process request callback. Refer to proc_req_callback() in usb_host.c */
         void *proc_req_cb_arg;                      /**< USB Host process request callback argument */
@@ -164,6 +199,10 @@ static enum_driver_t *p_enum_driver = NULL;
 
 const char *ENUM_TAG = "ENUM";
 
+DEFINE_CRIT_SECTION_LOCK_STATIC(enum_driver_lock);
+#define ENUM_ENTER_CRITICAL()           esp_os_enter_critical(&enum_driver_lock)
+#define ENUM_EXIT_CRITICAL()            esp_os_exit_critical(&enum_driver_lock)
+
 // -----------------------------------------------------------------------------
 // ---------------------------- Helpers ----------------------------------------
 // -----------------------------------------------------------------------------
@@ -172,6 +211,53 @@ const char *ENUM_TAG = "ENUM";
                 return (ret_val);                                           \
             }                                                               \
 })
+
+/**
+ * @brief MESHPUNK: Where the device under enumeration is, for a report line
+ *
+ * @param[out] buf Buffer for the text
+ * @param[in] len Buffer length
+ * @return buf: "board port" for the root port, "hub <address> port <number>" behind a hub
+ */
+static const char *enum_where(char *buf, size_t len)
+{
+    if (p_enum_driver->single_thread.parent_port_num == 0) {
+        snprintf(buf, len, "board port");
+    } else {
+        snprintf(buf, len, "hub %u port %u",
+                 p_enum_driver->single_thread.parent_dev_addr,
+                 p_enum_driver->single_thread.parent_port_num);
+    }
+    return buf;
+}
+
+/**
+ * @brief MESHPUNK: Short name of a transfer status, for a report line
+ *
+ * @param[in] status Transfer status
+ * @return Name
+ */
+static const char *enum_status_name(usb_transfer_status_t status)
+{
+    switch (status) {
+    case USB_TRANSFER_STATUS_COMPLETED:
+        return "bad reply";
+    case USB_TRANSFER_STATUS_ERROR:
+        return "transaction error";
+    case USB_TRANSFER_STATUS_TIMED_OUT:
+        return "timed out";
+    case USB_TRANSFER_STATUS_CANCELED:
+        return "canceled";
+    case USB_TRANSFER_STATUS_STALL:
+        return "STALL";
+    case USB_TRANSFER_STATUS_OVERFLOW:
+        return "overflow";
+    case USB_TRANSFER_STATUS_NO_DEVICE:
+        return "no device";
+    default:
+        return "failure";
+    }
+}
 
 // -----------------------------------------------------------------------------
 // ------------------------ Private functions ----------------------------------
@@ -248,7 +334,9 @@ static esp_err_t select_active_configuration(void)
     assert(dev_desc);
 
     if (p_enum_driver->constant.enum_filter_cb) {
-        enum_proceed = p_enum_driver->constant.enum_filter_cb(dev_desc, &bConfigurationValue);
+        // MESHPUNK: the callback also gets the hub port (0 = the root port).
+        enum_proceed = p_enum_driver->constant.enum_filter_cb(dev_desc, &bConfigurationValue,
+                                                              p_enum_driver->single_thread.parent_port_num);
     }
 
     // User's request NOT to enumerate the USB device
@@ -258,6 +346,7 @@ static esp_err_t select_active_configuration(void)
                  p_enum_driver->single_thread.parent_port_num,
                  dev_desc->idProduct,
                  dev_desc->idVendor);
+        p_enum_driver->single_thread.end = ENUM_END_FILTERED;   // MESHPUNK: no report line, the filter's owner logs it
         enum_cancel(p_enum_driver->single_thread.dev_uid);
         return ESP_OK;
     }
@@ -274,19 +363,69 @@ static esp_err_t select_active_configuration(void)
     return ESP_OK;
 }
 
-static esp_err_t second_reset_request(void)
+static esp_err_t port_reset_request(void)
 {
+    // MESHPUNK: the reset's completion (enum_proceed()) is awaited: enum_process() runs no stage until it comes. The
+    // root port's reset completes inside the event callback below, a hub port's reset later. A reset that is refused
+    // (reset_req.result) will not complete, and fails this stage.
+    p_enum_driver->single_thread.reset_pending = true;
+
     // Notify USB Host
     enum_event_data_t event_data = {
         .event = ENUM_EVENT_RESET_REQUIRED,
         .reset_req = {
             .parent_dev_hdl = p_enum_driver->single_thread.parent_dev_hdl,
             .parent_port_num = p_enum_driver->single_thread.parent_port_num,
+            .result = ESP_OK,
         },
     };
     p_enum_driver->constant.enum_event_cb(&event_data, p_enum_driver->constant.enum_event_cb_arg);
 
+    if (event_data.reset_req.result != ESP_OK) {
+        p_enum_driver->single_thread.reset_pending = false;
+        char where[24];
+        usb_host_report("Enum %s: port reset refused (%s)", enum_where(where, sizeof(where)),
+                        esp_err_to_name(event_data.reset_req.result));
+        return event_data.reset_req.result;
+    }
     return ESP_OK;
+}
+
+/**
+ * @brief Reset device parameters to the values used at the start of enumeration
+ *
+ * @param[in] speed Speed of the device under enumeration
+ */
+static void dev_params_init(usb_speed_t speed)
+{
+    memset(&p_enum_driver->single_thread.dev_params, 0, sizeof(enum_device_params_t));
+    p_enum_driver->single_thread.dev_params.bMaxPacketSize0 = (speed == USB_SPEED_LOW)
+                                                              ? ENUM_WORST_CASE_MPS_LS
+                                                              : ENUM_WORST_CASE_MPS_FS_HS;
+}
+
+/**
+ * @brief Revert the device under enumeration to the default state and request a port reset
+ *
+ * After the port reset the device responds at address 0 again, so the device object must not keep
+ * the address, EP0 MPS and descriptors obtained by the previous attempt.
+ * MESHPUNK: waits ENUM_RETRY_DELAY_MS before the reset.
+ */
+static esp_err_t recovery_reset_request(void)
+{
+    usb_device_handle_t dev_hdl = p_enum_driver->single_thread.dev_hdl;
+    usb_device_info_t dev_info;
+    ESP_ERROR_CHECK(usbh_dev_get_info(dev_hdl, &dev_info));
+
+    dev_params_init(dev_info.speed);
+    p_enum_driver->single_thread.expect_num_bytes = 0;
+    esp_err_t ret = usbh_dev_enum_reset(dev_hdl, p_enum_driver->single_thread.dev_params.bMaxPacketSize0);
+    if (ret != ESP_OK) {
+        ESP_LOGE(ENUM_TAG, "Failed to revert device to default state: %s", esp_err_to_name(ret));
+        return ret;
+    }
+    vTaskDelay(pdMS_TO_TICKS(ENUM_RETRY_DELAY_MS));
+    return port_reset_request();
 }
 
 /**
@@ -749,13 +888,28 @@ static esp_err_t control_request(enum_stage_t stage)
         break;
     }
 
+    ENUM_ENTER_CRITICAL();
+    p_enum_driver->dynamic.ctrl_xfer_inflight = true;
+    p_enum_driver->dynamic.ctrl_xfer_timed_out = false;
+    p_enum_driver->dynamic.ctrl_xfer_submit_tick = xTaskGetTickCount();
+    ENUM_EXIT_CRITICAL();
+
     ret = usbh_dev_submit_ctrl_urb(p_enum_driver->single_thread.dev_hdl, p_enum_driver->constant.urb);
     if (ret != ESP_OK) {
+        ENUM_ENTER_CRITICAL();
+        p_enum_driver->dynamic.ctrl_xfer_inflight = false;
+        ENUM_EXIT_CRITICAL();
         ESP_LOGE(ENUM_TAG, "[%d:%d] Control transfer submit error (%#x), stage '%s'",
                  p_enum_driver->single_thread.parent_dev_addr,
                  p_enum_driver->single_thread.parent_port_num,
                  ret,
                  enum_stage_strings[stage]);
+        return ret;
+    }
+
+    // Without the timer the transfer can still complete, it just can't be recovered if the device never responds
+    if (xTimerReset(p_enum_driver->constant.ctrl_xfer_timer, 0) != pdPASS) {
+        ESP_LOGW(ENUM_TAG, "Failed to start control transfer timeout timer");
     }
 
     return ret;
@@ -776,6 +930,13 @@ static esp_err_t control_response_handling(enum_stage_t stage)
     usb_transfer_t *ctrl_xfer = &p_enum_driver->constant.urb->transfer;
 
     if (ctrl_xfer->status != USB_TRANSFER_STATUS_COMPLETED) {
+        ENUM_ENTER_CRITICAL();
+        const bool timed_out = p_enum_driver->dynamic.ctrl_xfer_timed_out;
+        ENUM_EXIT_CRITICAL();
+        if (timed_out) {
+            // Transfer was canceled by the timeout handling in enum_process()
+            return ESP_ERR_TIMEOUT;
+        }
         if (ctrl_xfer->status == USB_TRANSFER_STATUS_STALL &&
                 stage >= ENUM_STAGE_CHECK_SHORT_LANGID_TABLE &&
                 stage <= ENUM_STAGE_CHECK_FULL_SER_STR_DESC) {
@@ -863,6 +1024,16 @@ static esp_err_t stage_cancel(void)
     usb_device_handle_t dev_hdl = p_enum_driver->single_thread.dev_hdl;
     usb_device_handle_t parent_dev_hdl = p_enum_driver->single_thread.parent_dev_hdl;
     uint8_t parent_port_num = p_enum_driver->single_thread.parent_port_num;
+
+    // MESHPUNK: the report line for an enumeration that a disconnection or usb_host_device_free_all() ended (a
+    // failure was reported where it was decided; the filter's owner reports a refusal)
+    if (p_enum_driver->single_thread.end == ENUM_END_GONE || p_enum_driver->single_thread.end == ENUM_END_STOPPED) {
+        char where[24];
+        usb_host_report("Enum %s: ended at %s: %s", enum_where(where, sizeof(where)),
+                        enum_stage_strings[p_enum_driver->single_thread.end_stage],
+                        (p_enum_driver->single_thread.end == ENUM_END_GONE) ? "the device left" : "host stop");
+    }
+    p_enum_driver->single_thread.end = ENUM_END_NONE;
 
     if (dev_hdl) {
         ESP_ERROR_CHECK(usbh_dev_enum_unlock(dev_hdl));
@@ -985,6 +1156,7 @@ static bool stage_need_process(enum_stage_t stage)
     case ENUM_STAGE_SELECT_CONFIG:
     case ENUM_STAGE_COMPLETE:
     case ENUM_STAGE_CANCEL:
+    case ENUM_STAGE_RECOVERY_RESET:
         need_process_cb = true;
         break;
     default:
@@ -1027,18 +1199,21 @@ static bool set_next_stage(bool last_stage_pass)
                     last_stage == ENUM_STAGE_CANCEL) {
                 // Stages are terminal, move state machine to IDLE
                 next_stage = ENUM_STAGE_IDLE;
+            } else if (last_stage == ENUM_STAGE_RECOVERY_RESET_COMPLETE) {
+                // Restart enumeration of the same device
+                next_stage = ENUM_STAGE_GET_SHORT_DEV_DESC;
             } else {
                 // Simply increment to get the next stage
                 next_stage = last_stage + 1;
             }
         } else {
-            // These stages cannot fail
+            // These stages cannot fail (MESHPUNK: ENUM_STAGE_SECOND_RESET can: a refused port reset)
             assert(last_stage != ENUM_STAGE_SET_ADDR_RECOVERY &&
                    last_stage != ENUM_STAGE_SELECT_CONFIG &&
-                   last_stage != ENUM_STAGE_SECOND_RESET &&
                    last_stage != ENUM_STAGE_SECOND_RESET_COMPLETE &&
                    last_stage != ENUM_STAGE_COMPLETE &&
-                   last_stage != ENUM_STAGE_CANCEL);
+                   last_stage != ENUM_STAGE_CANCEL &&
+                   last_stage != ENUM_STAGE_RECOVERY_RESET_COMPLETE);
 
             // Last stage failed
             switch (last_stage) {
@@ -1066,14 +1241,33 @@ static bool set_next_stage(bool last_stage_pass)
                 // These stages should never fail
                 abort();
                 break;
-            default:
+            default: {
                 // Stage is not allowed to failed. Cancel enumeration.
                 ESP_LOGE(ENUM_TAG, "[%d:%d] %s FAILED",
                          p_enum_driver->single_thread.parent_dev_addr,
                          p_enum_driver->single_thread.parent_port_num,
                          enum_stage_strings[last_stage]);
+                // MESHPUNK: the report line, with the transfer's status for a stage that checks a transfer
+                char where[24];
+                const char *why = "error";
+                switch (last_stage) {
+                case ENUM_STAGE_CHECK_SHORT_DEV_DESC:
+                case ENUM_STAGE_CHECK_ADDR:
+                case ENUM_STAGE_CHECK_FULL_DEV_DESC:
+                case ENUM_STAGE_CHECK_SHORT_CONFIG_DESC:
+                case ENUM_STAGE_CHECK_FULL_CONFIG_DESC:
+                case ENUM_STAGE_CHECK_CONFIG:
+                    why = enum_status_name(p_enum_driver->constant.urb->transfer.status);
+                    break;
+                default:
+                    break;
+                }
+                usb_host_report("Enum %s: %s failed (%s); device not used", enum_where(where, sizeof(where)),
+                                enum_stage_strings[last_stage], why);
+                p_enum_driver->single_thread.end = ENUM_END_FAILED;
                 next_stage = ENUM_STAGE_CANCEL;
                 break;
+            }
             }
         }
 
@@ -1125,6 +1319,44 @@ static bool set_next_stage(bool last_stage_pass)
 }
 
 /**
+ * @brief Set the stage after a control transfer timeout (MESHPUNK: or a failed first request)
+ *
+ * Restarts enumeration via a port reset while retries are left, otherwise cancels enumeration.
+ * The device is considered unresponsive, so the stages that are allowed to fail (i.e. string descriptors) are not skipped.
+ *
+ * @param[in] why MESHPUNK: what went wrong, for the report line
+ *
+ * @return Processing for the next stage is:
+ * @retval true     Required
+ * @retval false    Not required
+ */
+static bool set_restart_stage(const char *why)
+{
+    enum_stage_t last_stage = p_enum_driver->single_thread.stage;
+    char where[24];
+
+    if (p_enum_driver->single_thread.timeout_retries < ENUM_TIMEOUT_RETRIES) {
+        p_enum_driver->single_thread.timeout_retries++;
+        ESP_LOGW(ENUM_TAG, "%s %s, reset port and retry enumeration (%d/%d)",
+                 enum_stage_strings[last_stage],
+                 why,
+                 p_enum_driver->single_thread.timeout_retries,
+                 ENUM_TIMEOUT_RETRIES);
+        usb_host_report("Enum %s: %s at %s, attempt %d/%d; port reset", enum_where(where, sizeof(where)), why,
+                        enum_stage_strings[last_stage], p_enum_driver->single_thread.timeout_retries,
+                        ENUM_TIMEOUT_RETRIES + 1);
+        p_enum_driver->single_thread.stage = ENUM_STAGE_RECOVERY_RESET;
+    } else {
+        ESP_LOGE(ENUM_TAG, "%s %s, no retries left", enum_stage_strings[last_stage], why);
+        usb_host_report("Enum %s: %s at %s, attempt %d/%d; device not used", enum_where(where, sizeof(where)),
+                        why, enum_stage_strings[last_stage], ENUM_TIMEOUT_RETRIES + 1, ENUM_TIMEOUT_RETRIES + 1);
+        p_enum_driver->single_thread.end = ENUM_END_FAILED;
+        p_enum_driver->single_thread.stage = ENUM_STAGE_CANCEL;
+    }
+    return stage_need_process(p_enum_driver->single_thread.stage);
+}
+
+/**
  * @brief Control transfer completion callback
  *
  * Is called by lower logic when transfer is completed with or without error
@@ -1138,8 +1370,40 @@ static void enum_control_transfer_complete(usb_transfer_t *ctrl_xfer)
     assert(ctrl_xfer->context);
     assert(p_enum_driver->single_thread.dev_hdl == ctrl_xfer->context);
 
+    // ctrl_xfer_timed_out is kept, so that the check stage can tell a timeout from other failures
+    ENUM_ENTER_CRITICAL();
+    p_enum_driver->dynamic.ctrl_xfer_inflight = false;
+    ENUM_EXIT_CRITICAL();
+    xTimerStop(p_enum_driver->constant.ctrl_xfer_timer, 0);
+
     // Request processing
     p_enum_driver->constant.proc_req_cb(USB_PROC_REQ_SOURCE_ENUM, false, p_enum_driver->constant.proc_req_cb_arg);
+}
+
+/**
+ * @brief Control transfer timeout timer callback
+ *
+ * Runs in the timer service task. The in-flight transfer is canceled later from enum_process()
+ *
+ * @param[in] timer Timer handle, its ID is the enum driver object
+ */
+static void enum_control_transfer_timeout(TimerHandle_t timer)
+{
+    enum_driver_t *enum_drv = (enum_driver_t *)pvTimerGetTimerID(timer);
+    bool timed_out = false;
+
+    ENUM_ENTER_CRITICAL();
+    // A late expiry of the previous transfer's timer must not time out the transfer submitted after it
+    if (enum_drv->dynamic.ctrl_xfer_inflight &&
+            xTaskGetTickCount() - enum_drv->dynamic.ctrl_xfer_submit_tick >= pdMS_TO_TICKS(ENUM_CTRL_TRANSFER_TIMEOUT_MS)) {
+        enum_drv->dynamic.ctrl_xfer_timed_out = true;
+        timed_out = true;
+    }
+    ENUM_EXIT_CRITICAL();
+
+    if (timed_out) {
+        enum_drv->constant.proc_req_cb(USB_PROC_REQ_SOURCE_ENUM, false, enum_drv->constant.proc_req_cb_arg);
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -1166,6 +1430,12 @@ esp_err_t enum_install(enum_config_t *config, void **client_ret)
     urb->usb_host_client = (void *) enum_drv;   // Client is an address of the enum driver object
     urb->transfer.callback = enum_control_transfer_complete;
     enum_drv->constant.urb = urb;
+    TimerHandle_t ctrl_xfer_timer = xTimerCreate("usb_enum_tmr", pdMS_TO_TICKS(ENUM_CTRL_TRANSFER_TIMEOUT_MS), pdFALSE, enum_drv, enum_control_transfer_timeout);
+    if (ctrl_xfer_timer == NULL) {
+        ret = ESP_ERR_NO_MEM;
+        goto timer_err;
+    }
+    enum_drv->constant.ctrl_xfer_timer = ctrl_xfer_timer;
     // Save callbacks
     enum_drv->constant.proc_req_cb = config->proc_req_cb;
     enum_drv->constant.proc_req_cb_arg = config->proc_req_cb_arg;
@@ -1190,6 +1460,8 @@ esp_err_t enum_install(enum_config_t *config, void **client_ret)
     return ESP_OK;
 
 err:
+    xTimerDelete(ctrl_xfer_timer, portMAX_DELAY);
+timer_err:
     urb_free(urb);
 alloc_err:
     heap_caps_free(enum_drv);
@@ -1203,6 +1475,7 @@ esp_err_t enum_uninstall(void)
     enum_driver_t *enum_drv = p_enum_driver;
     p_enum_driver = NULL;
     // Free resources
+    xTimerDelete(enum_drv->constant.ctrl_xfer_timer, portMAX_DELAY);
     urb_free(enum_drv->constant.urb);
     heap_caps_free(enum_drv);
     return ESP_OK;
@@ -1238,6 +1511,8 @@ esp_err_t enum_start(unsigned int uid)
              0);
 
     p_enum_driver->single_thread.stage = ENUM_STAGE_GET_SHORT_DEV_DESC;
+    p_enum_driver->single_thread.timeout_retries = 0;
+    p_enum_driver->single_thread.end = ENUM_END_NONE;
     p_enum_driver->single_thread.dev_uid = uid;
     p_enum_driver->single_thread.dev_hdl = dev_hdl;
     p_enum_driver->single_thread.parent_dev_hdl = dev_info.parent.dev_hdl;
@@ -1246,10 +1521,12 @@ esp_err_t enum_start(unsigned int uid)
     // Save device handle to the URB transfer context
     p_enum_driver->constant.urb->transfer.context = (void *) dev_hdl;
     // Device params
-    memset(&p_enum_driver->single_thread.dev_params, 0, sizeof(enum_device_params_t));
-    p_enum_driver->single_thread.dev_params.bMaxPacketSize0 = (dev_info.speed == USB_SPEED_LOW)
-                                                              ? ENUM_WORST_CASE_MPS_LS
-                                                              : ENUM_WORST_CASE_MPS_FS_HS;
+    dev_params_init(dev_info.speed);
+
+    // MESHPUNK: the report line
+    char where[24];
+    usb_host_report("Enum %s: started, %s speed", enum_where(where, sizeof(where)),
+                    (dev_info.speed == USB_SPEED_HIGH) ? "high" : (dev_info.speed == USB_SPEED_FULL) ? "full" : "low");
 
     // Notify USB Host about starting enumeration process
     enum_event_data_t event_data = {
@@ -1270,6 +1547,12 @@ esp_err_t enum_start(unsigned int uid)
 esp_err_t enum_proceed(unsigned int uid)
 {
     ENUM_CHECK(p_enum_driver != NULL, ESP_ERR_INVALID_STATE);
+    // MESHPUNK: a reset completion that no enumeration awaits (the enumeration was canceled) is dropped
+    const bool awaited = p_enum_driver->single_thread.reset_pending;
+    p_enum_driver->single_thread.reset_pending = false;
+    if (!awaited) {
+        return ESP_OK;
+    }
     // Request processing
     p_enum_driver->constant.proc_req_cb(USB_PROC_REQ_SOURCE_ENUM, false, p_enum_driver->constant.proc_req_cb_arg);
     return ESP_OK;
@@ -1288,6 +1571,14 @@ esp_err_t enum_cancel(unsigned int uid)
     }
 
     p_enum_driver->single_thread.stage = ENUM_STAGE_CANCEL;
+    // MESHPUNK: why it ends, for stage_cancel()'s report line. The callers that are not the hub driver's
+    // disconnection (the filter, enum_end_for_free_all()) set the reason before the call.
+    if (p_enum_driver->single_thread.end == ENUM_END_NONE) {
+        p_enum_driver->single_thread.end = ENUM_END_GONE;
+    }
+    p_enum_driver->single_thread.end_stage = old_stage;
+    // MESHPUNK: a port reset still awaited is not any more (enum_proceed() then drops its completion)
+    p_enum_driver->single_thread.reset_pending = false;
 
     ESP_LOGV(ENUM_TAG, "[%d:%d] Cancel at %s",
              p_enum_driver->single_thread.parent_dev_addr,
@@ -1307,12 +1598,35 @@ esp_err_t enum_cancel(unsigned int uid)
         }
     }
 
-    // SECOND_RESET_COMPLETE is the exceptional stage, as it awaits the notification after port reset completion via the enum_proceed() call.
+    // SECOND_RESET_COMPLETE and RECOVERY_RESET_COMPLETE are the exceptional stages, as they await the notification after port reset completion via the enum_proceed() call.
     // Meanwhile, the device could be detached during the reset, thus the device disconnect comes instead of reset completion.
-    if (old_stage == ENUM_STAGE_SECOND_RESET_COMPLETE) {
+    if (old_stage == ENUM_STAGE_SECOND_RESET_COMPLETE || old_stage == ENUM_STAGE_RECOVERY_RESET_COMPLETE) {
         p_enum_driver->constant.proc_req_cb(USB_PROC_REQ_SOURCE_ENUM, false, p_enum_driver->constant.proc_req_cb_arg);
     }
 
+    return ESP_OK;
+}
+
+esp_err_t enum_end_for_free_all(void)
+{
+    // MESHPUNK: see enum.h
+    ENUM_CHECK(p_enum_driver != NULL, ESP_ERR_INVALID_STATE);
+
+    const enum_stage_t stage = p_enum_driver->single_thread.stage;
+    if (stage == ENUM_STAGE_IDLE || stage == ENUM_STAGE_CANCEL) {
+        return ESP_OK;
+    }
+    ENUM_ENTER_CRITICAL();
+    const bool inflight = p_enum_driver->dynamic.ctrl_xfer_inflight;
+    ENUM_EXIT_CRITICAL();
+    usb_device_handle_t dev_hdl = p_enum_driver->single_thread.dev_hdl;
+
+    p_enum_driver->single_thread.end = ENUM_END_STOPPED;
+    ESP_ERROR_CHECK(enum_cancel(p_enum_driver->single_thread.dev_uid));
+    if (inflight && dev_hdl != NULL) {
+        // The transfer in flight returns canceled through enum_control_transfer_complete(); the cancel stage runs then
+        ESP_ERROR_CHECK(usbh_dev_cancel_ctrl_xfers(dev_hdl));
+    }
     return ESP_OK;
 }
 
@@ -1320,8 +1634,39 @@ esp_err_t enum_process(void)
 {
     ENUM_CHECK(p_enum_driver != NULL, ESP_ERR_INVALID_STATE);
 
+    ENUM_ENTER_CRITICAL();
+    const bool ctrl_xfer_inflight = p_enum_driver->dynamic.ctrl_xfer_inflight;
+    const bool ctrl_xfer_timed_out = p_enum_driver->dynamic.ctrl_xfer_timed_out;
+    ENUM_EXIT_CRITICAL();
+
+    // The stage can only proceed once the in-flight transfer has returned via enum_control_transfer_complete()
+    if (ctrl_xfer_inflight) {
+        if (ctrl_xfer_timed_out) {
+            ESP_LOGW(ENUM_TAG, "Control transfer timeout (%d ms) at %s, cancel transfer",
+                     ENUM_CTRL_TRANSFER_TIMEOUT_MS,
+                     enum_stage_strings[p_enum_driver->single_thread.stage]);
+            // Canceled transfer returns through the completion callback
+            esp_err_t ret = usbh_dev_cancel_ctrl_xfers(p_enum_driver->single_thread.dev_hdl);
+            if (ret != ESP_OK) {
+                ESP_LOGE(ENUM_TAG, "Failed to cancel control transfer: %s", esp_err_to_name(ret));
+            }
+        }
+        return ESP_OK;
+    }
+
+    // MESHPUNK: the stage can only proceed once the requested port reset has completed (enum_proceed()). The reset
+    // ends with its completion or with the device's or the hub's disconnection (enum_cancel()).
+    if (p_enum_driver->single_thread.reset_pending) {
+        return ESP_OK;
+    }
+
     esp_err_t res = ESP_FAIL;
     enum_stage_t stage = p_enum_driver->single_thread.stage;
+
+    if (stage == ENUM_STAGE_IDLE) {
+        // MESHPUNK: a processing request left over from a timeout or a cancel whose enumeration has ended since
+        return ESP_OK;
+    }
 
     switch (stage) {
     // Transfer submission stages
@@ -1369,7 +1714,7 @@ esp_err_t enum_process(void)
         break;
     case ENUM_STAGE_SECOND_RESET:
         // We need to wait Hub driver to finish port reset
-        res = second_reset_request();
+        res = port_reset_request();
         break;
     case ENUM_STAGE_SECOND_RESET_COMPLETE:
         // Second reset complete
@@ -1381,14 +1726,42 @@ esp_err_t enum_process(void)
     case ENUM_STAGE_COMPLETE:
         res = stage_complete();
         break;
+    case ENUM_STAGE_RECOVERY_RESET:
+        res = recovery_reset_request();
+        break;
+    case ENUM_STAGE_RECOVERY_RESET_COMPLETE:
+        res = ESP_OK;
+        break;
     default:
         // Should never occur
         abort();
         break;
     }
 
+    // MESHPUNK: the filter's refusal in select_active_configuration() calls
+    // enum_cancel(), which leaves the state machine at ENUM_STAGE_CANCEL with
+    // the device closed. That stage is processed next. set_next_stage() takes
+    // the stage it finds for the one that just ran: it would read
+    // ENUM_STAGE_CANCEL as finished and go to idle, stage_cancel() would not
+    // run and the hub driver would get no ENUM_EVENT_CANCELED. The port would
+    // stay enabled with its device, first in ext_port.c's list, and no later
+    // port of that hub would be handled.
+    if (stage == ENUM_STAGE_SELECT_CONFIG && p_enum_driver->single_thread.stage == ENUM_STAGE_CANCEL) {
+        p_enum_driver->constant.proc_req_cb(USB_PROC_REQ_SOURCE_ENUM, false, p_enum_driver->constant.proc_req_cb_arg);
+        return ESP_OK;
+    }
+
     // Set nest stage of enumeration process, based on the stage pass result
-    if (set_next_stage(res == ESP_OK)) {
+    bool need_process;
+    if (res == ESP_ERR_TIMEOUT) {
+        need_process = set_restart_stage("timed out");
+    } else if (res != ESP_OK && stage == ENUM_STAGE_CHECK_SHORT_DEV_DESC) {
+        // MESHPUNK: a failed first request restarts the enumeration the same way, with the same count
+        need_process = set_restart_stage(enum_status_name(p_enum_driver->constant.urb->transfer.status));
+    } else {
+        need_process = set_next_stage(res == ESP_OK);
+    }
+    if (need_process) {
         p_enum_driver->constant.proc_req_cb(USB_PROC_REQ_SOURCE_ENUM, false, p_enum_driver->constant.proc_req_cb_arg);
     }
 

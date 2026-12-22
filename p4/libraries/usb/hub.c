@@ -47,7 +47,10 @@ typedef enum {
     HUB_DRIVER_ACTION_ROOT_REQ            = (1 << 1),
 #if ENABLE_USB_HUBS
     HUB_DRIVER_ACTION_EXT_HUB             = (1 << 6),
-    HUB_DRIVER_ACTION_EXT_PORT            = (1 << 7)
+    HUB_DRIVER_ACTION_EXT_PORT            = (1 << 7),
+    // MESHPUNK: a host channel came free (hub_channel_freed()). A bit of the 8 that the driver object's actions field
+    // holds
+    HUB_DRIVER_ACTION_CHANNEL_FREED       = (1 << 2),
 #endif // ENABLE_USB_HUBS
 } hub_flag_action_t;
 
@@ -359,8 +362,24 @@ static void ext_port_event_callback(ext_port_hdl_t port_hdl, ext_port_event_data
             }
         }
 
-        if (dev_tree_node_new(event_data->connected.parent_dev_hdl, event_data->connected.parent_port_num, port_speed) != ESP_OK) {
+        esp_err_t add_err = dev_tree_node_new(event_data->connected.parent_dev_hdl, event_data->connected.parent_port_num, port_speed);
+        if (add_err != ESP_OK) {
             ESP_LOGE(HUB_DRIVER_TAG, "Failed to add new downstream device");
+            // MESHPUNK: the report line, with the channel counts (a control pipe needs a free channel)
+            int total = 0, in_use = 0;
+            hcd_port_get_channels(p_hub_driver_obj->constant.root_port_hdl, &total, &in_use);
+            if (add_err == ESP_ERR_NOT_SUPPORTED) {
+                // MESHPUNK: hcd_pipe_alloc() refuses a device's control pipe with ESP_ERR_NOT_SUPPORTED only when no
+                // channel is free. The port is disabled and its device waits: when a channel comes free
+                // (hub_channel_freed()), the port is reset and the device announced again.
+                usb_host_report("Hub %u port %u: no free channel (%d of %d in use); device waits",
+                                parent_dev_info.dev_addr, event_data->connected.parent_port_num, in_use, total);
+                ext_hub_port_wait_channel(ext_hub_hdl, event_data->connected.parent_port_num);
+                break;
+            }
+            usb_host_report("Hub %u port %u: device not added (%s; %d of %d channels in use)",
+                            parent_dev_info.dev_addr, event_data->connected.parent_port_num,
+                            esp_err_to_name(add_err), in_use, total);
             goto new_ds_dev_err;
         }
         break;
@@ -391,18 +410,28 @@ static void root_port_handle_events(hcd_port_handle_t root_port_hdl)
         // Nothing to do
         break;
     case HCD_PORT_EVENT_CONNECTION: {
-        if (hcd_port_command(root_port_hdl, HCD_PORT_CMD_RESET) != ESP_OK) {
+        esp_err_t err = hcd_port_command(root_port_hdl, HCD_PORT_CMD_RESET);
+        if (err != ESP_OK) {
             ESP_LOGE(HUB_DRIVER_TAG, "Root port reset failed");
+            usb_host_report("Board port: reset failed (%s)", esp_err_to_name(err));    // MESHPUNK
             goto reset_err;
         }
         ESP_LOGD(HUB_DRIVER_TAG, "Root port reset");
         usb_speed_t speed;
-        if (hcd_port_get_speed(p_hub_driver_obj->constant.root_port_hdl, &speed) != ESP_OK) {
+        err = hcd_port_get_speed(p_hub_driver_obj->constant.root_port_hdl, &speed);
+        if (err != ESP_OK) {
+            usb_host_report("Board port: no speed after the reset (%s)", esp_err_to_name(err));    // MESHPUNK
             goto new_dev_err;
         }
 
-        if (dev_tree_node_new(NULL, 0, speed) != ESP_OK) {
+        err = dev_tree_node_new(NULL, 0, speed);
+        if (err != ESP_OK) {
             ESP_LOGE(HUB_DRIVER_TAG, "Failed to add new device");
+            // MESHPUNK: the report line, with the channel counts (a control pipe needs a free channel)
+            int total = 0, in_use = 0;
+            hcd_port_get_channels(root_port_hdl, &total, &in_use);
+            usb_host_report("Board port: device not added (%s; %d of %d channels in use)", esp_err_to_name(err),
+                            in_use, total);
             goto new_dev_err;
         }
 
@@ -420,6 +449,10 @@ reset_err:
     case HCD_PORT_EVENT_DISCONNECTION:
     case HCD_PORT_EVENT_ERROR:
     case HCD_PORT_EVENT_OVERCURRENT: {
+        // MESHPUNK: the report line names the event
+        usb_host_report("Board port: %s", (port_event == HCD_PORT_EVENT_DISCONNECTION) ? "disconnection" :
+                        (port_event == HCD_PORT_EVENT_ERROR) ? "port error, the controller disabled the port" :
+                        "overcurrent");
         bool port_has_device = false;
         HUB_DRIVER_ENTER_CRITICAL();
         switch (p_hub_driver_obj->dynamic.root_port_state) {
@@ -440,7 +473,12 @@ reset_err:
         HUB_DRIVER_EXIT_CRITICAL();
 
         if (port_has_device) {
-            ESP_ERROR_CHECK(dev_tree_node_dev_gone(NULL, 0));
+            // MESHPUNK (esp-usb 1.4.1, commit e9b2c88): NOT_FOUND when the device was freed and its node removed
+            // through the recycle path before this disconnection was handled
+            const esp_err_t ret = dev_tree_node_dev_gone(NULL, 0);
+            if (ret != ESP_OK && ret != ESP_ERR_NOT_FOUND) {
+                ESP_ERROR_CHECK(ret);
+            }
         }
 
         break;
@@ -686,6 +724,15 @@ esp_err_t hub_root_stop(void)
     return ret;
 }
 
+esp_err_t hub_root_get_channels(int *total, int *in_use)
+{
+    // MESHPUNK: see hub.h
+    HUB_DRIVER_ENTER_CRITICAL();
+    HUB_DRIVER_CHECK_FROM_CRIT(p_hub_driver_obj != NULL, ESP_ERR_INVALID_STATE);
+    HUB_DRIVER_EXIT_CRITICAL();
+    return hcd_port_get_channels(p_hub_driver_obj->constant.root_port_hdl, total, in_use);
+}
+
 esp_err_t hub_port_recycle(usb_device_handle_t parent_dev_hdl, uint8_t parent_port_num, unsigned int dev_uid)
 {
     HUB_DRIVER_ENTER_CRITICAL();
@@ -848,6 +895,18 @@ esp_err_t hub_notify_all_free(void)
 
     return ESP_OK;
 }
+
+esp_err_t hub_channel_freed(void)
+{
+    // MESHPUNK: see hub.h
+    HUB_DRIVER_ENTER_CRITICAL();
+    HUB_DRIVER_CHECK_FROM_CRIT(p_hub_driver_obj != NULL, ESP_ERR_INVALID_STATE);
+    p_hub_driver_obj->dynamic.flags.actions |= HUB_DRIVER_ACTION_CHANNEL_FREED;
+    HUB_DRIVER_EXIT_CRITICAL();
+
+    p_hub_driver_obj->constant.proc_req_cb(USB_PROC_REQ_SOURCE_HUB, false, p_hub_driver_obj->constant.proc_req_cb_arg);
+    return ESP_OK;
+}
 #endif // ENABLE_USB_HUBS
 
 esp_err_t hub_process(void)
@@ -859,6 +918,10 @@ esp_err_t hub_process(void)
 
     while (action_flags) {
 #if ENABLE_USB_HUBS
+        if (action_flags & HUB_DRIVER_ACTION_CHANNEL_FREED) {
+            // MESHPUNK: the devices waiting for a free channel are tried again
+            ESP_ERROR_CHECK(ext_port_channel_freed());
+        }
         if (action_flags & HUB_DRIVER_ACTION_EXT_PORT) {
             ESP_ERROR_CHECK(ext_port_process());
         }

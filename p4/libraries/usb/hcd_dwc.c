@@ -64,6 +64,11 @@
 #define XFER_LIST_LEN_ISOC                      64  // Implement longer ISOC transfer list to give us enough space for additional timing margin
 #define XFER_LIST_ISOC_MARGIN                   3   // The 1st ISOC transfer is scheduled 3 (micro)frames later so we have enough timing margin
 
+// MESHPUNK: port_t.ls_gate: the least of the frame left when a low-speed-via-hub stage is started (a start-of-frame
+// interrupt served later than this waits for the next start of frame). It places a stage's first packet: a stage of
+// one packet takes up to 170 us on the bus, and a data stage of several packets runs on over the frames it needs.
+#define LS_GATE_MIN_FRAME_LEFT_US               600
+
 // ------------------------ Internal --------------------------
 
 /**
@@ -218,6 +223,14 @@ struct pipe_obj {
     hcd_pipe_callback_t callback;
     void *callback_arg;
     void *context;
+    // MESHPUNK: an activation kept by the port's low-speed gate (port_t.ls_gate), started later as given here
+    struct {
+        bool held;                          // In the port's ls_gate.held list
+        void *xfer_desc_list;
+        int desc_list_len;
+        uint32_t start_idx;
+        TAILQ_ENTRY(pipe_obj) entry;        // Entry in the port's ls_gate.held list
+    } gate;
 };
 
 /**
@@ -258,6 +271,17 @@ struct port_obj {
     SemaphoreHandle_t port_mux;
     void *context;
     intr_handle_t isr_hdl;       // Interrupt handle for this root port (USB-OTG peripheral)
+    /*
+    MESHPUNK: the low-speed gate. A control stage of a low-speed device behind a full-speed hub (ep_char.ls_via_fs_hub)
+    is kept until a start of frame (_gate_sof()), and no other control or bulk transfer starts while it waits or runs:
+    those activations are kept too and start when the low-speed stage ends or is dropped (_gate_release()).
+    Transfers already running go on. Interrupt and isochronous activations are not kept.
+    */
+    struct {
+        TAILQ_HEAD(tailhead_gate_held, pipe_obj) held;  // Kept activations, in the order they came
+        int ls_held;                // Low-speed-via-hub stages among them
+        pipe_t *ls_run;             // The low-speed-via-hub stage on the bus
+    } ls_gate;
 };
 
 /**
@@ -319,6 +343,201 @@ static inline void cache_sync_data_buffer(pipe_t *pipe, urb_t *urb, bool done)
     }
 }
 #endif // SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE
+
+// ------------------- Low-speed gate ----------------------
+
+/**
+ * @brief MESHPUNK: Whether the low-speed gate applies to a pipe's activations: control and bulk (non-periodic)
+ *
+ * @param pipe Pipe object
+ * @return true Control or bulk pipe
+ */
+static inline bool _gate_nonperiodic(pipe_t *pipe)
+{
+    return pipe->ep_char.type == USB_DWC_XFER_TYPE_CTRL || pipe->ep_char.type == USB_DWC_XFER_TYPE_BULK;
+}
+
+/**
+ * @brief MESHPUNK: Enable the start-of-frame interrupt for the low-speed gate
+ *
+ * A start of frame flagged before now (GINTSTS.Sof is set at every start of frame, masked or not) is cleared first, so
+ * the interrupt comes at the next start of frame.
+ *
+ * @param port Port object
+ */
+static inline void _gate_sof_enable(port_t *port)
+{
+    port->hal->dev->gintsts_reg.val = USB_DWC_LL_INTR_CORE_SOF;
+    usb_dwc_ll_gintmsk_en_intrs(port->hal->dev, USB_DWC_LL_INTR_CORE_SOF);
+}
+
+/**
+ * @brief MESHPUNK: Disable the start-of-frame interrupt of the low-speed gate
+ *
+ * @param port Port object
+ */
+static inline void _gate_sof_disable(port_t *port)
+{
+    usb_dwc_ll_gintmsk_dis_intrs(port->hal->dev, USB_DWC_LL_INTR_CORE_SOF);
+}
+
+/**
+ * @brief MESHPUNK: Remove a kept activation from the low-speed gate's list (port_t.ls_gate)
+ *
+ * @param port Port object
+ * @param pipe Pipe object, kept (pipe->gate.held)
+ */
+static void _gate_unhold(port_t *port, pipe_t *pipe)
+{
+    TAILQ_REMOVE(&port->ls_gate.held, pipe, gate.entry);
+    pipe->gate.held = false;
+    if (pipe->ep_char.ls_via_fs_hub) {
+        port->ls_gate.ls_held--;
+        if (port->ls_gate.ls_held == 0) {
+            _gate_sof_disable(port);
+        }
+    }
+}
+
+/**
+ * @brief MESHPUNK: Activate a pipe's channel through the low-speed gate (port_t.ls_gate)
+ *
+ * In place of usb_dwc_hal_chan_activate() where a buffer is executed (_buffer_exec(), _buffer_exec_cont()). A control
+ * stage of a low-speed device behind a full-speed hub is kept for a start of frame (_gate_sof()); any other control or
+ * bulk activation is kept while such a stage waits or runs, and started when the stage's channel event comes
+ * (_gate_release()). Interrupt and isochronous activations start at once. Called in the critical section (task or
+ * ISR).
+ *
+ * @param pipe Pipe object
+ * @param xfer_desc_list Transfer descriptor list
+ * @param desc_list_len Its length
+ * @param start_idx The descriptor to start from
+ */
+static void _gate_activate(pipe_t *pipe, void *xfer_desc_list, int desc_list_len, uint32_t start_idx)
+{
+    port_t *port = pipe->port;
+    if (_gate_nonperiodic(pipe) &&
+            (pipe->ep_char.ls_via_fs_hub || port->ls_gate.ls_held > 0 || port->ls_gate.ls_run != NULL)) {
+        assert(!pipe->gate.held);
+        pipe->gate.held = true;
+        pipe->gate.xfer_desc_list = xfer_desc_list;
+        pipe->gate.desc_list_len = desc_list_len;
+        pipe->gate.start_idx = start_idx;
+        TAILQ_INSERT_TAIL(&port->ls_gate.held, pipe, gate.entry);
+        if (pipe->ep_char.ls_via_fs_hub) {
+            port->ls_gate.ls_held++;
+            if (port->ls_gate.ls_held == 1) {
+                _gate_sof_enable(port);
+            }
+        }
+        return;
+    }
+    usb_dwc_hal_chan_activate(pipe->chan_obj, xfer_desc_list, desc_list_len, start_idx);
+}
+
+/**
+ * @brief MESHPUNK: Start the kept activations of the pipes that are not low-speed via hub, in the order they came
+ *
+ * Called when the low-speed-via-hub stage on the bus has had its channel event. A low-speed-via-hub stage still kept
+ * waits for the next start of frame (_gate_sof()).
+ *
+ * @param port Port object
+ */
+static void _gate_release(port_t *port)
+{
+    if (!port->flags.conn_dev_ena) {
+        return;     // No valid port: the kept activations stay until their pipes are halted (_gate_forget())
+    }
+    pipe_t *pipe = TAILQ_FIRST(&port->ls_gate.held);
+    while (pipe != NULL) {
+        pipe_t *next = TAILQ_NEXT(pipe, gate.entry);
+        if (!pipe->ep_char.ls_via_fs_hub) {
+            _gate_unhold(port, pipe);
+            usb_dwc_hal_chan_activate(pipe->chan_obj, pipe->gate.xfer_desc_list, pipe->gate.desc_list_len,
+                                      pipe->gate.start_idx);
+        }
+        pipe = next;
+    }
+}
+
+/**
+ * @brief MESHPUNK: The length of a full-speed frame (1 ms) in PHY clocks, the unit of HFNUM.FrRem
+ *
+ * From the PHY's clock: 48 MHz for the full-speed PHY (usb_dwc_ll_hcfg_set_fsls_phy_clock() with a full-speed
+ * device on the port), and for the UTMI PHY 30 MHz with its 16-bit interface (GUSBCFG.PHYIf 1), 60 MHz with the
+ * 8-bit one. HFIR.FrInt is not read: on the UTMI PHY nothing writes it (usb_dwc_hal_port_enable()) and it holds its
+ * reset value, 60000, while the frames are 30000 clocks long (measured on an ESP32-P4 in full/low-speed-only mode:
+ * FrRem 28739 to 29957 at the start-of-frame interrupt).
+ *
+ * @param port Port object, with a full-speed device on it (a low-speed-via-hub pipe exists)
+ * @return PHY clocks in a frame
+ */
+static inline uint32_t _gate_frame_clocks(port_t *port)
+{
+    if (port->hal->constant_config.hsphy_type == 0) {
+        return 48000;
+    }
+    return port->hal->dev->gusbcfg_reg.phyif ? 30000 : 60000;
+}
+
+/**
+ * @brief MESHPUNK: Start of frame: start the first kept low-speed-via-hub stage, when none is on the bus and at least
+ *        LS_GATE_MIN_FRAME_LEFT_US of the frame is left
+ *
+ * Called at the end of the main ISR, in the critical section, when GINTSTS.Sof was set and no low-speed-via-hub stage
+ * was on the bus as the ISR began (so a stage that ends in that ISR's run has the next one wait for the next start of
+ * frame). Otherwise the stage waits for the next start of frame.
+ *
+ * @param port Port object
+ */
+static void _gate_sof(port_t *port)
+{
+    if (port->ls_gate.ls_run != NULL || port->ls_gate.ls_held == 0 || !port->flags.conn_dev_ena) {
+        return;
+    }
+    if (usb_dwc_ll_hfnum_get_frame_time_rem(port->hal->dev) * 1000 <
+            (uint32_t)LS_GATE_MIN_FRAME_LEFT_US * _gate_frame_clocks(port)) {
+        return;
+    }
+    pipe_t *pipe;
+    TAILQ_FOREACH(pipe, &port->ls_gate.held, gate.entry) {
+        if (pipe->ep_char.ls_via_fs_hub) {
+            break;
+        }
+    }
+    assert(pipe != NULL);
+    _gate_unhold(port, pipe);
+    port->ls_gate.ls_run = pipe;
+    usb_dwc_hal_chan_activate(pipe->chan_obj, pipe->gate.xfer_desc_list, pipe->gate.desc_list_len,
+                              pipe->gate.start_idx);
+}
+
+/**
+ * @brief MESHPUNK: The low-speed gate forgets a pipe that is halted without a channel event (_pipe_cmd_halt())
+ *
+ * A kept activation is dropped: its channel was never active, so the HAL reports it halted at once. The low-speed
+ * stage on the bus is halted without an event only on a port that is no longer valid: on a valid port its channel is
+ * active, and the HAL clears a channel's active flag only with an event. When a low-speed-via-hub stage leaves the
+ * gate here and none is on the bus, the kept activations of the other pipes start, as at a stage's channel event
+ * (on a port that is no longer valid they stay until their pipes are halted, _gate_release()).
+ *
+ * @param pipe Pipe object
+ */
+static void _gate_forget(pipe_t *pipe)
+{
+    port_t *port = pipe->port;
+    const bool ls_left = pipe->ep_char.ls_via_fs_hub && (pipe->gate.held || port->ls_gate.ls_run == pipe);
+    if (pipe->gate.held) {
+        _gate_unhold(port, pipe);
+    }
+    if (port->ls_gate.ls_run == pipe) {
+        assert(!port->flags.conn_dev_ena);
+        port->ls_gate.ls_run = NULL;
+    }
+    if (ls_left && port->ls_gate.ls_run == NULL) {
+        _gate_release(port);
+    }
+}
 
 // ------------------- Buffer Control ----------------------
 
@@ -397,9 +616,8 @@ static inline bool _buffer_check_done(pipe_t *pipe)
     }
     // The HW can't handle two transactions with preamble in one frame.
     // TODO: IDF-12986
-    if (pipe->ep_char.ls_via_fs_hub) {
-        esp_rom_delay_us(1000);
-    }
+    // MESHPUNK: no 1 ms wait here: the low-speed gate (port_t.ls_gate) starts the next stage of a low-speed-via-hub
+    // transfer at a later start of frame
     dma_buffer_block_t *buffer_inflight = pipe->buffers[pipe->multi_buffer_control.rd_idx];
     return (buffer_inflight->flags.ctrl.cur_stg == 2);
 }
@@ -547,8 +765,9 @@ static bool _port_check_all_pipes_halted(port_t *port);
  *
  * @note This function can block
  * @param port Port object
- * @return true A device is connected
- * @return false No device connected
+ * @return true A device is connected, port left in HCD_PORT_STATE_DISABLED
+ * @return false No device connected, port left in HCD_PORT_STATE_RECOVERY with the debounce lock kept engaged
+ *         until hcd_port_recover() (MESHPUNK, esp-usb PR #696)
  */
 static bool _port_debounce(port_t *port);
 
@@ -843,6 +1062,12 @@ static hcd_pipe_event_t _intr_hdlr_chan(pipe_t *pipe, usb_dwc_hal_chan_t *chan_o
 {
     usb_dwc_hal_chan_event_t chan_event = usb_dwc_hal_chan_decode_intr(chan_obj);
     hcd_pipe_event_t event = HCD_PIPE_EVENT_NONE;
+    // MESHPUNK: the low-speed-via-hub stage on the bus has its event: it leaves the gate before its next stage is
+    // activated below (that stage is kept for a start of frame), and the kept activations start at the end
+    const bool ls_stage_end = (chan_event != USB_DWC_HAL_CHAN_EVENT_NONE && pipe->port->ls_gate.ls_run == pipe);
+    if (ls_stage_end) {
+        pipe->port->ls_gate.ls_run = NULL;
+    }
 
     switch (chan_event) {
     case USB_DWC_HAL_CHAN_EVENT_CPLT: {
@@ -890,6 +1115,18 @@ static hcd_pipe_event_t _intr_hdlr_chan(pipe_t *pipe, usb_dwc_hal_chan_t *chan_o
         _buffer_done(pipe, stop_idx, pipe->last_event, false);
         // Parse the buffer
         _buffer_parse(pipe);
+        if (chan_obj->flags.halt_requested) {
+            /*
+            MESHPUNK: the error came ahead of a requested halt (_pipe_cmd_halt()). The HAL reports the error, not the
+            halt, and leaves its halt_requested set: the channel's next completion would then be read as a halt. The
+            pipe is halted by the error, which is what the halt's task waits for; ESP-IDF 5.5.6 notifies it only for
+            USB_DWC_HAL_CHAN_EVENT_HALT_REQ, so that task waited for good.
+            */
+            chan_obj->flags.halt_requested = 0;
+            if (pipe->task_waiting_pipe_notif != NULL) {
+                *yield |= _internal_pipe_event_notify(pipe, true);
+            }
+        }
         break;
     }
     case USB_DWC_HAL_CHAN_EVENT_HALT_REQ: {
@@ -914,6 +1151,9 @@ static hcd_pipe_event_t _intr_hdlr_chan(pipe_t *pipe, usb_dwc_hal_chan_t *chan_o
         abort();
         break;
     }
+    if (ls_stage_end) {
+        _gate_release(pipe->port);  // MESHPUNK: port_t.ls_gate
+    }
     return event;
 }
 
@@ -934,6 +1174,10 @@ static void intr_hdlr_main(void *arg)
     bool yield = false;
 
     HCD_ENTER_CRITICAL_ISR();
+    // MESHPUNK: a start of frame for the low-speed gate (port_t.ls_gate, _gate_sof()), read before the HAL's decode
+    // clears every core interrupt bit
+    const bool gate_sof = (port->ls_gate.ls_held > 0) && (port->ls_gate.ls_run == NULL) &&
+                          ((port->hal->dev->gintsts_reg.val & USB_DWC_LL_INTR_CORE_SOF) != 0);
     usb_dwc_hal_port_event_t hal_port_evt = usb_dwc_hal_decode_intr(port->hal);
     if (hal_port_evt == USB_DWC_HAL_PORT_EVENT_CHAN) {
         // Channel event. Cycle through each pending channel
@@ -961,6 +1205,9 @@ static void intr_hdlr_main(void *arg)
                 HCD_ENTER_CRITICAL_ISR();
             }
         }
+    }
+    if (gate_sof) {
+        _gate_sof(port);    // MESHPUNK: port_t.ls_gate
     }
     HCD_EXIT_CRITICAL_ISR();
 
@@ -1180,11 +1427,14 @@ static bool _port_debounce(port_t *port)
     bool is_connected = usb_dwc_hal_port_check_if_connected(port->hal);
     if (is_connected) {
         port->state = HCD_PORT_STATE_DISABLED;
+        // Debounce passed: re-enable connection/disconnection events
+        usb_dwc_hal_disable_debounce_lock(port->hal);
     } else {
-        port->state = HCD_PORT_STATE_DISCONNECTED;
+        // MESHPUNK (esp-usb PR #696): debounce failed, the device is already gone. Keep the debounce lock engaged
+        // (same as a regular disconnect): connection interrupts stay masked until the soft reset in port recovery,
+        // so no new connection event can be queued between the reported disconnection and the port recovery.
+        port->state = HCD_PORT_STATE_RECOVERY;
     }
-    // Disable debounce lock
-    usb_dwc_hal_disable_debounce_lock(port->hal);
     return is_connected;
 }
 
@@ -1225,14 +1475,6 @@ static esp_err_t _port_cmd_power_on(port_t *port)
     if (port->state == HCD_PORT_STATE_NOT_POWERED) {
         port->state = HCD_PORT_STATE_DISCONNECTED;
         usb_dwc_hal_port_init(port->hal);
-        if (port->fsls_only) {
-            /*
-            MESHPUNK: a full/low-speed only host. HCFG.FSLSSupp is programmed here, with the core in host mode and
-            before the port's first reset, on every power-on (so also after hcd_port_recover()'s core soft reset);
-            the core then answers no high-speed chirp, and a high-speed hub runs at full speed.
-            */
-            usb_dwc_ll_hcfg_set_fsls_supp_only(port->hal->dev);
-        }
         usb_dwc_hal_port_toggle_power(port->hal, true);
         ret = ESP_OK;
     } else {
@@ -1279,6 +1521,16 @@ static esp_err_t _port_cmd_reset(port_t *port)
     */
     port->state = HCD_PORT_STATE_RESETTING;
 
+    if (port->fsls_only) {
+        /*
+        MESHPUNK: a full/low-speed only host, as ESP-IDF master's usb_dwc_hal_port_toggle_reset(). HCFG.FSLSSupp is
+        programmed at the start of every port reset, where the device's speed is settled (a high-speed device chirps
+        during the reset): the core then answers no chirp, and a high-speed hub runs at full speed. A core soft reset
+        (hcd_port_recover()) clears HCFG; a connection, and with it this reset, comes only once the core is in host
+        mode again.
+        */
+        usb_dwc_ll_hcfg_set_fsls_supp_only(port->hal->dev);
+    }
     // Place the bus into the reset state. If the port was previously enabled, a disabled event will occur after this
     usb_dwc_hal_port_toggle_reset(port->hal, true);
     HCD_EXIT_CRITICAL();
@@ -1417,12 +1669,15 @@ esp_err_t hcd_port_init(int port_number, const hcd_port_config_t *port_config, h
     port_t *port_obj = s_hcd_obj->port_obj[port_number];
     TAILQ_INIT(&port_obj->pipes_idle_tailq);
     TAILQ_INIT(&port_obj->pipes_active_tailq);
+    TAILQ_INIT(&port_obj->ls_gate.held);    // MESHPUNK: port_t.ls_gate
+    port_obj->ls_gate.ls_held = 0;
+    port_obj->ls_gate.ls_run = NULL;
     port_obj->state = HCD_PORT_STATE_NOT_POWERED;
     port_obj->last_event = HCD_PORT_EVENT_NONE;
     port_obj->callback = port_config->callback;
     port_obj->callback_arg = port_config->callback_arg;
     port_obj->context = port_config->context;
-    port_obj->fsls_only = port_config->fsls_only;   // MESHPUNK: applied at each power-on (_port_cmd_power_on())
+    port_obj->fsls_only = port_config->fsls_only;   // MESHPUNK: applied at each port reset (_port_cmd_reset())
 
     // USB-HAL's size is dependent on its configuration, namely on number of channels in the configuration
     // We must first initialize the HAL, to get the number of channels and then allocate memory for the channels
@@ -1531,6 +1786,18 @@ esp_err_t hcd_port_get_speed(hcd_port_handle_t port_hdl, usb_speed_t *speed)
     return ESP_OK;
 }
 
+esp_err_t hcd_port_get_channels(hcd_port_handle_t port_hdl, int *total, int *in_use)
+{
+    // MESHPUNK: see hcd.h
+    port_t *port = (port_t *)port_hdl;
+    HCD_CHECK(port != NULL && total != NULL && in_use != NULL, ESP_ERR_INVALID_ARG);
+    HCD_ENTER_CRITICAL();
+    *total = (int)port->hal->constant_config.chan_num_total;
+    *in_use = port->hal->channels.num_allocated;
+    HCD_EXIT_CRITICAL();
+    return ESP_OK;
+}
+
 hcd_port_event_t hcd_port_handle_event(hcd_port_handle_t port_hdl)
 {
     port_t *port = (port_t *)port_hdl;
@@ -1545,6 +1812,9 @@ hcd_port_event_t hcd_port_handle_event(hcd_port_handle_t port_hdl)
         case HCD_PORT_EVENT_CONNECTION: {
             if (_port_debounce(port)) {
                 ret = HCD_PORT_EVENT_CONNECTION;
+            } else {
+                // MESHPUNK (esp-usb PR #696): debounce failed, port in the recovery state, report the disconnection
+                ret = HCD_PORT_EVENT_DISCONNECTION;
             }
             break;
         }
@@ -1581,6 +1851,9 @@ esp_err_t hcd_port_recover(hcd_port_handle_t port_hdl)
     port->state = HCD_PORT_STATE_NOT_POWERED;
     port->last_event = HCD_PORT_EVENT_NONE;
     port->flags.val = 0;
+    // MESHPUNK: the low-speed gate is empty: every pipe is freed by now, and a pipe leaves the gate before it can be
+    // freed (hcd_pipe_free() needs no buffer executing)
+    assert(TAILQ_EMPTY(&port->ls_gate.held) && port->ls_gate.ls_held == 0 && port->ls_gate.ls_run == NULL);
 
     // Clear the frame list. We set the frame list register and enable periodic scheduling after a successful reset
     memset(port->frame_list, 0, FRAME_LIST_LEN * sizeof(uint32_t));
@@ -1760,7 +2033,8 @@ static void pipe_set_ep_char(const hcd_pipe_config_t *pipe_config, usb_transfer_
     if (pipe_idx > 0) {
         // TODO: remove warning after IDF-12986
         if (port_speed == USB_SPEED_FULL && pipe_config->dev_speed == USB_SPEED_LOW) {
-            ESP_LOGW(HCD_DWC_TAG, "Low-speed, extra delay will be applied in ISR");
+            // MESHPUNK: the low-speed gate (port_t.ls_gate) in place of the stock ISR delay
+            ESP_LOGW(HCD_DWC_TAG, "Low-speed via hub: control stages start at a start of frame (low-speed gate)");
             ep_char->ls_via_fs_hub = 1;
         }
     }
@@ -1807,6 +2081,7 @@ static esp_err_t _pipe_cmd_halt(pipe_t *pipe)
         assert(pipe->state == HCD_PIPE_STATE_HALTED);
     } else {
         // We are already halted, just need to update the state
+        _gate_forget(pipe);     // MESHPUNK: no channel event will come (port_t.ls_gate)
         usb_dwc_hal_chan_mark_halted(pipe->chan_obj);
         pipe->state = HCD_PIPE_STATE_HALTED;
     }
@@ -1871,6 +2146,9 @@ static esp_err_t _pipe_cmd_clear(pipe_t *pipe)
         ret = ESP_ERR_INVALID_STATE;
         goto exit;
     }
+    // MESHPUNK: a pipe halted with its activation kept by the low-speed gate (port_t.ls_gate) keeps that buffer
+    // executing until it is flushed; cleared without the flush, the pipe would be active with a buffer that never runs
+    assert(!pipe->multi_buffer_control.buffer_is_executing);
     // Update the pipe's state
     pipe->state = HCD_PIPE_STATE_ACTIVE;
     if (pipe->num_urb_pending > 0) {
@@ -2361,7 +2639,7 @@ static void IRAM_ATTR _buffer_exec(pipe_t *pipe)
     // Update buffer and multi buffer flags
     buffer_to_exec->status_flags.executing = 1;
     pipe->multi_buffer_control.buffer_is_executing = 1;
-    usb_dwc_hal_chan_activate(pipe->chan_obj, buffer_to_exec->xfer_desc_list, desc_list_len, start_idx);
+    _gate_activate(pipe, buffer_to_exec->xfer_desc_list, desc_list_len, start_idx);     // MESHPUNK: port_t.ls_gate
 }
 
 static void _buffer_exec_cont(pipe_t *pipe)
@@ -2392,7 +2670,8 @@ static void _buffer_exec_cont(pipe_t *pipe)
     // Continue the control transfer
     usb_dwc_hal_chan_set_dir(pipe->chan_obj, next_dir_is_in);
     usb_dwc_hal_chan_set_pid(pipe->chan_obj, next_pid);
-    usb_dwc_hal_chan_activate(pipe->chan_obj, buffer_inflight->xfer_desc_list, XFER_LIST_LEN_CTRL, buffer_inflight->flags.ctrl.cur_stg);
+    // MESHPUNK: port_t.ls_gate
+    _gate_activate(pipe, buffer_inflight->xfer_desc_list, XFER_LIST_LEN_CTRL, buffer_inflight->flags.ctrl.cur_stg);
 }
 
 static inline void _buffer_parse_ctrl(dma_buffer_block_t *buffer)

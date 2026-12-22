@@ -55,6 +55,8 @@ typedef struct {
         struct {
             usb_device_handle_t parent_dev_hdl; /**< Parent of the enumerating device */
             uint8_t parent_port_num;            /**< Parent port number of the enumerating device */
+            esp_err_t result;                   /**< MESHPUNK: set by the event's handler: ESP_OK when the reset was done or
+                                                     requested (enum_proceed() follows), else the reset was refused */
         } reset_req;                            /**< ENUM_EVENT_RESET_REQUIRED specific data */
 
         struct {
@@ -160,6 +162,21 @@ esp_err_t enum_proceed(unsigned int uid);
  *    - ESP_ERR_INVALID_STATE: Enumeration driver not installed, or enumeration process in not active
  */
 esp_err_t enum_cancel(unsigned int uid);
+
+/**
+ * @brief MESHPUNK: End the enumeration in progress, for usb_host_device_free_all()
+ *
+ * Cancels the enumeration in progress (enum_cancel()) and the control transfer it has in flight, so that its device
+ * object can be freed without waiting for the transfer or its timeout. Does nothing when no enumeration is in
+ * progress.
+ *
+ * @note Call from the task that handles the library's events (the enumeration driver is single threaded)
+ *
+ * @return
+ *    - ESP_OK: Enumeration ended, or none in progress
+ *    - ESP_ERR_INVALID_STATE: Enumeration driver not installed
+ */
+esp_err_t enum_end_for_free_all(void);
 
 /**
  * @brief Enumerator processing function

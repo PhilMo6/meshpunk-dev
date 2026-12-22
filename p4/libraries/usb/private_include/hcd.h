@@ -169,8 +169,8 @@ typedef struct {
     void *context;                          /**< Context variable used to associate the port with upper layer object */
     unsigned peripheral_idx;                /**< Index of USB peripheral this port belongs to. Index numbers are defined in USB_DWC_LL_GET_HW */
     bool fsls_only;                         /**< MESHPUNK (esp-usb 1.6.0's field): a High-Speed capable peripheral runs
-                                                 as a Full/Low-Speed only host (HCFG.FSLSSupp, programmed at every
-                                                 power-on of the port). No effect on Full-Speed only peripherals. */
+                                                 as a Full/Low-Speed only host (HCFG.FSLSSupp, programmed at each
+                                                 reset of the port). No effect on Full-Speed only peripherals. */
 } hcd_port_config_t;
 
 /**
@@ -305,6 +305,21 @@ hcd_port_state_t hcd_port_get_state(hcd_port_handle_t port_hdl);
  *    - ESP_ERR_INVALID_ARG: Invalid arguments
  */
 esp_err_t hcd_port_get_speed(hcd_port_handle_t port_hdl, usb_speed_t *speed);
+
+/**
+ * @brief MESHPUNK: Get the port's host channel counts
+ *
+ * A pipe holds one host channel from its allocation to its free.
+ *
+ * @param[in] port_hdl Port handle
+ * @param[out] total Channels the controller has
+ * @param[out] in_use Channels allocated now
+ *
+ * @return
+ *    - ESP_OK: Counts obtained
+ *    - ESP_ERR_INVALID_ARG: Invalid arguments
+ */
+esp_err_t hcd_port_get_channels(hcd_port_handle_t port_hdl, int *total, int *in_use);
 
 /**
  * @brief Handle a ports event

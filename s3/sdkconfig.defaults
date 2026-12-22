@@ -200,6 +200,16 @@ CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=4096
 # devices of their own. The driver has no transaction translator
 # (components/usb/ext_hub.c).
 CONFIG_USB_HOST_HUBS_SUPPORTED=y
+# Root port reset: USB 2.0 section 7.1.7.5 requires at least 50 ms from a root
+# port (TDRSTR); the library's default is 30.
+CONFIG_USB_HOST_RESET_HOLD_MS=50
+# Enumeration (s3/libraries/usb/MESHPUNK.md): a request that has not finished
+# in 1000 ms is canceled; the enumeration restarts after a port reset when a
+# request times out or the first request fails, at most 2 times (3 attempts).
+# USB 2.0 section 9.2.6.4 gives a device 500 ms for the first data packet of a
+# standard request.
+CONFIG_USB_HOST_ENUM_CTRL_TRANSFER_TIMEOUT_MS=1000
+CONFIG_USB_HOST_ENUM_TIMEOUT_RETRIES=2
 # Drive mode (src/usb/usb_msc_dev.cpp) uses esp_tinyusb's MSC class over the
 # MESHPUNK application medium (p4/libraries/esp_tinyusb/MESHPUNK.md), with
 # the S3 SDK's 4096-byte MSC buffer; the product strings are in

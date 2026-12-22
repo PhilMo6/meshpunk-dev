@@ -95,6 +95,19 @@ urb_t *urb_alloc(size_t data_buffer_size, int num_isoc_packets);
  */
 void urb_free(urb_t *urb);
 
+// ---------------------------------------------------- Reports --------------------------------------------------------
+
+/**
+ * @brief MESHPUNK: Send one report line to the user's report callback (usb_host_config_t.report_cb)
+ *
+ * - The line is formatted into a buffer of 96 bytes (longer lines are cut)
+ * - Does nothing when the library is not installed or no callback was given
+ * - Called only from the task that handles the library's events (enumeration and hub driver processing)
+ *
+ * @param[in] fmt printf format
+ */
+void usb_host_report(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
 #ifdef __cplusplus
 }
 #endif

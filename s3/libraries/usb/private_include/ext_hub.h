@@ -229,6 +229,26 @@ esp_err_t ext_hub_port_active(ext_hub_handle_t ext_hub_hdl, uint8_t port_num);
 esp_err_t ext_hub_port_disable(ext_hub_handle_t ext_hub_hdl, uint8_t port_num);
 
 /**
+ * @brief MESHPUNK: Indicate to the External Hub driver that a device's port should be disabled and its device wait
+ *        for a free channel
+ *
+ * The port is disabled as by ext_hub_port_disable(). When a channel comes free (ext_port_channel_freed()), the port
+ * is reset and the device is announced again.
+ *
+ * @param[in] ext_hub_hdl   External Hub handle
+ * @param[in] port_num      Port number
+ *
+ * @return
+ *    - ESP_OK: Device on the External hub's port can be disabled, and waits for a free channel
+ *    - ESP_ERR_NOT_ALLOWED: External Hub driver is not installed
+ *    - ESP_ERR_INVALID_ARG: Invalid argument
+ *    - ESP_ERR_INVALID_SIZE: External Hub port number out of the hub's range
+ *    - ESP_ERR_NOT_SUPPORTED: External Port Driver has not been installed
+ *    - ESP_ERR_INVALID_STATE: External Hub wasn't configured or suspended
+ */
+esp_err_t ext_hub_port_wait_channel(ext_hub_handle_t ext_hub_hdl, uint8_t port_num);
+
+/**
  * @brief Returns device speed of the device, attached to the port
  *
  * @param[in] ext_hub_hdl   External Hub handle

@@ -11,6 +11,8 @@ Warning: The USB Host Library API is still a beta version and may be subject to 
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <stdio.h>
+#include <stdarg.h>
 #include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -154,12 +156,29 @@ typedef struct {
         usb_phy_handle_t phy_handle;    // Will be NULL if host library is installed with skip_phy_setup
         void *enum_client;              // Pointer to Enum driver (acting as a client). Used to reroute completed USBH control transfers
         void *hub_client;               // Pointer to External Hub driver (acting as a client). Used to reroute completed USBH control transfers. NULL, when External Hub Driver not available.
+        usb_host_report_cb_t report_cb; // MESHPUNK: usb_host_config_t.report_cb
+        void *report_cb_arg;            // MESHPUNK: usb_host_config_t.report_cb_arg
     } constant;
 } host_lib_t;
 
 static host_lib_t *p_host_lib_obj = NULL;
 
 const char *USB_HOST_TAG = "USB HOST";
+
+void usb_host_report(const char *fmt, ...)
+{
+    // MESHPUNK: see usb_private.h
+    host_lib_t *host_lib_obj = p_host_lib_obj;
+    if (host_lib_obj == NULL || host_lib_obj->constant.report_cb == NULL) {
+        return;
+    }
+    char line[96];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    host_lib_obj->constant.report_cb(line, host_lib_obj->constant.report_cb_arg);
+}
 
 // ----------------------------------------------------- Helpers -------------------------------------------------------
 
@@ -342,6 +361,10 @@ static void usbh_event_callback(usbh_event_data_t *event_data, void *arg)
         hub_port_recycle(event_data->dev_free_data.parent_dev_hdl,
                          event_data->dev_free_data.port_num,
                          event_data->dev_free_data.dev_uid);
+#if ENABLE_USB_HUBS
+        // MESHPUNK: the device's control pipe was freed before this event: a device waiting for a channel is tried
+        ESP_ERROR_CHECK(hub_channel_freed());
+#endif // ENABLE_USB_HUBS
         break;
     }
     case USBH_EVENT_ALL_FREE: {
@@ -389,8 +412,10 @@ static void enum_event_callback(enum_event_data_t *event_data, void *arg)
         // Enumeration process started
         break;
     case ENUM_EVENT_RESET_REQUIRED:
-        // Device may be gone, don't need to verify result
-        hub_port_reset(event_data->reset_req.parent_dev_hdl, event_data->reset_req.parent_port_num);
+        // MESHPUNK: the result goes back to the enumerator (5.5.6 drops it: "Device may be gone, don't need to verify
+        // result"), which ends the enumeration on a refused reset instead of waiting for a completion that cannot come
+        event_data->reset_req.result = hub_port_reset(event_data->reset_req.parent_dev_hdl,
+                                                      event_data->reset_req.parent_port_num);
         break;
     case ENUM_EVENT_COMPLETED:
         // Notify port that device completed enumeration
@@ -458,6 +483,8 @@ esp_err_t usb_host_install(const usb_host_config_t *config)
     TAILQ_INIT(&host_lib_obj->mux_protected.client_tailq);
     host_lib_obj->constant.event_sem = event_sem;
     host_lib_obj->constant.mux_lock = mux_lock;
+    host_lib_obj->constant.report_cb = config->report_cb;           // MESHPUNK
+    host_lib_obj->constant.report_cb_arg = config->report_cb_arg;   // MESHPUNK
 
     /*
     Install each layer of the Host stack (listed below) from the lowest layer to the highest
@@ -749,6 +776,16 @@ esp_err_t usb_host_lib_set_root_port_power(bool enable)
     }
 
     return ret;
+}
+
+esp_err_t usb_host_lib_channels(int *total, int *in_use)
+{
+    // MESHPUNK: see usb_host.h
+    HOST_CHECK(total != NULL && in_use != NULL, ESP_ERR_INVALID_ARG);
+    HOST_ENTER_CRITICAL();
+    HOST_CHECK_FROM_CRIT(p_host_lib_obj != NULL, ESP_ERR_INVALID_STATE);
+    HOST_EXIT_CRITICAL();
+    return hub_root_get_channels(total, in_use);
 }
 
 // ------------------------------------------------ Client Functions ---------------------------------------------------
@@ -1062,12 +1099,31 @@ exit:
     return ret;
 }
 
+esp_err_t usb_host_device_cancel_control(usb_host_client_handle_t client_hdl, usb_device_handle_t dev_hdl)
+{
+    // MESHPUNK: see usb_host.h
+    HOST_CHECK(dev_hdl != NULL && client_hdl != NULL, ESP_ERR_INVALID_ARG);
+    client_t *client_obj = (client_t *)client_hdl;
+
+    HOST_ENTER_CRITICAL();
+    uint8_t dev_addr;
+    ESP_ERROR_CHECK(usbh_dev_get_addr(dev_hdl, &dev_addr));
+    const bool opened = _check_client_opened_device(client_obj, dev_addr);
+    HOST_EXIT_CRITICAL();
+    HOST_CHECK(opened, ESP_ERR_NOT_FOUND);
+
+    return usbh_dev_cancel_ctrl_xfers(dev_hdl);
+}
+
 esp_err_t usb_host_device_free_all(void)
 {
     HOST_ENTER_CRITICAL();
     HOST_CHECK_FROM_CRIT(p_host_lib_obj->dynamic.flags.num_clients == 0, ESP_ERR_INVALID_STATE);    // All clients must have been deregistered
     HOST_EXIT_CRITICAL();
     esp_err_t ret;
+    // MESHPUNK: an enumeration in progress ends now (its device is then freed like any other), instead of holding
+    // its device open until it completes or times out. Called from the task that handles the library's events.
+    ESP_ERROR_CHECK(enum_end_for_free_all());
 #if ENABLE_USB_HUBS
     hub_notify_all_free();
 #endif // ENABLE_USB_HUBS
@@ -1284,6 +1340,10 @@ static void ep_wrapper_free(usb_device_handle_t dev_hdl, ep_wrapper_t *ep_wrap)
     }
     // Free the underlying endpoint
     ESP_ERROR_CHECK(usbh_ep_free(ep_wrap->constant.ep_hdl));
+#if ENABLE_USB_HUBS
+    // MESHPUNK: the endpoint's channel is free: a device waiting for a channel is tried
+    ESP_ERROR_CHECK(hub_channel_freed());
+#endif // ENABLE_USB_HUBS
     // Free the endpoint wrapper item
     heap_caps_free(ep_wrap);
 }
@@ -1311,9 +1371,25 @@ static void interface_free(interface_t *intf_obj)
     heap_caps_free(intf_obj);
 }
 
-static esp_err_t interface_claim(client_t *client_obj, usb_device_handle_t dev_hdl, const usb_config_desc_t *config_desc, uint8_t bInterfaceNumber, uint8_t bAlternateSetting, interface_t **intf_obj_ret)
+// MESHPUNK: whether a claim's endpoint list names an endpoint address (no list: the claim takes every endpoint)
+static bool ep_addr_listed(const uint8_t *ep_addrs, int num_eps, uint8_t bEndpointAddress)
+{
+    if (ep_addrs == NULL) {
+        return true;
+    }
+    for (int i = 0; i < num_eps; i++) {
+        if (ep_addrs[i] == bEndpointAddress) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// MESHPUNK: ep_addrs and num_eps (usb_host_interface_claim_endpoints()); ep_addrs NULL allocates every endpoint
+static esp_err_t interface_claim(client_t *client_obj, usb_device_handle_t dev_hdl, const usb_config_desc_t *config_desc, uint8_t bInterfaceNumber, uint8_t bAlternateSetting, const uint8_t *ep_addrs, int num_eps, interface_t **intf_obj_ret)
 {
     esp_err_t ret;
+    int num_listed_allocd = 0;
     // We need to walk to configuration descriptor to find the correct interface descriptor, and each of its constituent endpoint descriptors
     // Find the interface descriptor and allocate the interface object
     int offset_intf;
@@ -1338,6 +1414,10 @@ static esp_err_t interface_claim(client_t *client_obj, usb_device_handle_t dev_h
             ret = ESP_ERR_NOT_FOUND;
             goto ep_alloc_err;
         }
+        // MESHPUNK: an endpoint the claim does not list is not allocated; its entry stays NULL
+        if (!ep_addr_listed(ep_addrs, num_eps, ep_desc->bEndpointAddress)) {
+            continue;
+        }
         // Allocate the endpoint wrapper item
         ep_wrapper_t *ep_wrap;
         ret = ep_wrapper_alloc(dev_hdl, ep_desc, intf_obj, &ep_wrap);
@@ -1346,12 +1426,22 @@ static esp_err_t interface_claim(client_t *client_obj, usb_device_handle_t dev_h
         }
         // Fill the interface object with the allocated endpoints
         intf_obj->constant.endpoints[i] = ep_wrap;
+        num_listed_allocd++;
+    }
+    // MESHPUNK: every listed address must be an endpoint of the alternate setting, listed once
+    if (ep_addrs != NULL && num_listed_allocd != num_eps) {
+        ESP_LOGE(USB_HOST_TAG, "Listed EP not found in Interface %d", bInterfaceNumber);
+        ret = ESP_ERR_NOT_FOUND;
+        goto ep_alloc_err;
     }
     // Add interface object to client (safe because we have already taken the mutex)
     TAILQ_INSERT_TAIL(&client_obj->mux_protected.interface_tailq, intf_obj, mux_protected.tailq_entry);
     // Add each endpoint wrapper item to the client's endpoint list
     HOST_ENTER_CRITICAL();
     for (int i = 0; i < intf_desc->bNumEndpoints; i++) {
+        if (intf_obj->constant.endpoints[i] == NULL) {
+            continue;   // MESHPUNK: not allocated by this claim
+        }
         TAILQ_INSERT_TAIL(&client_obj->dynamic.idle_ep_tailq, intf_obj->constant.endpoints[i], dynamic.tailq_entry);
     }
     HOST_EXIT_CRITICAL();
@@ -1393,6 +1483,9 @@ static esp_err_t interface_release(client_t *client_obj, usb_device_handle_t dev
     bool can_free = true;
     for (int i = 0; i < intf_obj->constant.intf_desc->bNumEndpoints; i++) {
         ep_wrapper_t *ep_wrap = intf_obj->constant.endpoints[i];
+        if (ep_wrap == NULL) {
+            continue;   // MESHPUNK: not allocated by the claim
+        }
         // Endpoint must not be on the pending list and must not have in-flight URBs
         if (ep_wrap->dynamic.num_urb_inflight != 0 || ep_wrap->dynamic.flags.pending) {
             can_free = false;
@@ -1406,6 +1499,9 @@ static esp_err_t interface_release(client_t *client_obj, usb_device_handle_t dev
     }
     // Proceed to remove all endpoint wrapper items from the list
     for (int i = 0; i < intf_obj->constant.intf_desc->bNumEndpoints; i++) {
+        if (intf_obj->constant.endpoints[i] == NULL) {
+            continue;   // MESHPUNK: not allocated by the claim
+        }
         TAILQ_REMOVE(&client_obj->dynamic.idle_ep_tailq, intf_obj->constant.endpoints[i], dynamic.tailq_entry);
     }
     HOST_EXIT_CRITICAL();
@@ -1425,9 +1521,9 @@ exit:
     return ret;
 }
 
-// ----------------------- Public --------------------------
-
-esp_err_t usb_host_interface_claim(usb_host_client_handle_t client_hdl, usb_device_handle_t dev_hdl, uint8_t bInterfaceNumber, uint8_t bAlternateSetting)
+// MESHPUNK: the body of usb_host_interface_claim() (ep_addrs NULL: every endpoint) and of
+// usb_host_interface_claim_endpoints()
+static esp_err_t host_interface_claim(usb_host_client_handle_t client_hdl, usb_device_handle_t dev_hdl, uint8_t bInterfaceNumber, uint8_t bAlternateSetting, const uint8_t *ep_addrs, int num_eps)
 {
     HOST_CHECK(client_hdl != NULL && dev_hdl != NULL, ESP_ERR_INVALID_ARG);
     client_t *client_obj = (client_t *)client_hdl;
@@ -1447,7 +1543,7 @@ esp_err_t usb_host_interface_claim(usb_host_client_handle_t client_hdl, usb_devi
     ESP_ERROR_CHECK(usbh_dev_get_config_desc(dev_hdl, &config_desc));
     interface_t *intf_obj;
     // Claim interface
-    ret = interface_claim(client_obj, dev_hdl, config_desc, bInterfaceNumber, bAlternateSetting, &intf_obj);
+    ret = interface_claim(client_obj, dev_hdl, config_desc, bInterfaceNumber, bAlternateSetting, ep_addrs, num_eps, &intf_obj);
     if (ret != ESP_OK) {
         ESP_LOGE(USB_HOST_TAG, "Claiming interface error: %s", esp_err_to_name(ret));
         goto exit;
@@ -1463,6 +1559,20 @@ exit:
     client_obj->dynamic.flags.taking_mux = 0;
     HOST_EXIT_CRITICAL();
     return ret;
+}
+
+// ----------------------- Public --------------------------
+
+esp_err_t usb_host_interface_claim(usb_host_client_handle_t client_hdl, usb_device_handle_t dev_hdl, uint8_t bInterfaceNumber, uint8_t bAlternateSetting)
+{
+    return host_interface_claim(client_hdl, dev_hdl, bInterfaceNumber, bAlternateSetting, NULL, 0);
+}
+
+esp_err_t usb_host_interface_claim_endpoints(usb_host_client_handle_t client_hdl, usb_device_handle_t dev_hdl, uint8_t bInterfaceNumber, uint8_t bAlternateSetting, const uint8_t *ep_addrs, int num_eps)
+{
+    // MESHPUNK: see usb_host.h
+    HOST_CHECK(ep_addrs != NULL && num_eps > 0, ESP_ERR_INVALID_ARG);
+    return host_interface_claim(client_hdl, dev_hdl, bInterfaceNumber, bAlternateSetting, ep_addrs, num_eps);
 }
 
 esp_err_t usb_host_interface_release(usb_host_client_handle_t client_hdl, usb_device_handle_t dev_hdl, uint8_t bInterfaceNumber)
