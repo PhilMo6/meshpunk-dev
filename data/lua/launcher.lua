@@ -98,8 +98,13 @@ function build_page(items, category)
                 local ok, s = pcall(rec.status)
                 if ok and s then label = tostring(s) end
             end
-            local open_btn = body:Button{w = 106, h = 40}
-            local open_lbl = open_btn:Label{text = label, align = lvgl.ALIGN.CENTER}
+            local open_btn = body:Button{w = 106, h = 40, pad_left = 4, pad_right = 4}
+            -- The endless scroll keeps its place when the text changes (a
+            -- recording's time does each second); text_align 2 = LV_TEXT_ALIGN_CENTER.
+            local open_lbl = open_btn:Label{
+                text = label, w = lvgl.PCT(100), align = lvgl.ALIGN.CENTER, text_align = 2,
+                long_mode = lvgl.LABEL_CONST.LONG_SCROLL_CIRCULAR,
+            }
             bind_tap(open_btn, function()
                 if app_name then apps.launch(app_name) end
             end)
