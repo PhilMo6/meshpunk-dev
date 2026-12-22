@@ -655,8 +655,8 @@ static void transform_a8(const uint8_t * src, int32_t src_w, int32_t src_h, int3
            ys_int + y_next >= 0 &&
            ys_int + y_next <= src_h - 1) {
 
-            lv_opa_t a_ver = src_tmp[x_next];
-            lv_opa_t a_hor = src_tmp[y_next * src_stride];
+            lv_opa_t a_ver = src_tmp[y_next * src_stride];   /* MESHPUNK: above or below, goes with ys_fract */
+            lv_opa_t a_hor = src_tmp[x_next];   /* MESHPUNK: beside, goes with xs_fract */
 
             if(a_ver != abuf[x]) a_ver = ((a_ver * ys_fract) + (abuf[x] * (0x100 - ys_fract))) >> 8;
             if(a_hor != abuf[x]) a_hor = ((a_hor * xs_fract) + (abuf[x] * (0x100 - xs_fract))) >> 8;
@@ -738,8 +738,8 @@ static void transform_l8_to_al88(const uint8_t * src, int32_t src_w, int32_t src
            ys_int + y_next >= 0 &&
            ys_int + y_next <= src_h - 1) {
 
-            lv_opa_t a_ver = src_tmp[x_next];
-            lv_opa_t a_hor = src_tmp[y_next * src_stride];
+            lv_opa_t a_ver = src_tmp[y_next * src_stride];   /* MESHPUNK: above or below, goes with ys_fract */
+            lv_opa_t a_hor = src_tmp[x_next];   /* MESHPUNK: beside, goes with xs_fract */
 
             if(a_ver != dest_al88[x].lumi) a_ver = ((a_ver * ys_fract) + (dest_al88[x].lumi * (0x100 - ys_fract))) >> 8;
             if(a_hor != dest_al88[x].lumi) a_hor = ((a_hor * xs_fract) + (dest_al88[x].lumi * (0x100 - xs_fract))) >> 8;
@@ -748,10 +748,10 @@ static void transform_l8_to_al88(const uint8_t * src, int32_t src_w, int32_t src
         else {
             /*Partially out of the image*/
             if((xs_int == 0 && x_next < 0) || (xs_int == src_w - 1 && x_next > 0)) {
-                dest_al88[x].alpha = (src_tmp[0] * (0xFF - xs_fract)) >> 8;
+                dest_al88[x].alpha = (0xff * (0xFF - xs_fract)) >> 8;   /* MESHPUNK: L8 has no alpha, the pixel is opaque */
             }
             else if((ys_int == 0 && y_next < 0) || (ys_int == src_h - 1 && y_next > 0)) {
-                dest_al88[x].alpha = (src_tmp[0] * (0xFF - ys_fract)) >> 8;
+                dest_al88[x].alpha = (0xff * (0xFF - ys_fract)) >> 8;   /* MESHPUNK: L8 has no alpha, the pixel is opaque */
             }
         }
     }
@@ -818,8 +818,8 @@ static void transform_l8_to_argb8888(const uint8_t * src, int32_t src_w, int32_t
            ys_int + y_next >= 0 &&
            ys_int + y_next <= src_h - 1) {
 
-            lv_opa_t a_ver = src_tmp[x_next];
-            lv_opa_t a_hor = src_tmp[y_next * src_stride];
+            lv_opa_t a_ver = src_tmp[y_next * src_stride];   /* MESHPUNK: above or below, goes with ys_fract */
+            lv_opa_t a_hor = src_tmp[x_next];   /* MESHPUNK: beside, goes with xs_fract */
 
             if(a_ver != src_tmp[0]) a_ver = ((a_ver * ys_fract) + (src_tmp[0] * (0x100 - ys_fract))) >> 8;
             if(a_hor != src_tmp[0]) a_hor = ((a_hor * xs_fract) + (src_tmp[0] * (0x100 - xs_fract))) >> 8;
@@ -828,10 +828,10 @@ static void transform_l8_to_argb8888(const uint8_t * src, int32_t src_w, int32_t
         else {
             /*Partially out of the image*/
             if((xs_int == 0 && x_next < 0) || (xs_int == src_w - 1 && x_next > 0)) {
-                dest_c32[x].alpha = (src_tmp[0] * (0xFF - xs_fract)) >> 8;
+                dest_c32[x].alpha = (0xff * (0xFF - xs_fract)) >> 8;   /* MESHPUNK: L8 has no alpha, the pixel is opaque */
             }
             else if((ys_int == 0 && y_next < 0) || (ys_int == src_h - 1 && y_next > 0)) {
-                dest_c32[x].alpha = (src_tmp[0] * (0xFF - ys_fract)) >> 8;
+                dest_c32[x].alpha = (0xff * (0xFF - ys_fract)) >> 8;   /* MESHPUNK: L8 has no alpha, the pixel is opaque */
             }
         }
     }
