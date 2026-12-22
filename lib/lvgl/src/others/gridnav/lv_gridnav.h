@@ -106,6 +106,14 @@ lv_obj_t * lv_gridnav_get_focused(lv_obj_t * cont);
  */
 bool lv_gridnav_focus_step(lv_obj_t * cont, bool forward);
 
+/**
+ * MESHPUNK: tells whether gridnav was added to `obj`, whether or not one of
+ * its children is focused.
+ * @param obj   an object
+ * @return      true: `obj` is a gridnav container
+ */
+bool lv_gridnav_is_container(lv_obj_t * obj);
+
 /**********************
  *      MACROS
  **********************/

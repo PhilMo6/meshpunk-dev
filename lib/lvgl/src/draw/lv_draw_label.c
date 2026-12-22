@@ -153,8 +153,13 @@ void lv_draw_label_iterate_characters(lv_draw_unit_t * draw_unit, const lv_draw_
     const lv_font_t * font = dsc->font;
     int32_t w;
 
-    lv_area_t clipped_area;
-    bool clip_ok = lv_area_intersect(&clipped_area, coords, draw_unit->clip_area);
+    /* MESHPUNK: letters reach out of their line, up to the label widget's extra draw size (a quarter
+     * line height). A clip area that holds only such a part (the next strip of a partial refresh)
+     * is drawn too: here, in the search for the first visible line, and at the end of the line loop. */
+    const int32_t letter_ext = lv_font_get_line_height(font) / 4;
+    lv_area_t clipped_area = *coords;
+    lv_area_increase(&clipped_area, letter_ext, letter_ext);
+    bool clip_ok = lv_area_intersect(&clipped_area, &clipped_area, draw_unit->clip_area);
     if(!clip_ok) return;
 
     lv_text_align_t align = dsc->align;
@@ -167,11 +172,10 @@ void lv_draw_label_iterate_characters(lv_draw_unit_t * draw_unit, const lv_draw_
         w = lv_area_get_width(coords);
     }
     else {
-        /*If EXPAND is enabled then not limit the text's width to the object's width*/
-        lv_point_t p;
-        lv_text_get_size(&p, dsc->text, dsc->font, dsc->letter_space, dsc->line_space, LV_COORD_MAX,
-                         dsc->flag);
-        w = p.x;
+        /*If EXPAND is enabled then not limit the text's width to the object's width.
+         *MESHPUNK: `w` is only handed to lv_text_get_next_line(), which does not read its
+         *max_width under LV_TEXT_FLAG_EXPAND, so the text is not measured here.*/
+        w = LV_COORD_MAX;
     }
 
     int32_t line_height_font = lv_font_get_line_height(font);
@@ -210,7 +214,7 @@ void lv_draw_label_iterate_characters(lv_draw_unit_t * draw_unit, const lv_draw_
                                                            dsc->flag);
 
     /*Go the first visible line*/
-    while(pos.y + line_height_font < draw_unit->clip_area->y1) {
+    while(pos.y + line_height_font + letter_ext < draw_unit->clip_area->y1) {
         /*Go to next line*/
         line_start = line_end;
         line_end += lv_text_get_next_line(&dsc->text[line_start], font, dsc->letter_space, w, NULL, dsc->flag);
@@ -278,6 +282,11 @@ void lv_draw_label_iterate_characters(lv_draw_unit_t * draw_unit, const lv_draw_
 #endif
 
         while(i < line_end - line_start) {
+            /* MESHPUNK: the letters of a line that start more than a line height right of the clip
+             * area are neither measured nor drawn. A decoration's line is drawn at the line's last
+             * letter, so a decorated text keeps the whole loop. */
+            if(pos.x > draw_unit->clip_area->x2 + line_height_font && dsc->decor == LV_TEXT_DECOR_NONE) break;
+
             uint32_t logical_char_pos = 0;
             if(sel_start != 0xFFFF && sel_end != 0xFFFF) {
 #if LV_USE_BIDI
@@ -366,7 +375,7 @@ void lv_draw_label_iterate_characters(lv_draw_unit_t * draw_unit, const lv_draw_
         /*Go the next line position*/
         pos.y += line_height;
 
-        if(pos.y > draw_unit->clip_area->y2) break;
+        if(pos.y - letter_ext > draw_unit->clip_area->y2) break;
     }
 
     if(draw_letter_dsc._draw_buf) lv_draw_buf_destroy(draw_letter_dsc._draw_buf);

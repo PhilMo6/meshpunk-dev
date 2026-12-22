@@ -26,6 +26,7 @@
 #include "../tick/lv_tick.h"
 #include "../stdlib/lv_string.h"
 #include "lv_obj_draw_private.h"
+#include "../widgets/label/lv_label.h" /* MESHPUNK: lv_label_focus_changed() */
 
 /*********************
  *      DEFINES
@@ -901,6 +902,9 @@ static void update_obj_state(lv_obj_t * obj, lv_state_t new_state)
     /*If there is no difference in styles there is nothing else to do*/
     if(cmp_res == LV_STYLE_STATE_CMP_SAME) {
         obj->state = new_state;
+#if LV_USE_LABEL
+        if((prev_state ^ new_state) & LV_STATE_FOCUSED) lv_label_focus_changed(obj); /* MESHPUNK */
+#endif
         return;
     }
 
@@ -965,6 +969,10 @@ static void update_obj_state(lv_obj_t * obj, lv_state_t new_state)
         lv_obj_invalidate(obj);
         lv_obj_refresh_ext_draw_size(obj);
     }
+
+#if LV_USE_LABEL
+    if((prev_state ^ new_state) & LV_STATE_FOCUSED) lv_label_focus_changed(obj); /* MESHPUNK */
+#endif
 }
 
 static bool obj_valid_child(const lv_obj_t * parent, const lv_obj_t * obj_to_find)

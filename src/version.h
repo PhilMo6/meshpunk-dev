@@ -988,6 +988,12 @@
 //                  holds it, given way to Bluetooth (src/radio/wifi_radio.h:
 //                  every Bluetooth start reports first, modem sleep is back
 //                  on before it; off again once the stack is down).
+//                  ALSO this level: label long modes `LABEL_CONST.
+//                  LONG_SCROLL_ONCE` (one pass for each new text, then while
+//                  selected) and `LONG_SCROLL_FOCUS` (while selected), nil on
+//                  older firmware; every scroll mode rests 1.5 s at each
+//                  start, runs at 40 px/s and shows dots at rest; LVGL's
+//                  animations stand still while the screen is dark.
 #define MESHPUNK_FW_API 17
 
 // BLE companion protocol identity (reported in the DEVICE_INFO frame — see

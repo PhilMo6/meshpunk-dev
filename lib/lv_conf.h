@@ -263,7 +263,12 @@
 #if LV_USE_LABEL
     #define LV_LABEL_TEXT_SELECTION 1
     #define LV_LABEL_LONG_TXT_HINT 1
-    #define LV_LABEL_WAIT_CHAR_COUNT 3
+    /* Circular scroll: spaces of the label's font between the text's end and its restart. */
+    #define LV_LABEL_WAIT_CHAR_COUNT 6
+    /* MESHPUNK: horizontal scroll of a label's text: pixels a second, and the
+     * rest at the start of each pass in ms (lv_label.c). */
+    #define LV_LABEL_SCROLL_SPEED 40
+    #define LV_LABEL_SCROLL_PAUSE 1500
 #endif
 
 #define LV_USE_LED        1

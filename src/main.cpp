@@ -1321,7 +1321,7 @@ static void disp_flush_cb(lv_display_t *disp, const lv_area_t *area,
 // exits so the screen/keyboard don't appear timed-out to the user.
 void wake_activity() {
   last_activity_ms = millis();
-  if (screen_timed_out) { display_dev_brightness(display_brightness); screen_timed_out = false; }
+  if (screen_timed_out) { display_dev_brightness(display_brightness); screen_timed_out = false; lv_anim_hold(false); }
   if (kbd_timed_out)    { input_dev_kbd_backlight(kbd_brightness); kbd_timed_out = false; }
 }
 
@@ -1333,7 +1333,7 @@ void firmware_note_activity(void) {
 }
 
 void firmware_wake_restore(void) {
-  if (screen_timed_out) { display_dev_brightness(display_brightness); screen_timed_out = false; }
+  if (screen_timed_out) { display_dev_brightness(display_brightness); screen_timed_out = false; lv_anim_hold(false); }
   if (kbd_timed_out)    { input_dev_kbd_backlight(kbd_brightness); kbd_timed_out = false; }
 }
 
@@ -5998,7 +5998,7 @@ void setupLuaVGL() {
     if (v < 0) v = 0; if (v > 65535) v = 65535;
     screen_timeout_secs = (uint16_t)v;
     last_activity_ms = millis();
-    if (screen_timed_out) { display_dev_brightness(display_brightness); screen_timed_out = false; }
+    if (screen_timed_out) { display_dev_brightness(display_brightness); screen_timed_out = false; lv_anim_hold(false); }
     firmware_prefs_save();
     lua_pushinteger(L, screen_timeout_secs);
     return 1;
@@ -8191,6 +8191,7 @@ static void standby_run() {
 
   display_dev_brightness(0);
   screen_timed_out = true;
+  lv_anim_hold(true);
   input_dev_kbd_backlight(0);
   kbd_timed_out = true;
   display_dev_sleep(true);      // the restore below repaints the UI on wake
@@ -8576,6 +8577,7 @@ void loop() {
     if (millis() - last_activity_ms > (uint32_t)screen_timeout_secs * 1000UL) {
       display_dev_brightness(0);
       screen_timed_out = true;
+      lv_anim_hold(true);   // LVGL's animations stand still while the screen is dark
     }
   }
   if (kbd_timeout_secs > 0 && !kbd_timed_out) {

@@ -53,6 +53,17 @@ struct lv_label_t {
     uint8_t expand : 1;                 /**< Ignore real width (used by the library with LV_LABEL_LONG_SCROLL) */
     uint8_t dot_tmp_alloc : 1;          /**< 1: dot is allocated, 0: dot directly holds up to 4 chars */
     uint8_t invalid_size_cache : 1;     /**< 1: Recalculate size and update cache */
+    /* MESHPUNK: horizontal scroll (lv_label.c) */
+    uint8_t scroll_over : 1;            /**< 1: the text is wider than the label's content box */
+    uint8_t scroll_once : 1;            /**< 1: LV_LABEL_LONG_SCROLL_ONCE owes this text its pass, or the pass runs */
+    uint8_t scroll_one_line : 1;        /**< 1: the text has no line break */
+    uint8_t scroll_ext_top;             /**< One-line text: pixels its letters reach above the font's line */
+    uint8_t scroll_ext_bottom;          /**< One-line text: pixels its letters reach below the font's line */
+    uint16_t scroll_skip_i;             /**< Moving text: byte index of the first letter that is drawn */
+    uint16_t scroll_skip_w;             /**< Moving text: width of the letters before `scroll_skip_i` */
+    uint16_t scroll_rest_w;             /**< At offset 0 the text is drawn this wide and dots follow. 0: drawn in full */
+    uint16_t scroll_text_hash;          /**< Hash of the text LV_LABEL_LONG_SCROLL_ONCE last saw */
+    int32_t scroll_dist;                /**< Circular modes: text width + gap, the distance of one pass. 0: no scroll */
 };
 
 

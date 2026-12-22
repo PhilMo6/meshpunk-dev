@@ -173,6 +173,8 @@ lvgl.LABEL = {
     LONG_SCROLL = 0,
     LONG_SCROLL_CIRCULAR = 0,
     LONG_CLIP = 0,
+    LONG_SCROLL_ONCE = 0,
+    LONG_SCROLL_FOCUS = 0,
 }
 
 --- @enum SCR_LOAD_ANIM

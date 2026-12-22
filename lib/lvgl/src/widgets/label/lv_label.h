@@ -51,6 +51,11 @@ typedef enum {
     LV_LABEL_LONG_SCROLL,           /**< Keep the size and roll the text back and forth*/
     LV_LABEL_LONG_SCROLL_CIRCULAR,  /**< Keep the size and roll the text circularly*/
     LV_LABEL_LONG_CLIP,             /**< Keep the size and clip the text out of it*/
+    /* MESHPUNK: the two modes below roll the text circularly like LV_LABEL_LONG_SCROLL_CIRCULAR,
+     * and only horizontally. The label's focus item is its nearest ancestor (or itself) in
+     * LV_STATE_FOCUSED that is not a gridnav container. */
+    LV_LABEL_LONG_SCROLL_ONCE,      /**< One pass for each new text, then at rest; rolls while its focus item is focused*/
+    LV_LABEL_LONG_SCROLL_FOCUS,     /**< At rest; rolls while its focus item is focused*/
 } lv_label_long_mode_t;
 
 #if LV_USE_OBJ_PROPERTY
@@ -114,6 +119,14 @@ void lv_label_set_text_static(lv_obj_t * obj, const char * text);
  *                      In LV_LONG_WRAP/DOT/SCROLL/SCROLL_CIRC the size of the label should be set AFTER this function
  */
 void lv_label_set_long_mode(lv_obj_t * obj, lv_label_long_mode_t long_mode);
+
+/**
+ * MESHPUNK: `obj` gained or lost LV_STATE_FOCUSED. The labels in its subtree whose long mode is
+ * LV_LABEL_LONG_SCROLL_ONCE or LV_LABEL_LONG_SCROLL_FOCUS start or stop rolling.
+ * Called by lv_obj.c at each change of that state.
+ * @param obj           pointer to an object of any class
+ */
+void lv_label_focus_changed(lv_obj_t * obj);
 
 /**
  * Set where text selection should start

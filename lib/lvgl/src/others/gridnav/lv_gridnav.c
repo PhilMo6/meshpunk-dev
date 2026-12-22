@@ -112,6 +112,18 @@ lv_obj_t * lv_gridnav_get_focused(lv_obj_t * cont)
     return NULL;
 }
 
+/* MESHPUNK: see the header. */
+bool lv_gridnav_is_container(lv_obj_t * obj)
+{
+    if(obj == NULL) return false;
+
+    uint32_t event_cnt = lv_obj_get_event_count(obj);
+    for(uint32_t i = 0; i < event_cnt; i++) {
+        if(lv_event_dsc_get_cb(lv_obj_get_event_dsc(obj, i)) == gridnav_event_cb) return true;
+    }
+    return false;
+}
+
 void lv_gridnav_set_focused(lv_obj_t * cont, lv_obj_t * to_focus, lv_anim_enable_t anim_en)
 {
     LV_ASSERT_NULL(to_focus);

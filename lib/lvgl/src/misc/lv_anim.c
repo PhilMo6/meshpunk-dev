@@ -44,6 +44,7 @@ static void remove_anim(void * a);
 /**********************
  *  STATIC VARIABLES
  **********************/
+static bool anim_held; /* MESHPUNK: lv_anim_hold() */
 
 /**********************
  *      MACROS
@@ -240,6 +241,19 @@ uint32_t lv_anim_speed_to_time(uint32_t speed, int32_t start, int32_t end)
 void lv_anim_refr_now(void)
 {
     anim_timer(NULL);
+}
+
+/* MESHPUNK: see the header. */
+void lv_anim_hold(bool hold)
+{
+    if(anim_held && !hold) {
+        /*The held time is not animation time*/
+        lv_anim_t * a;
+        LV_LL_READ(anim_ll_p, a) {
+            a->last_timer_run = lv_tick_get();
+        }
+    }
+    anim_held = hold;
 }
 
 int32_t lv_anim_path_linear(const lv_anim_t * a)
@@ -493,6 +507,8 @@ lv_anim_t * lv_anim_custom_get(lv_anim_t * a, lv_anim_custom_exec_cb_t exec_cb)
 static void anim_timer(lv_timer_t * param)
 {
     LV_UNUSED(param);
+
+    if(anim_held) return; /* MESHPUNK: lv_anim_hold() */
 
     /*Flip the run round*/
     state.anim_run_round = state.anim_run_round ? false : true;

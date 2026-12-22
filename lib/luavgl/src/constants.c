@@ -156,6 +156,8 @@ static const rotable_Reg label_const_const_table[] = {
     {.name = "LONG_SCROLL",          .integer = LV_LABEL_LONG_SCROLL         },
     {.name = "LONG_SCROLL_CIRCULAR", .integer = LV_LABEL_LONG_SCROLL_CIRCULAR},
     {.name = "LONG_CLIP",            .integer = LV_LABEL_LONG_CLIP           },
+    {.name = "LONG_SCROLL_ONCE",     .integer = LV_LABEL_LONG_SCROLL_ONCE    }, /* MESHPUNK */
+    {.name = "LONG_SCROLL_FOCUS",    .integer = LV_LABEL_LONG_SCROLL_FOCUS   }, /* MESHPUNK */
     {0,                              0                                       },
 };
 

@@ -24,6 +24,8 @@
 #include "../../misc/lv_text_private.h"
 #include "../../stdlib/lv_sprintf.h"
 #include "../../stdlib/lv_string.h"
+#include "../../others/gridnav/lv_gridnav.h" /* MESHPUNK: lv_gridnav_is_container() */
+#include "../../core/lv_obj_draw_private.h" /* MESHPUNK: lv_obj_get_ext_draw_size() */
 
 /*********************
  *      DEFINES
@@ -34,6 +36,24 @@
 #define LV_LABEL_SCROLL_DELAY       300
 #define LV_LABEL_DOT_END_INV 0xFFFFFFFF
 #define LV_LABEL_HINT_HEIGHT_LIMIT 1024 /*Enable "hint" to buffer info about labels larger than this. (Speed up drawing)*/
+
+/* MESHPUNK: horizontal scroll. Speed in pixels a second for a text of any length, and the rest
+ * at the start of each pass (and at both ends in LV_LABEL_LONG_SCROLL) in ms. Vertical scroll
+ * keeps LV_LABEL_DEF_SCROLL_SPEED and LV_LABEL_SCROLL_DELAY. */
+#ifndef LV_LABEL_SCROLL_SPEED
+    #define LV_LABEL_SCROLL_SPEED 40
+#endif
+#ifndef LV_LABEL_SCROLL_PAUSE
+    #define LV_LABEL_SCROLL_PAUSE 1500
+#endif
+#if LV_USE_BIDI
+    #error "MESHPUNK: the horizontal label scroll is written for left-to-right text only"
+#endif
+
+/* MESHPUNK: the long modes that roll the text circularly, and all that scroll it */
+#define LONG_MODE_IS_CIRCULAR(m) ((m) == LV_LABEL_LONG_SCROLL_CIRCULAR || (m) == LV_LABEL_LONG_SCROLL_ONCE || \
+                                  (m) == LV_LABEL_LONG_SCROLL_FOCUS)
+#define LONG_MODE_IS_SCROLL(m)   ((m) == LV_LABEL_LONG_SCROLL || LONG_MODE_IS_CIRCULAR(m))
 
 /**********************
  *      TYPEDEFS
@@ -55,6 +75,19 @@ static char * lv_label_get_dot_tmp(lv_obj_t * label);
 static void lv_label_dot_tmp_free(lv_obj_t * label);
 static void set_ofs_x_anim(void * obj, int32_t v);
 static void set_ofs_y_anim(void * obj, int32_t v);
+/* MESHPUNK: horizontal scroll */
+static bool scroll_x_update(lv_obj_t * obj, int32_t text_w, int32_t box_w, const lv_font_t * font,
+                            int32_t letter_space);
+static uint16_t scroll_rest_width(const char * txt, const lv_font_t * font, int32_t letter_space, int32_t box_w);
+static void scroll_skip_update(lv_label_t * label, const lv_font_t * font, int32_t letter_space);
+static void scroll_measure_ext(lv_label_t * label, const lv_font_t * font);
+static void scroll_line_area(const lv_obj_t * obj, lv_area_t * area);
+static uint16_t scroll_text_hash(const char * txt);
+static int32_t scroll_path_circular(const lv_anim_t * a);
+static int32_t scroll_path_linear(const lv_anim_t * a);
+static void scroll_once_done(lv_anim_t * a);
+static bool focus_item_focused(lv_obj_t * obj);
+static lv_obj_tree_walk_res_t focus_walk_cb(lv_obj_t * obj, void * user_data);
 static size_t get_text_length(const char * text);
 static void copy_text_to_label(lv_label_t * label, const char * text);
 static lv_text_flag_t get_label_flags(lv_label_t * label);
@@ -232,7 +265,19 @@ void lv_label_set_long_mode(lv_obj_t * obj, lv_label_long_mode_t long_mode)
     lv_anim_delete(obj, set_ofs_y_anim);
     lv_point_set(&label->offset, 0, 0);
 
-    if(long_mode == LV_LABEL_LONG_SCROLL || long_mode == LV_LABEL_LONG_SCROLL_CIRCULAR || long_mode == LV_LABEL_LONG_CLIP)
+    /* MESHPUNK: the horizontal scroll starts from nothing in the new mode */
+    label->scroll_over = 0;
+    label->scroll_once = long_mode == LV_LABEL_LONG_SCROLL_ONCE;
+    label->scroll_one_line = 0;
+    label->scroll_ext_top = 0;
+    label->scroll_ext_bottom = 0;
+    label->scroll_rest_w = 0;
+    label->scroll_skip_i = 0;
+    label->scroll_skip_w = 0;
+    label->scroll_text_hash = 0;
+    label->scroll_dist = 0;
+
+    if(LONG_MODE_IS_SCROLL(long_mode) || long_mode == LV_LABEL_LONG_CLIP)
         label->expand = 1;
     else
         label->expand = 0;
@@ -244,6 +289,12 @@ void lv_label_set_long_mode(lv_obj_t * obj, lv_label_long_mode_t long_mode)
 
     label->long_mode = long_mode;
     lv_label_refr_text(obj);
+}
+
+/* MESHPUNK: see the header. */
+void lv_label_focus_changed(lv_obj_t * obj)
+{
+    lv_obj_tree_walk(obj, focus_walk_cb, NULL);
 }
 
 void lv_label_set_text_selection_start(lv_obj_t * obj, uint32_t index)
@@ -804,18 +855,25 @@ static void draw_main(lv_event_t * e)
 
     /* In SCROLL and SCROLL_CIRCULAR mode the CENTER and RIGHT are pointless, so remove them.
      * (In addition, they will create misalignment in this situation)*/
-    if((label->long_mode == LV_LABEL_LONG_SCROLL || label->long_mode == LV_LABEL_LONG_SCROLL_CIRCULAR) &&
-       (label_draw_dsc.align == LV_TEXT_ALIGN_CENTER || label_draw_dsc.align == LV_TEXT_ALIGN_RIGHT)) {
-        lv_point_t size;
-        lv_text_get_size(&size, label->text, label_draw_dsc.font, label_draw_dsc.letter_space, label_draw_dsc.line_space,
-                         LV_COORD_MAX, flag);
-        if(size.x > lv_area_get_width(&txt_coords)) {
-            label_draw_dsc.align = LV_TEXT_ALIGN_LEFT;
-        }
+    /* MESHPUNK: scroll_x_update() has compared the text's width with the box; no measuring here */
+    if(LONG_MODE_IS_SCROLL(label->long_mode) && label->scroll_over) {
+        label_draw_dsc.align = LV_TEXT_ALIGN_LEFT;
     }
 
     lv_area_t txt_clip;
-    bool is_common = lv_area_intersect(&txt_clip, &txt_coords, &layer->_clip_area);
+    lv_area_t txt_area = txt_coords;
+    /* MESHPUNK: a one-line text in a scroll mode is clipped at the box's sides only, so its letters'
+     * tails show as they do in the other modes */
+    if(LONG_MODE_IS_SCROLL(label->long_mode)) {
+        if(label->scroll_one_line) scroll_line_area(obj, &txt_area);
+    }
+    /* MESHPUNK: in the other modes the text is not clipped to `txt_clip`; the test below lets the strips
+     * of a partial refresh through that hold only the letters' parts out of the content box */
+    else {
+        const int32_t ext = lv_obj_get_ext_draw_size(obj);
+        lv_area_increase(&txt_area, ext, ext);
+    }
+    bool is_common = lv_area_intersect(&txt_clip, &txt_area, &layer->_clip_area);
     if(!is_common) {
         return;
     }
@@ -825,10 +883,42 @@ static void draw_main(lv_event_t * e)
         lv_area_move(&txt_coords, 0, -s);
         txt_coords.y2 = obj->coords.y2;
     }
-    if(label->long_mode == LV_LABEL_LONG_SCROLL || label->long_mode == LV_LABEL_LONG_SCROLL_CIRCULAR) {
+    if(LONG_MODE_IS_SCROLL(label->long_mode)) {
         const lv_area_t clip_area_ori = layer->_clip_area;
-        layer->_clip_area = txt_clip;
-        lv_draw_label(layer, &label_draw_dsc, &txt_coords);
+        if(label->offset.x == 0 && label->scroll_rest_w != 0) {
+            /* MESHPUNK: at rest a text wider than the box ends at a whole letter, and dots follow */
+            lv_area_t rest_clip = txt_clip;
+            const int32_t rest_x2 = txt_coords.x1 + label->scroll_rest_w - 1;
+            if(rest_clip.x2 > rest_x2) rest_clip.x2 = rest_x2;
+            if(rest_clip.x2 >= rest_clip.x1) {
+                layer->_clip_area = rest_clip;
+                lv_draw_label(layer, &label_draw_dsc, &txt_coords);
+            }
+
+            lv_draw_label_dsc_t dots_dsc = label_draw_dsc;
+            dots_dsc.text = "...";
+            dots_dsc.hint = NULL;
+            dots_dsc.sel_start = LV_DRAW_LABEL_NO_TXT_SEL;
+            dots_dsc.sel_end = LV_DRAW_LABEL_NO_TXT_SEL;
+            lv_area_t dots_coords = txt_coords;
+            dots_coords.x1 += label->scroll_rest_w;
+            layer->_clip_area = txt_clip;
+            lv_draw_label(layer, &dots_dsc, &dots_coords);
+        }
+        else {
+            /* MESHPUNK: a moving text is drawn from its first letter near the box. A selection counts
+             * letters from the text's start, so a text with one is drawn from there. */
+            if(label->scroll_over && label->scroll_one_line &&
+               (label_draw_dsc.sel_start == LV_DRAW_LABEL_NO_TXT_SEL || label_draw_dsc.sel_end == LV_DRAW_LABEL_NO_TXT_SEL)) {
+                scroll_skip_update(label, label_draw_dsc.font, label_draw_dsc.letter_space);
+                label_draw_dsc.text = label->text + label->scroll_skip_i;
+                label_draw_dsc.ofs_x = label->offset.x + label->scroll_skip_w;
+            }
+            layer->_clip_area = txt_clip;
+            lv_draw_label(layer, &label_draw_dsc, &txt_coords);
+            label_draw_dsc.text = label->text;
+            label_draw_dsc.ofs_x = label->offset.x;
+        }
         layer->_clip_area = clip_area_ori;
     }
     else {
@@ -838,26 +928,30 @@ static void draw_main(lv_event_t * e)
     lv_area_t clip_area_ori = layer->_clip_area;
     layer->_clip_area = txt_clip;
 
-    if(label->long_mode == LV_LABEL_LONG_SCROLL_CIRCULAR) {
-        lv_point_t size;
-        lv_text_get_size(&size, label->text, label_draw_dsc.font, label_draw_dsc.letter_space, label_draw_dsc.line_space,
-                         LV_COORD_MAX, flag);
+    if(LONG_MODE_IS_CIRCULAR(label->long_mode)) {
+        if(label->scroll_over) {
+            /* MESHPUNK: the second copy of a text that rolls horizontally, one pass behind the first.
+             * It is drawn only while the text moves and once its start has entered the box. */
+            if(label->offset.x != 0 && label->offset.x + label->scroll_dist < lv_area_get_width(&txt_coords)) {
+                label_draw_dsc.ofs_x = label->offset.x + label->scroll_dist;
+                label_draw_dsc.ofs_y = label->offset.y;
 
-        /*Draw the text again on label to the original to make a circular effect */
-        if(size.x > lv_area_get_width(&txt_coords)) {
-            label_draw_dsc.ofs_x = label->offset.x + size.x +
-                                   lv_font_get_glyph_width(label_draw_dsc.font, ' ', ' ') * LV_LABEL_WAIT_CHAR_COUNT;
-            label_draw_dsc.ofs_y = label->offset.y;
-
-            lv_draw_label(layer, &label_draw_dsc, &txt_coords);
+                lv_draw_label(layer, &label_draw_dsc, &txt_coords);
+            }
         }
+        else if(label->offset.y != 0) {
+            /*Draw the text again below the original to make a circular effect.
+             *MESHPUNK: only LV_LABEL_LONG_SCROLL_CIRCULAR moves offset.y; at offset 0 the copy lies outside the box.*/
+            lv_point_t size;
+            lv_text_get_size(&size, label->text, label_draw_dsc.font, label_draw_dsc.letter_space, label_draw_dsc.line_space,
+                             LV_COORD_MAX, flag);
 
-        /*Draw the text again below the original to make a circular effect */
-        if(size.y > lv_area_get_height(&txt_coords)) {
-            label_draw_dsc.ofs_x = label->offset.x;
-            label_draw_dsc.ofs_y = label->offset.y + size.y + lv_font_get_line_height(label_draw_dsc.font);
+            if(size.y > lv_area_get_height(&txt_coords)) {
+                label_draw_dsc.ofs_x = label->offset.x;
+                label_draw_dsc.ofs_y = label->offset.y + size.y + lv_font_get_line_height(label_draw_dsc.font);
 
-            lv_draw_label(layer, &label_draw_dsc, &txt_coords);
+                lv_draw_label(layer, &label_draw_dsc, &txt_coords);
+            }
         }
     }
 
@@ -929,68 +1023,11 @@ static void lv_label_refr_text(lv_obj_t * obj)
         lv_anim_set_playback_delay(&a, LV_LABEL_SCROLL_DELAY);
         lv_anim_set_repeat_delay(&a, a.playback_delay);
 
-        bool hor_anim = false;
-        if(size.x > lv_area_get_width(&txt_coords)) {
-            int32_t start = 0;
-            int32_t end = 0;
+        /* MESHPUNK: the horizontal scroll is scroll_x_update()'s; `a` serves the vertical one below */
+        bool hor_anim = scroll_x_update(obj, size.x, lv_area_get_width(&txt_coords), font, letter_space);
 
-#if LV_USE_BIDI
-            lv_base_dir_t base_dir = lv_obj_get_style_base_dir(obj, LV_PART_MAIN);
-
-            if(base_dir == LV_BASE_DIR_AUTO)
-                base_dir = lv_bidi_detect_base_dir(label->text);
-
-            if(base_dir == LV_BASE_DIR_RTL) {
-                start = lv_area_get_width(&txt_coords) - size.x;
-                end = 0;
-            }
-            else {
-                start = 0;
-                end = lv_area_get_width(&txt_coords) - size.x;
-            }
-#else
-            end = lv_area_get_width(&txt_coords) - size.x;
-#endif
-
-            lv_anim_set_values(&a, start, end);
-            lv_anim_set_exec_cb(&a, set_ofs_x_anim);
-
-            lv_anim_t * anim_cur = lv_anim_get(obj, set_ofs_x_anim);
-            int32_t act_time = 0;
-            bool playback_now = false;
-            if(anim_cur) {
-                act_time = anim_cur->act_time;
-                playback_now = anim_cur->playback_now;
-            }
-            if(act_time < a.duration) {
-                a.act_time = act_time;      /*To keep the old position*/
-                a.early_apply = 0;
-                if(playback_now) {
-                    a.playback_now = 1;
-                    /*Swap the start and end values*/
-                    int32_t tmp;
-                    tmp      = a.start_value;
-                    a.start_value = a.end_value;
-                    a.end_value   = tmp;
-                }
-            }
-
-            lv_anim_set_duration(&a, anim_time);
-            lv_anim_set_playback_duration(&a, a.duration);
-
-            /*If a template animation exists, overwrite some property*/
-            if(anim_template)
-                overwrite_anim_property(&a, anim_template, label->long_mode);
-            lv_anim_start(&a);
-            hor_anim = true;
-        }
-        else {
-            /*Delete the offset animation if not required*/
-            lv_anim_delete(obj, set_ofs_x_anim);
-            label->offset.x = 0;
-        }
-
-        if(size.y > lv_area_get_height(&txt_coords) && hor_anim == false) {
+        /* MESHPUNK: a one-line text never rolls vertically, also not in a box lower than its line */
+        if(size.y > lv_area_get_height(&txt_coords) && hor_anim == false && !label->scroll_one_line) {
             lv_anim_set_values(&a, 0, lv_area_get_height(&txt_coords) - size.y - (lv_font_get_line_height(font)));
             lv_anim_set_exec_cb(&a, set_ofs_y_anim);
 
@@ -1038,53 +1075,11 @@ static void lv_label_refr_text(lv_obj_t * obj)
         lv_anim_set_var(&a, obj);
         lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
 
-        bool hor_anim = false;
-        if(size.x > lv_area_get_width(&txt_coords)) {
-#if LV_USE_BIDI
-            int32_t start, end;
-            lv_base_dir_t base_dir = lv_obj_get_style_base_dir(obj, LV_PART_MAIN);
+        /* MESHPUNK: the horizontal scroll is scroll_x_update()'s; `a` serves the vertical one below */
+        bool hor_anim = scroll_x_update(obj, size.x, lv_area_get_width(&txt_coords), font, letter_space);
 
-            if(base_dir == LV_BASE_DIR_AUTO)
-                base_dir = lv_bidi_detect_base_dir(label->text);
-
-            if(base_dir == LV_BASE_DIR_RTL) {
-                start = -size.x - lv_font_get_glyph_width(font, ' ', ' ') * LV_LABEL_WAIT_CHAR_COUNT;
-                end = 0;
-            }
-            else {
-                start = 0;
-                end = -size.x - lv_font_get_glyph_width(font, ' ', ' ') * LV_LABEL_WAIT_CHAR_COUNT;
-            }
-
-            lv_anim_set_values(&a, start, end);
-#else
-            lv_anim_set_values(&a, 0, -size.x - lv_font_get_glyph_width(font, ' ', ' ') * LV_LABEL_WAIT_CHAR_COUNT);
-#endif
-            lv_anim_set_exec_cb(&a, set_ofs_x_anim);
-            lv_anim_set_duration(&a, anim_time);
-
-            lv_anim_t * anim_cur = lv_anim_get(obj, set_ofs_x_anim);
-            int32_t act_time = anim_cur ? anim_cur->act_time : 0;
-
-            /*If a template animation exists, overwrite some property*/
-            if(anim_template) {
-                overwrite_anim_property(&a, anim_template, label->long_mode);
-            }
-            else if(act_time < a.duration) {
-                a.act_time = act_time;      /*To keep the old position when the label text is updated mid-scrolling*/
-                a.early_apply = 0;
-            }
-
-            lv_anim_start(&a);
-            hor_anim = true;
-        }
-        else {
-            /*Delete the offset animation if not required*/
-            lv_anim_delete(obj, set_ofs_x_anim);
-            label->offset.x = 0;
-        }
-
-        if(size.y > lv_area_get_height(&txt_coords) && hor_anim == false) {
+        /* MESHPUNK: a one-line text never rolls vertically, also not in a box lower than its line */
+        if(size.y > lv_area_get_height(&txt_coords) && hor_anim == false && !label->scroll_one_line) {
             lv_anim_set_values(&a, 0, -size.y - (lv_font_get_line_height(font)));
             lv_anim_set_exec_cb(&a, set_ofs_y_anim);
             lv_anim_set_duration(&a, anim_time);
@@ -1108,6 +1103,10 @@ static void lv_label_refr_text(lv_obj_t * obj)
             lv_anim_delete(obj, set_ofs_y_anim);
             label->offset.y = 0;
         }
+    }
+    /* MESHPUNK: these two roll horizontally only */
+    else if(label->long_mode == LV_LABEL_LONG_SCROLL_ONCE || label->long_mode == LV_LABEL_LONG_SCROLL_FOCUS) {
+        scroll_x_update(obj, size.x, lv_area_get_width(&txt_coords), font, letter_space);
     }
     else if(label->long_mode == LV_LABEL_LONG_DOT) {
         if(size.y <= lv_area_get_height(&txt_coords)) { /*No dots are required, the text is short enough*/
@@ -1265,8 +1264,14 @@ static void lv_label_dot_tmp_free(lv_obj_t * obj)
 static void set_ofs_x_anim(void * obj, int32_t v)
 {
     lv_label_t * label = (lv_label_t *)obj;
+    if(label->offset.x == v) return;
     label->offset.x    = v;
-    lv_obj_invalidate(obj);
+
+    /* MESHPUNK: only what draw_main clips the text to is redrawn */
+    lv_area_t area;
+    if(label->scroll_one_line) scroll_line_area(obj, &area);
+    else lv_obj_get_content_coords(obj, &area);
+    lv_obj_invalidate_area(obj, &area);
 }
 
 static void set_ofs_y_anim(void * obj, int32_t v)
@@ -1274,6 +1279,292 @@ static void set_ofs_y_anim(void * obj, int32_t v)
     lv_label_t * label = (lv_label_t *)obj;
     label->offset.y    = v;
     lv_obj_invalidate(obj);
+}
+
+/**
+ * MESHPUNK: start, keep or stop the horizontal scroll of a label in one of the four scroll modes.
+ * The pass time is the label's `anim_duration` style when set, else the distance at
+ * LV_LABEL_SCROLL_SPEED. The `anim` style is not read.
+ * @param obj           pointer to a label
+ * @param text_w        width of the text on one line
+ * @param box_w         width of the label's content box
+ * @param font          the label's font
+ * @param letter_space  the label's letter space
+ * @return              true: the text is wider than the box and an animation moves it or waits to
+ */
+static bool scroll_x_update(lv_obj_t * obj, int32_t text_w, int32_t box_w, const lv_font_t * font,
+                            int32_t letter_space)
+{
+    lv_label_t * label = (lv_label_t *)obj;
+    const lv_label_long_mode_t mode = label->long_mode;
+    const bool over = text_w > box_w;
+    bool restart = false;
+
+    /*A new text, or a text that fitted until now, is owed one pass*/
+    if(mode == LV_LABEL_LONG_SCROLL_ONCE) {
+        const uint16_t hash = scroll_text_hash(label->text);
+        if(hash != label->scroll_text_hash || (over && !label->scroll_over)) {
+            label->scroll_text_hash = hash;
+            label->scroll_once = 1;
+            restart = true;
+        }
+    }
+
+    const char * line_end = label->text;
+    while(*line_end != '\0' && *line_end != '\n' && *line_end != '\r') line_end++;
+
+    label->scroll_over = over;
+    label->scroll_one_line = *line_end == '\0';
+    if(label->scroll_one_line) scroll_measure_ext(label, font);
+    label->scroll_rest_w = over && label->scroll_one_line ? scroll_rest_width(label->text, font, letter_space, box_w) : 0;
+    label->scroll_skip_i = 0;
+    label->scroll_skip_w = 0;
+
+    bool want = over;
+    bool loop = true;
+    if(over && (mode == LV_LABEL_LONG_SCROLL_ONCE || mode == LV_LABEL_LONG_SCROLL_FOCUS)) {
+        if(focus_item_focused(obj)) {
+            label->scroll_once = 0;
+        }
+        else {
+            want = label->scroll_once;
+            loop = false;
+        }
+    }
+
+    if(!want) {
+        lv_anim_delete(obj, set_ofs_x_anim);
+        label->offset.x = 0;
+        label->scroll_dist = 0;
+        return false;
+    }
+
+    const bool back_and_forth = mode == LV_LABEL_LONG_SCROLL;
+    int32_t end;
+    if(back_and_forth) {
+        label->scroll_dist = 0;
+        end = box_w - text_w;
+    }
+    else {
+        label->scroll_dist = text_w + lv_font_get_glyph_width(font, ' ', ' ') * LV_LABEL_WAIT_CHAR_COUNT;
+        end = -label->scroll_dist;
+    }
+
+    uint32_t duration = lv_obj_get_style_anim_duration(obj, LV_PART_MAIN);
+    if(duration == 0) duration = (uint32_t)LV_ABS(end) * 1000 / LV_LABEL_SCROLL_SPEED;
+    if(duration == 0) duration = 1;
+
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, obj);
+    lv_anim_set_exec_cb(&a, set_ofs_x_anim);
+    lv_anim_set_values(&a, 0, end);
+    lv_anim_set_duration(&a, duration);
+    lv_anim_set_delay(&a, LV_LABEL_SCROLL_PAUSE);
+    lv_anim_set_repeat_delay(&a, LV_LABEL_SCROLL_PAUSE);
+    lv_anim_set_repeat_count(&a, loop ? LV_ANIM_REPEAT_INFINITE : 1);
+    if(back_and_forth) {
+        lv_anim_set_path_cb(&a, scroll_path_linear);
+        lv_anim_set_playback_duration(&a, duration);
+        lv_anim_set_playback_delay(&a, LV_LABEL_SCROLL_PAUSE);
+    }
+    else {
+        lv_anim_set_path_cb(&a, scroll_path_circular);
+        if(!loop) lv_anim_set_completed_cb(&a, scroll_once_done);
+    }
+
+    /*A scroll under way keeps its place in time, a rest included, when the text or the box changes*/
+    const lv_anim_t * anim_cur = restart ? NULL : lv_anim_get(obj, set_ofs_x_anim);
+    const bool keep = anim_cur != NULL;
+    if(keep) {
+        a.act_time = anim_cur->act_time;
+        a.early_apply = 0;
+        if(back_and_forth && anim_cur->playback_now) {
+            a.playback_now = 1;
+            a.start_value = end;
+            a.end_value = 0;
+        }
+    }
+    lv_anim_delete(obj, set_ofs_x_anim);
+    if(!keep) label->offset.x = 0;
+
+    lv_anim_start(&a);
+    return true;
+}
+
+/**
+ * MESHPUNK: width of the leading whole letters of `txt` (one line) that fit in `box_w` with
+ * LV_LABEL_DOT_NUM dots after them.
+ * @return      the width; 0 if not one letter fits
+ */
+static uint16_t scroll_rest_width(const char * txt, const lv_font_t * font, int32_t letter_space, int32_t box_w)
+{
+    const int32_t room = box_w - (lv_font_get_glyph_width(font, '.', '.') + letter_space) * LV_LABEL_DOT_NUM;
+    int32_t w = 0;
+    uint32_t i = 0;
+    while(txt[i] != '\0') {
+        uint32_t letter;
+        uint32_t letter_next;
+        lv_text_encoded_letter_next_2(txt, &letter, &letter_next, &i);
+
+        int32_t letter_w = lv_font_get_glyph_width(font, letter, letter_next);
+        if(letter_w > 0) letter_w += letter_space;
+        if(w + letter_w > room) break;
+        w += letter_w;
+    }
+    return (uint16_t)LV_CLAMP(0, w, UINT16_MAX);
+}
+
+/**
+ * MESHPUNK: set `scroll_skip_i` and `scroll_skip_w` for the label's present offset: the letters that
+ * end a line height or more left of the box are skipped. It goes on from the last call's letter;
+ * when the text has moved right past that one it starts again from the first letter.
+ */
+static void scroll_skip_update(lv_label_t * label, const lv_font_t * font, int32_t letter_space)
+{
+    if(label->text == NULL) return;
+
+    const int32_t limit = -lv_font_get_line_height(font) - label->offset.x;
+    uint32_t i = label->scroll_skip_i;
+    int32_t w = label->scroll_skip_w;
+    if(w > limit) {
+        i = 0;
+        w = 0;
+    }
+
+    while(label->text[i] != '\0') {
+        uint32_t next = i;
+        uint32_t letter;
+        uint32_t letter_next;
+        lv_text_encoded_letter_next_2(label->text, &letter, &letter_next, &next);
+
+        int32_t letter_w = lv_font_get_glyph_width(font, letter, letter_next);
+        if(letter_w > 0) letter_w += letter_space;
+        if(w + letter_w > limit || w + letter_w > UINT16_MAX || next > UINT16_MAX) break;
+        i = next;
+        w += letter_w;
+    }
+    label->scroll_skip_i = (uint16_t)i;
+    label->scroll_skip_w = (uint16_t)w;
+}
+
+/**
+ * MESHPUNK: set `scroll_ext_top` and `scroll_ext_bottom` from the letters of the label's text.
+ * draw_letter() in lv_draw_label.c places a letter by the same terms.
+ */
+static void scroll_measure_ext(lv_label_t * label, const lv_font_t * font)
+{
+    const int32_t line_h = lv_font_get_line_height(font);
+    int32_t top = 0;
+    int32_t bottom = 0;
+    uint32_t i = 0;
+    while(label->text[i] != '\0') {
+        const uint32_t letter = lv_text_encoded_next(label->text, &i);
+        if(lv_text_is_marker(letter)) continue;
+
+        lv_font_glyph_dsc_t g;
+        lv_font_get_glyph_dsc(font, &g, letter, '\0');
+        if(g.box_w == 0 || g.box_h == 0) continue;
+
+        const int32_t y1 = font->line_height - font->base_line - g.box_h - g.ofs_y;
+        top = LV_MAX(top, -y1);
+        bottom = LV_MAX(bottom, y1 + g.box_h - line_h);
+    }
+    label->scroll_ext_top = (uint8_t)LV_MIN(top, UINT8_MAX);
+    label->scroll_ext_bottom = (uint8_t)LV_MIN(bottom, UINT8_MAX);
+}
+
+/**
+ * MESHPUNK: the area a one-line text in a scroll mode is drawn in: the content box's width, and the
+ * rows its letters reach, no farther than the label's extra draw size.
+ */
+static void scroll_line_area(const lv_obj_t * obj, lv_area_t * area)
+{
+    const lv_label_t * label = (const lv_label_t *)obj;
+    const int32_t ext = lv_obj_get_ext_draw_size(obj);
+
+    lv_obj_get_content_coords(obj, area);
+    area->y2 = area->y1 + lv_font_get_line_height(lv_obj_get_style_text_font(obj, LV_PART_MAIN)) - 1 +
+               label->scroll_ext_bottom;
+    area->y1 -= label->scroll_ext_top;
+    area->y1 = LV_MAX(area->y1, obj->coords.y1 - ext);
+    area->y2 = LV_MIN(area->y2, obj->coords.y2 + ext);
+}
+
+/** MESHPUNK: 16 bit FNV-1a hash of a text */
+static uint16_t scroll_text_hash(const char * txt)
+{
+    uint32_t h = 2166136261u;
+    while(*txt) {
+        h ^= (uint8_t) * txt++;
+        h *= 16777619u;
+    }
+    return (uint16_t)(h ^ (h >> 16));
+}
+
+/**
+ * MESHPUNK: the path of a circular pass: linear, and at its end the start value. The second copy
+ * of the text stands at the start position then, so the picture does not change.
+ */
+static int32_t scroll_path_circular(const lv_anim_t * a)
+{
+    if(a->act_time >= a->duration) return a->start_value;
+    return scroll_path_linear(a);
+}
+
+/**
+ * MESHPUNK: a linear path exact to the pixel. lv_anim_path_linear() has 1024 steps, which moves
+ * a text wider than that by more than a pixel a step.
+ */
+static int32_t scroll_path_linear(const lv_anim_t * a)
+{
+    if(a->act_time >= a->duration) return a->end_value;
+    return a->start_value + (int32_t)(((int64_t)(a->end_value - a->start_value) * a->act_time) / a->duration);
+}
+
+/** MESHPUNK: the one pass of LV_LABEL_LONG_SCROLL_ONCE is over */
+static void scroll_once_done(lv_anim_t * a)
+{
+    lv_label_t * label = (lv_label_t *)a->var;
+    label->scroll_once = 0;
+}
+
+/**
+ * MESHPUNK: tells whether a label's focus item is focused: its nearest ancestor (or itself) in
+ * LV_STATE_FOCUSED, unless that one is a gridnav container, which is focused while one of its
+ * children is the focus item.
+ */
+static bool focus_item_focused(lv_obj_t * obj)
+{
+    while(obj) {
+        if(lv_obj_has_state(obj, LV_STATE_FOCUSED)) {
+#if LV_USE_GRIDNAV
+            return !lv_gridnav_is_container(obj);
+#else
+            return true;
+#endif
+        }
+        obj = lv_obj_get_parent(obj);
+    }
+    return false;
+}
+
+/** MESHPUNK: lv_label_focus_changed()'s visit of one object */
+static lv_obj_tree_walk_res_t focus_walk_cb(lv_obj_t * obj, void * user_data)
+{
+    LV_UNUSED(user_data);
+    if(!lv_obj_check_type(obj, MY_CLASS)) return LV_OBJ_TREE_WALK_NEXT;
+
+    lv_label_t * label = (lv_label_t *)obj;
+    if(label->long_mode != LV_LABEL_LONG_SCROLL_ONCE && label->long_mode != LV_LABEL_LONG_SCROLL_FOCUS) {
+        return LV_OBJ_TREE_WALK_NEXT;
+    }
+
+    /*A label at rest whose focus item is not focused stays as it is*/
+    if(label->scroll_over && (focus_item_focused(obj) || lv_anim_get(obj, set_ofs_x_anim) != NULL)) {
+        lv_label_refr_text(obj);
+    }
+    return LV_OBJ_TREE_WALK_NEXT;
 }
 
 static size_t get_text_length(const char * text)

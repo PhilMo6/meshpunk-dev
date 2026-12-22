@@ -454,6 +454,14 @@ uint32_t lv_anim_speed_to_time(uint32_t speed, int32_t start, int32_t end);
 void lv_anim_refr_now(void);
 
 /**
+ * MESHPUNK: hold or release every animation. While held no animation advances
+ * and none completes; at the release each one goes on from where it stood.
+ * An animation started while held applies its start value and waits.
+ * @param hold  true: hold; false: release
+ */
+void lv_anim_hold(bool hold);
+
+/**
  * Calculate the current value of an animation applying linear characteristic
  * @param a     pointer to an animation
  * @return      the current value to set
