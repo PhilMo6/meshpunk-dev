@@ -28,6 +28,10 @@ void elf_arch_path(const char* in, char* out, size_t cap);
 #define ELF_HOST_ARCH "xtensa"
 #endif
 
+// Once, in setup(), before the first Lua session: the PSRAM block that holds
+// a launch's arguments.
+void elf_host_init(void);
+
 // Register the _launch_elf() Lua binding.
 void elf_host_register_lua(lua_State* L);
 

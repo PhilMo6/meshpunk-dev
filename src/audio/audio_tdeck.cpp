@@ -11,8 +11,14 @@
 #include "Audio.h"
 #include "../tdeck-pins.h"   // TDECK_I2S_BCK / WS / DOUT
 
+// The speaker port's DMA ring: the library's 8 buffers, each 508 stereo
+// frames of 16 bits, 2,032 bytes. Its heap block is 2,048 bytes; the
+// library's 512 frames (2,048 bytes) take a block of 2,176 (../heap_fit.h).
+#define TDECK_SPK_DMA_BUFS   8
+#define TDECK_SPK_DMA_FRAMES 508
+
 Audio* audio_dev_init(void) {
-  Audio* audio = new Audio();
+  Audio* audio = new Audio(false, 3, I2S_NUM_0, TDECK_SPK_DMA_BUFS, TDECK_SPK_DMA_FRAMES);
   audio->setPinout(TDECK_I2S_BCK, TDECK_I2S_WS, TDECK_I2S_DOUT);
   return audio;
 }

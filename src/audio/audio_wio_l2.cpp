@@ -29,8 +29,16 @@
 #define WIO_I2S_DOUT      16
 #define WIO_ES8311_ADDR   0x18   // Espressif ES8311_ADDRESS_0 (CE low)
 
+// The codec port's DMA ring: the library's 8 buffers, each 508 stereo frames
+// of 16 bits, 2,032 bytes. Its heap block is 2,048 bytes; the library's 512
+// frames (2,048 bytes) take a block of 2,176 (../heap_fit.h). A microphone
+// session on this port (Audio::setCaptureInput, 32-bit slots) halves the
+// frames: 254, mic_capture.cpp's MIC_CHUNK_FRAMES.
+#define WIO_I2S_DMA_BUFS   8
+#define WIO_I2S_DMA_FRAMES 508
+
 Audio* audio_dev_init(void) {
-  Audio* audio = new Audio();
+  Audio* audio = new Audio(false, 3, I2S_NUM_0, WIO_I2S_DMA_BUFS, WIO_I2S_DMA_FRAMES);
   audio->setPinout(WIO_I2S_BCK, WIO_I2S_WS, WIO_I2S_DOUT, I2S_PIN_NO_CHANGE,
                    WIO_I2S_MCLK);
   es8311_init(Wire, WIO_ES8311_ADDR);   // logs its own FAIL line

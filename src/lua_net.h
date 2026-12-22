@@ -5,6 +5,10 @@
 
 struct lua_State;
 
+// Once, in setup(), before the first Lua session: the PSRAM block that holds
+// the socket slots.
+void lua_net_init(void);
+
 void lua_net_register_lua(lua_State *L);
 
 // Close every socket (reason becomes each socket's close reason) and wait for

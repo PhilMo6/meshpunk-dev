@@ -48,6 +48,7 @@
 #include "elf_host.h"               // elf_input_inject + elf_usb_driver_load/unload
 #include "usb_fs.h"                 // usb_fs_mounted — Lua bridge status field
 #include "meshpunk_sync.h"          // sd_spi_take — SD-base driver-dir scans
+#include "heap_fit.h"               // HEAP_FIT: usb_task's stack size
 #include "tdeck_link.h"             // peer-link bridge (link socket backend)
 #include "power/power_dev.h"        // USB host port power (board)
 #include "input/input_dev.h"        // the nav and keyboard step counters
@@ -75,7 +76,9 @@ extern "C" {
 #define ULOG_LINES    48
 #define ULOG_LINE_LEN 96
 
-static char     s_log[ULOG_LINES][ULOG_LINE_LEN];
+// The ring's lines: PSRAM, taken in usb_manager_init(). Tasks write and read
+// them (no interrupt handler logs).
+static char   (*s_log)[ULOG_LINE_LEN] = nullptr;
 static uint8_t  s_log_head = 0;
 static uint8_t  s_log_tail = 0;
 static portMUX_TYPE s_log_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -3340,6 +3343,8 @@ void usb_manager_boot_residents(void) {
 }
 
 void usb_manager_init(void (*prefs_save_fn)()) {
+    s_log = (char (*)[ULOG_LINE_LEN])heap_caps_calloc(ULOG_LINES, ULOG_LINE_LEN, MALLOC_CAP_SPIRAM);
+    if (!s_log) SLog.println("[USB] FAIL: no PSRAM for the log ring");
     s_prefs_save = prefs_save_fn;
     s_ctrlx_mutex = xSemaphoreCreateMutex();          // priority inheritance
     s_ctrlx_sem   = xSemaphoreCreateBinary();
@@ -3418,7 +3423,7 @@ bool usb_manager_start() {
     // time") — the USB host library's enumeration/transfer callbacks run on
     // THIS stack and go deeper than 6KB. Driver hooks share it too (<=2KB
     // per call, per the ABI budget).
-    if (xTaskCreatePinnedToCore(usb_task, "usb_mgr", 8192, NULL, 4, NULL, 1) != pdPASS) {
+    if (xTaskCreatePinnedToCore(usb_task, "usb_mgr", HEAP_FIT(8192), NULL, 4, NULL, 1) != pdPASS) {
         ulog("task create failed");
         s_running = false;
         return false;

@@ -169,7 +169,6 @@ Audio::Audio(bool internalDAC /* = false */, uint8_t channelEnabled /* = I2S_DAC
     if(psramInit()) {m_chbufSize = 4096;     m_chbuf = (char*)ps_malloc(m_chbufSize);}
     else            {m_chbufSize = 512 + 64; m_chbuf = (char*)malloc(m_chbufSize);}
 
-    clientsecure.setInsecure();  // if that can't be resolved update to ESP32 Arduino version 1.0.5-rc05 or higher
     m_f_channelEnabled = channelEnabled;
     m_f_internalDAC = internalDAC;
     //i2s configuration
@@ -320,6 +319,16 @@ Audio::~Audio() {
     if(m_f_i2sInstalled) i2s_driver_uninstall((i2s_port_t)m_i2s_num); // #215 free I2S buffer
     m_f_i2sInstalled = false;
     if(m_chbuf) {free(m_chbuf); m_chbuf = NULL;}
+    if(clientsecure) {delete clientsecure; clientsecure = NULL;} // MESHPUNK: tlsClient() made it
+}
+//---------------------------------------------------------------------------------------------------------------------
+// MESHPUNK: the TLS client, made at its first use (Audio.h).
+WiFiClientSecure& Audio::tlsClient() {
+    if(!clientsecure) {
+        clientsecure = new WiFiClientSecure();
+        clientsecure->setInsecure();  // if that can't be resolved update to ESP32 Arduino version 1.0.5-rc05 or higher
+    }
+    return *clientsecure;
 }
 //---------------------------------------------------------------------------------------------------------------------
 void Audio::setDefaults() {
@@ -347,7 +356,7 @@ void Audio::setDefaults() {
     // Local-file playback never touches these clients; real web streaming
     // still stops them properly via the connected() paths.
     if (client.connected())       { client.stop();       client.flush(); }
-    if (clientsecure.connected()) { clientsecure.stop(); clientsecure.flush(); }
+    if (clientsecure && clientsecure->connected()) { clientsecure->stop(); clientsecure->flush(); }
     _client = static_cast<WiFiClient*>(&client); /* default to *something* so that no NULL deref can happen */
     playI2Sremains();
     ts_parsePacket(0, 0, 0); // reset ts routine
@@ -500,7 +509,7 @@ bool Audio::connecttohost(const char* host, const char* user, const char* pwd) {
     }
     bool res = true; // no need to reconnect if connection exists
 
-    if(m_f_ssl){ _client = static_cast<WiFiClient*>(&clientsecure); if(port == 80) port = 443;}
+    if(m_f_ssl){ _client = static_cast<WiFiClient*>(&tlsClient()); if(port == 80) port = 443;}
     else       { _client = static_cast<WiFiClient*>(&client);}
 
     uint32_t t = millis();
@@ -607,7 +616,7 @@ bool Audio::httpPrint(const char* host) {
 //    strcat(rqh, "User-Agent: Mozilla/5.0\r\n"); #363
     strcat(rqh, "Connection: keep-alive\r\n\r\n");
 
-    if(m_f_ssl){ _client = static_cast<WiFiClient*>(&clientsecure); if(port == 80) port = 443;}
+    if(m_f_ssl){ _client = static_cast<WiFiClient*>(&tlsClient()); if(port == 80) port = 443;}
     else       { _client = static_cast<WiFiClient*>(&client);}
 
     if(!_client->connected()){

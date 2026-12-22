@@ -56,6 +56,10 @@ set(MESHPUNK_DEFINITIONS
     # ARDUINO_USB_MODE=1 with the root build's ARDUINO_USB_CDC_ON_BOOT=1.
     "ARDUINO_USB_MODE=1"
     "ARDUINO_USB_CDC_ON_BOOT=1"
+    # Arduino's network event task (NetworkEvents.cpp; 4096 without this):
+    # 16 bytes under 4 KB, the stack's heap block is then 4,096 bytes and
+    # not 4,352 (src/heap_fit.h).
+    "ARDUINO_NETWORK_EVENT_TASK_STACK_SIZE=4080"
     # The radio object type (src/main.cpp) and the defaults CustomSX1262.h
     # programs in begin().
     "RADIO_CLASS=CustomSX1262"

@@ -40,7 +40,9 @@ CONFIG_ESP_SYSTEM_MEMPROT_FEATURE=n
 CONFIG_AUTOSTART_ARDUINO=y
 CONFIG_ARDUINO_RUN_CORE0=y
 CONFIG_ARDUINO_EVENT_RUN_CORE1=y
-CONFIG_ARDUINO_LOOP_STACK_SIZE=16384
+# 16 bytes under the root build's 16384: the stack's heap block is then
+# 16,384 bytes and not 17,408 (src/heap_fit.h).
+CONFIG_ARDUINO_LOOP_STACK_SIZE=16368
 # Arduino's own SD library stays out of the build: the S3 boards build
 # lib/SD (Arduino 2.0.17's SD with the MESHPUNK bus-handshake edits in
 # sd_diskio.cpp), component components/sd. With SD off, the component also
@@ -119,12 +121,17 @@ CONFIG_HEAP_POISONING_LIGHT=y
 
 # ── Task stacks (S3 SDK) ────────────────────────────────────────────────────
 # Arduino's Ticker callbacks (the LVGL tick) run in the esp_timer task.
-CONFIG_ESP_TIMER_TASK_STACK_SIZE=4096
+# The esp_timer, system event and lwIP (CONFIG_LWIP_TCPIP_TASK_STACK_SIZE
+# below) task sizes are 16 bytes under the S3 SDK's 4096, 2048 and 2560.
+# ESP-IDF adds 512 to each (esp_task.h, with stack checking on), and the
+# stacks' heap blocks are then 4,608, 2,560 and 3,072 bytes, not 4,864, 2,688
+# and 3,200 (src/heap_fit.h).
+CONFIG_ESP_TIMER_TASK_STACK_SIZE=4080
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=4096
 CONFIG_FREERTOS_TIMER_TASK_STACK_DEPTH=3120
 CONFIG_FREERTOS_ISR_STACKSIZE=2096
 CONFIG_ESP_SYSTEM_EVENT_QUEUE_SIZE=32
-CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=2048
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=2032
 
 # ── WiFi buffers and lwIP (S3 SDK) ──────────────────────────────────────────
 # WiFi and PHY code stays in flash (the S3 SDK has no IRAM placement for
@@ -140,7 +147,10 @@ CONFIG_ESP_WIFI_CACHE_TX_BUFFER_NUM=16
 CONFIG_ESP_WIFI_MGMT_SBUF_NUM=32
 CONFIG_ESP_WIFI_TX_BA_WIN=6
 CONFIG_ESP_WIFI_RX_BA_WIN=16
-CONFIG_ESP_WIFI_CSI_ENABLED=y
+# Channel state information off (the S3 SDK has it on): no code here calls
+# esp_wifi_set_csi*, and with it on the WiFi driver's receive buffers take
+# 2,560 bytes more of internal RAM for as long as WiFi is started.
+CONFIG_ESP_WIFI_CSI_ENABLED=n
 CONFIG_ESP_WIFI_TASK_PINNED_TO_CORE_0=y
 CONFIG_LWIP_MAX_SOCKETS=16
 CONFIG_LWIP_MAX_ACTIVE_TCP=16
@@ -148,7 +158,7 @@ CONFIG_LWIP_TCP_MSS=1436
 CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=32
 CONFIG_LWIP_TCP_RECVMBOX_SIZE=6
 CONFIG_LWIP_UDP_RECVMBOX_SIZE=6
-CONFIG_LWIP_TCPIP_TASK_STACK_SIZE=2560
+CONFIG_LWIP_TCPIP_TASK_STACK_SIZE=2544
 CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y
 CONFIG_LWIP_TCP_RTO_TIME=3000
 CONFIG_LWIP_TCP_SYNMAXRTX=6
@@ -219,10 +229,12 @@ CONFIG_USB_HOST_ENUM_CTRL_TRANSFER_TIMEOUT_MS=1000
 CONFIG_USB_HOST_ENUM_TIMEOUT_RETRIES=2
 # Drive mode (src/usb/usb_msc_dev.cpp) uses esp_tinyusb's MSC class over the
 # MESHPUNK application medium (p4/libraries/esp_tinyusb/MESHPUNK.md), with
-# the S3 SDK's 4096-byte MSC buffer; the product strings are in
-# sdkconfig.<board>.
+# a 512-byte MSC buffer: one sector per call of the medium, esp_tinyusb's
+# default on the S3 (the S3 SDK's is 4096). TinyUSB's copy of the buffer is
+# static internal RAM whether or not drive mode runs. The product strings are
+# in sdkconfig.<board>.
 CONFIG_TINYUSB_MSC_ENABLED=y
-CONFIG_TINYUSB_MSC_BUFSIZE=4096
+CONFIG_TINYUSB_MSC_BUFSIZE=512
 CONFIG_TINYUSB_DESC_MANUFACTURER_STRING="MeshPunk"
 # TinyUSB's own log off (S3 SDK).
 CONFIG_TINYUSB_DEBUG_LEVEL=0

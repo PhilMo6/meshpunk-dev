@@ -499,7 +499,11 @@ private:
     File                  audiofile;    // @suppress("Abstract class cannot be instantiated")
 #endif  // AUDIO_NO_SD_FS
     WiFiClient            client;       // @suppress("Abstract class cannot be instantiated")
-    WiFiClientSecure      clientsecure; // @suppress("Abstract class cannot be instantiated")
+    // MESHPUNK: the TLS client is made by tlsClient() at the first https
+    // connection. A WiFiClientSecure allocates its TLS context in its
+    // constructor; local-file playback never connects.
+    WiFiClientSecure*     clientsecure = nullptr;
+    WiFiClientSecure&     tlsClient();
     WiFiClient*           _client = nullptr;
     i2s_config_t          m_i2s_config = {}; // stores values for I2S driver
     i2s_pin_config_t      m_pin_config = {};

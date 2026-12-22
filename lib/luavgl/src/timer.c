@@ -87,7 +87,10 @@ int luavgl_timer_setup(lua_State *L, int idx, lv_timer_t *t)
  */
 static int luavgl_timer_create(lua_State *L)
 {
-  luavgl_timer_t *data = malloc(sizeof(luavgl_timer_t));
+  /* MESHPUNK: the record comes from LVGL's allocator, like the lv_timer_t it
+   * belongs to (the C library's malloc takes a block this small from internal
+   * RAM). */
+  luavgl_timer_t *data = lv_malloc(sizeof(luavgl_timer_t));
   if (data == NULL) {
     return luaL_error(L, "No memory");
   }
@@ -192,7 +195,7 @@ static int luavgl_timer_gc(lua_State *L)
   luavgl_timer_delete(L);
 
   lv_timer_t *t = luavgl_check_timer(L, 1);
-  free(t->user_data);
+  lv_free(t->user_data); /* MESHPUNK: lv_malloc'ed in luavgl_timer_create */
   lv_timer_del(t);
 
   LV_LOG_INFO("gc timer:%p", t);

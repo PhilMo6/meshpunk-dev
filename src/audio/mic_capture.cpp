@@ -32,13 +32,15 @@
 #include <math.h>
 
 #include "../meshpunk_sync.h"   // SLog
+#include "../heap_fit.h"        // HEAP_FIT: the reader task's stack size
 #include "../sound.h"           // sound_suspend / sound_resume
 #include "../usb_mic.h"         // the USB microphone's stream
 
-#define MIC_CHUNK_FRAMES 256    // stereo frames per i2s_read: 1 KB at 16-bit slots, 2 KB at 32-bit
+#define MIC_CHUNK_FRAMES 254    // stereo frames per i2s_read: one DMA buffer of the T-Deck's and the Wio L2's microphone port (the T-Display P4's hold 256); 1,016 bytes at 16-bit slots, 2,032 at 32-bit
 
 static int16_t*          s_ring     = NULL;  // a session's ring; NULL between sessions
 static SemaphoreHandle_t s_ring_lock = NULL; // held to copy from s_ring and to set it
+static StaticSemaphore_t s_ring_lock_mem;    // its storage (the first session of a boot makes it; never deleted)
 static uint8_t           s_slot_bits = 16;   // mic_hw_slot_bits() of the running port
 static uint8_t           s_input     = 1;    // mic_capture_set_input(): the input sessions take
 static uint8_t           s_n_inputs  = 0;    // mic_hw_inputs() of the running session
@@ -69,7 +71,7 @@ static uint8_t           s_input_before = 1;      // the input chosen before the
 static volatile uint32_t s_gap          = 0;      // samples of silence put in for the stream's gaps, this session
 static volatile bool     s_was_read     = false;  // mic_capture_read was called this session
 
-#define MIC_READER_STACK 4096
+#define MIC_READER_STACK HEAP_FIT(4096)
 
 // One session's reads, until s_stop_req.
 static void read_session(void) {
@@ -195,10 +197,7 @@ void mic_capture_standby(bool asleep) {
 // The session's ring. A ring the last session could not free (its reader
 // task had not stopped) is taken as it is.
 static bool ring_alloc(void) {
-  if (!s_ring_lock) {
-    s_ring_lock = xSemaphoreCreateMutex();
-    if (!s_ring_lock) { SLog.println("[MIC] FAIL: ring lock (no internal RAM for a mutex)"); return false; }
-  }
+  if (!s_ring_lock) s_ring_lock = xSemaphoreCreateMutexStatic(&s_ring_lock_mem);
   if (s_ring) return true;
   const size_t bytes = MIC_RING_SAMPLES * sizeof(int16_t);
   int16_t* ring = (int16_t*)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);

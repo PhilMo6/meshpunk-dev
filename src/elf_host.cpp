@@ -2,6 +2,7 @@
 #include "elf_loader.h"
 #include "meshpunk_fs.h"
 #include "meshpunk_sync.h"
+#include "heap_fit.h"      // HEAP_FIT: the module task's and the helper tasks' stack sizes
 #include "sound.h"
 #include "notify.h"
 #include "usb_manager.h"   // usb_pool_alloc/free — dynamic USB driver segments
@@ -1023,7 +1024,7 @@ static void elf_input_start() {
     // starving it at priority 2 — the game saw laggy/missed/doubled keys. Input
     // responsiveness beats a few ms of audio/blit jitter (absorbed by their
     // buffers), and the poll yields immediately so it can't starve them.
-    if (xTaskCreatePinnedToCore(elf_input_task_body, "elf_input", 3072,
+    if (xTaskCreatePinnedToCore(elf_input_task_body, "elf_input", HEAP_FIT(3072),
                                 nullptr, 5, &s_input_task, 1 /* Core 1 */) != pdPASS) {
         // Couldn't spawn — fall back to host_get_key's own polling.
         s_input_task = nullptr;
@@ -1627,7 +1628,7 @@ static void shot_service() {
         while (s_shot_feeding) vTaskDelay(1);   // let an in-flight push finish
         s_shot_writing = true;
         // Priority 1 and Core 1: below the mesh task, off the module's core.
-        if (xTaskCreatePinnedToCore(elf_shot_task, "elf_shot", 6144, nullptr,
+        if (xTaskCreatePinnedToCore(elf_shot_task, "elf_shot", HEAP_FIT(6144), nullptr,
                                     1, nullptr, 1) != pdPASS) {
             s_shot_writing = false;
             screenshot_end();
@@ -1813,10 +1814,12 @@ static const uint16_t* volatile s_blit_buf = nullptr;
 static volatile int s_blit_w = 0, s_blit_h = 0;
 static volatile int s_blit_x = 0, s_blit_y = 0;
 static volatile bool s_blit_is_rect = false;
+static volatile bool s_blit_end = false;   // blit_drain(): the task stops at its next wake
 
 static void blit_task_body(void*) {
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (s_blit_end) vTaskSuspend(nullptr);   // blit_drain() deletes this task
         const uint16_t* buf = s_blit_buf;
         if (buf) {
             if (s_blit_is_rect) {
@@ -1830,18 +1833,22 @@ static void blit_task_body(void*) {
     }
 }
 
-// Bring the push task up on first use. False means the async path is
-// unavailable and the caller should push synchronously instead.
+// Bring the push task up at a session's first async push; blit_drain() ends
+// it with the session. False means the async path is unavailable and the
+// caller should push synchronously instead.
 static bool blit_async_begin(void) {
     if (s_blit_task) return true;
-    if (!s_blit_idle) {
-        s_blit_idle = xSemaphoreCreateBinary();
-        if (!s_blit_idle) return false;
-        xSemaphoreGive(s_blit_idle);
+    s_blit_idle = xSemaphoreCreateBinary();
+    if (!s_blit_idle) return false;
+    xSemaphoreGive(s_blit_idle);
+    if (xTaskCreatePinnedToCore(blit_task_body, "elf_blit", HEAP_FIT(4096), nullptr,
+                                3, &s_blit_task, 1 /* Core 1 */) != pdPASS) {
+        s_blit_task = nullptr;
+        vSemaphoreDelete(s_blit_idle);
+        s_blit_idle = nullptr;
+        return false;
     }
-    xTaskCreatePinnedToCore(blit_task_body, "elf_blit", 4096, nullptr,
-                            3, &s_blit_task, 1 /* Core 1 */);
-    return s_blit_task != nullptr;
+    return true;
 }
 
 void host_blit_frame_async(const uint16_t* rgb565, int w, int h) {
@@ -1902,13 +1909,24 @@ void host_blit_wait(void) {
     xSemaphoreGive(s_blit_idle);
 }
 
-// Wait for any in-flight async push. Must be called before the module's
-// memory is unmapped — the blit task reads the frame straight from module BSS.
+// Wait for any in-flight async push, then end the push task. Must be called
+// before the module's memory is unmapped — the blit task reads the frame
+// straight from module BSS. The task suspends itself at the wake that finds
+// s_blit_end set, after any push it was in; vTaskDelete frees the stack and
+// control block of a task that is not running before it returns, so the task
+// and its semaphore are back in the heap when the session ends.
 static void blit_drain(void) {
     if (!s_blit_task) return;
     xSemaphoreTake(s_blit_idle, portMAX_DELAY);
     s_blit_buf = nullptr;
-    xSemaphoreGive(s_blit_idle);
+    s_blit_end = true;
+    xTaskNotifyGive(s_blit_task);
+    while (eTaskGetState(s_blit_task) != eSuspended) vTaskDelay(1);
+    vTaskDelete(s_blit_task);
+    s_blit_task = nullptr;
+    s_blit_end = false;
+    vSemaphoreDelete(s_blit_idle);
+    s_blit_idle = nullptr;
 }
 
 void host_clear_screen(void) {
@@ -2087,7 +2105,7 @@ void* host_spawn_task(void (*fn)(void*), void* arg, int core, int prio, int stac
         s_elf_workers[i].arg  = arg;
         s_elf_workers[i].done = false;
         BaseType_t ok = xTaskCreatePinnedToCore(elf_worker_tramp, "elf_worker",
-                                                (uint32_t)stackkb * 1024,
+                                                HEAP_FIT((uint32_t)stackkb * 1024),
                                                 &s_elf_workers[i], prio,
                                                 &s_elf_workers[i].task, core);
         if (ok != pdPASS) {
@@ -2993,7 +3011,9 @@ static const elf_symbol_t host_exports[] = {
 // accessible while the cache is disabled (e.g. during flash writes) and the
 // module does file I/O. A launcher's "-stackkb N" (ELF_STACKKB_MIN..MAX)
 // makes it exactly N KB; without one it is the first of 64/48/32 KB that
-// fits. (ESP-IDF stack sizes are in bytes — StackType_t is 1 byte.)
+// fits. (ESP-IDF stack sizes are in bytes — StackType_t is 1 byte.) The
+// stack's bytes are HEAP_FIT of that size (heap_fit.h): 16 under it, in a
+// heap block of the size itself.
 static const uint32_t ELF_TASK_STACK_CANDIDATES[] = { 64*1024, 48*1024, 32*1024 };
 #define ELF_TASK_STACK_MIN_RUNG \
     ELF_TASK_STACK_CANDIDATES[sizeof(ELF_TASK_STACK_CANDIDATES) / sizeof(ELF_TASK_STACK_CANDIDATES[0]) - 1]
@@ -3187,7 +3207,14 @@ static void elf_run_task(void* param) {
 static volatile bool s_elf_pending = false;
 static volatile bool s_elf_running = false;
 static int  s_elf_argc = 0;
-static char s_elf_args[ELF_MAX_ARGS][ELF_ARG_MAX];
+// The arguments from _launch_elf to the end of the run (the module's argv
+// points into them): 4KB of PSRAM, taken in elf_host_init().
+static char (*s_elf_args)[ELF_ARG_MAX] = nullptr;
+
+void elf_host_init(void) {
+    s_elf_args = (char (*)[ELF_ARG_MAX])heap_caps_malloc(ELF_MAX_ARGS * ELF_ARG_MAX, MALLOC_CAP_SPIRAM);
+    if (!s_elf_args) SLog.println("[elf_host] FAIL: no PSRAM for the launch arguments");
+}
 
 static int lua_launch_elf(lua_State* L) {
     if (s_elf_pending || s_elf_running) {
@@ -3331,11 +3358,11 @@ int elf_host_run_pending(void) {
     uint32_t stack_size = 0;
     StackType_t* task_stack = nullptr;
     if (stack_req) {
-        task_stack = (StackType_t*)heap_caps_malloc(stack_req, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        task_stack = (StackType_t*)heap_caps_malloc(HEAP_FIT(stack_req), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
         if (task_stack) stack_size = stack_req;
     } else {
         for (uint32_t c : ELF_TASK_STACK_CANDIDATES) {
-            task_stack = (StackType_t*)heap_caps_malloc(c, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+            task_stack = (StackType_t*)heap_caps_malloc(HEAP_FIT(c), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
             if (task_stack) {
                 stack_size = c;
                 break;
@@ -3501,7 +3528,7 @@ int elf_host_run_pending(void) {
         BaseType_t ok = pdFAIL;
         if (done) {
             task = xTaskCreateStaticPinnedToCore(
-                elf_run_task, "elf_run", stack_size, &ctx,
+                elf_run_task, "elf_run", HEAP_FIT(stack_size), &ctx,
                 1 /* priority == loopTask */, task_stack, task_tcb, 0 /* Core 0 */);
             ok = task ? pdPASS : pdFAIL;
             if (ok == pdPASS)
@@ -3706,7 +3733,7 @@ static int lua_elf_launch_fits(lua_State* L) {
     uint32_t stack = launch_stack_request(n, args);
     if (!stack) stack = ELF_TASK_STACK_MIN_RUNG;
     const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    void* s = heap_caps_malloc(stack, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    void* s = heap_caps_malloc(HEAP_FIT(stack), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     void* t = s ? heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) : nullptr;
     void* b = t ? heap_caps_malloc(ELF_IO_BOUNCE_SZ, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL) : nullptr;
     const bool fits = (b != nullptr);

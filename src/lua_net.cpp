@@ -38,6 +38,7 @@
 
 #include "lua_net.h"
 #include "meshpunk_sync.h"   // SLog
+#include "heap_fit.h"        // HEAP_FIT: the worker's stack size
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -136,7 +137,10 @@ struct LNetHandle {
   char     freason[LNET_REASON_MAX]; // state/recv answer once detached
 };
 
-static NetSlot           s_slots[LNET_SLOTS];
+// The slots: PSRAM, taken zeroed in lua_net_init() and kept (a TLS socket's
+// mbedTLS state holds a pointer to its slot's fd). Tasks alone use them: the
+// Lua thread, the worker, and the DNS callback on lwIP's task.
+static NetSlot          *s_slots = nullptr;
 static SemaphoreHandle_t s_mutex = nullptr;
 static bool              s_task_running = false;
 
@@ -802,7 +806,7 @@ static int l_tcp_open(lua_State *L) {
   s->state = NS_RESOLVE;
   bool need_task = !s_task_running;
   if (need_task) {
-    if (xTaskCreatePinnedToCore(lnet_task, "lua_net", 16 * 1024, nullptr, 1,
+    if (xTaskCreatePinnedToCore(lnet_task, "lua_net", HEAP_FIT(16 * 1024), nullptr, 1,
                                 nullptr, 1) == pdPASS) {
       s_task_running = true;
     } else {
@@ -824,6 +828,11 @@ static int l_tcp_open(lua_State *L) {
 }
 
 // ── registration + teardown ─────────────────────────────────────────────────
+
+void lua_net_init(void) {
+  s_slots = (NetSlot *)heap_caps_calloc(LNET_SLOTS, sizeof(NetSlot), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!s_slots) SLog.println("[NET] FAIL: no PSRAM for the socket slots");
+}
 
 void lua_net_register_lua(lua_State *L) {
   if (!s_mutex) s_mutex = xSemaphoreCreateMutex();

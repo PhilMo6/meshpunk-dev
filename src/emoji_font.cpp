@@ -9,7 +9,7 @@
 #include "../lib/lvgl/src/others/imgfont/lv_imgfont.h"
 #include "../lib/lvgl/src/misc/lv_fs.h"
 #include "../lib/lvgl/lvgl.h"   // lv_timer / lv_image_cache_drop / lv_obj_invalidate
-#include "meshpunk_sync.h"      // sd_spi_take / sd_spi_release for SD-resident blobs
+#include "meshpunk_sync.h"      // sd_spi_take / sd_spi_release for SD-resident blobs; SLog
 #include "meshpunk_main.h"      // sd_mounted
 
 namespace {
@@ -86,18 +86,23 @@ struct EmojiCacheEntry {
     lv_image_dsc_t * dsc;
 };
 
-EmojiCacheEntry s_cache[EMOJI_CACHE_CAP];
+// The table: PSRAM, taken and emptied by emoji_font_create() in setup().
+EmojiCacheEntry * s_cache = nullptr;
 uint32_t s_cache_count = 0;
-bool s_cache_inited = false;
 
-void cache_init_once()
+void cache_create()
 {
-    if (s_cache_inited) return;
-    for (auto & e : s_cache) {
-        e.codepoint = EMOJI_CACHE_EMPTY;
-        e.dsc = nullptr;
+    if (s_cache) return;
+    s_cache = static_cast<EmojiCacheEntry *>(
+        heap_caps_malloc(EMOJI_CACHE_CAP * sizeof(EmojiCacheEntry), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!s_cache) {
+        SLog.println("[emoji] FAIL: no PSRAM for the glyph cache table");
+        return;
     }
-    s_cache_inited = true;
+    for (uint32_t i = 0; i < EMOJI_CACHE_CAP; i++) {
+        s_cache[i].codepoint = EMOJI_CACHE_EMPTY;
+        s_cache[i].dsc = nullptr;
+    }
 }
 
 uint32_t hash_cp(uint32_t cp)
@@ -415,8 +420,6 @@ const void * emoji_path_cb(const lv_font_t * font,
 
     if (offset_y) *offset_y = 0;
 
-    cache_init_once();
-
     if (auto * cached = cache_lookup(unicode)) return cached;
 
     // No range gate: blob MEMBERSHIP decides the route. In the blob →
@@ -542,7 +545,6 @@ size_t seq_match(const SeqEnt * e, const uint8_t * p)
 
 extern "C" bool emoji_preload(uint32_t codepoint)
 {
-    cache_init_once();
     if (auto *cached = cache_lookup(codepoint))
         return cached != &s_blank_dsc;
     if (s_cache_count >= EMOJI_CACHE_CAP) {   // full: same recycle as the render path
@@ -702,8 +704,9 @@ extern "C" uint32_t emoji_blob_cp_at(uint32_t i)
 
 extern "C" void emoji_font_cache_clear()
 {
-    if (!s_cache_inited) return;
-    for (auto & e : s_cache) {
+    if (!s_cache) return;
+    for (uint32_t i = 0; i < EMOJI_CACHE_CAP; i++) {
+        EmojiCacheEntry & e = s_cache[i];
         // Free heap-backed glyphs only; s_blank_dsc and its pixel are static.
         if (e.dsc && e.dsc != &s_blank_dsc) {
             glyph_free(e.dsc);
@@ -716,6 +719,7 @@ extern "C" void emoji_font_cache_clear()
 
 extern "C" lv_font_t * emoji_font_create(uint16_t height, const lv_font_t * fallback)
 {
+    cache_create();
     lv_font_t * f = lv_imgfont_create(height, emoji_path_cb, nullptr);
     if (!f) return nullptr;
     f->fallback = fallback;

@@ -15,6 +15,7 @@
 #include <freertos/task.h>
 
 #include "meshpunk_sync.h"
+#include "heap_fit.h"                 // HEAP_FIT: the task stack sizes
 #include "meshpunk_main.h"            // host_rtc, the g_lua_* counters, gps_sync_*
 #include "mesh_store.h"               // mstore::tick
 #include "radio/proto_slot.h"
@@ -95,9 +96,10 @@ static void mesh_task_body(void *param) {
 // the spawns below create the tasks on them.
 // mesh_task: dispatcher + AES + storage writes fit in 8 KB comfortably;
 // 12 KB leaves slack for deep call chains. gps_task: NMEA parse + UART reads
-// only; 4 KB is plenty.
-#define MESH_TASK_STACK_BYTES (12 * 1024)
-#define GPS_TASK_STACK_BYTES  (4 * 1024)
+// only; 4 KB is plenty. HEAP_FIT (heap_fit.h): each stack's heap block is
+// the round size.
+#define MESH_TASK_STACK_BYTES HEAP_FIT(12 * 1024)
+#define GPS_TASK_STACK_BYTES  HEAP_FIT(4 * 1024)
 static StackType_t*  s_mesh_stack = nullptr;
 static StaticTask_t* s_mesh_tcb   = nullptr;
 static StackType_t*  s_gps_stack  = nullptr;

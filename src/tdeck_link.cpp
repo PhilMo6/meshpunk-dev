@@ -81,8 +81,9 @@ static bool (*s_usb_send)(const uint8_t*, uint32_t) = nullptr;
 // directly in the task, no ring needed. Consumer = tdl_task. Sized to ride
 // out multi-second tdl_task starvation without dropping mid-frame bytes
 // (drops here were the splice-corruption generator on the device side).
+// PSRAM, taken in tdeck_link_init() and kept for the firmware's lifetime.
 #define RAWQ_SIZE 4096
-static uint8_t          s_rawq[RAWQ_SIZE];
+static uint8_t*         s_rawq = nullptr;
 static volatile int     s_rawq_head = 0, s_rawq_tail = 0;
 static portMUX_TYPE     s_rawq_mux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -786,6 +787,8 @@ void tdeck_link_init() {
     s_dg_asm = (uint8_t*)heap_caps_malloc(TDL_DGRAM_MAX,
                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_dgq || !s_dg_asm) SLog.println("[tdl] dgram ring alloc failed");
+    s_rawq = (uint8_t*)heap_caps_malloc(RAWQ_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_rawq) SLog.println("[tdl] FAIL: no PSRAM for the raw RX ring");
     // 6KB, not 3KB: the deepest chain (parse_byte -> on_frame -> session_up
     // -> SLog.printf + the ATTACH re-announce through Serial/HWCDC) runs
     // printf machinery, and 3072 overflowed into the neighboring heap block

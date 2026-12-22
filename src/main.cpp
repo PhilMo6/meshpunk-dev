@@ -9,6 +9,8 @@
 #include <errno.h>         // a failed download write reports its errno
 #include <Wire.h>
 #include <esp_heap_caps.h> // DMA-capable buffer allocation for LVGL
+#include <freertos/FreeRTOS.h>
+#include <freertos/idf_additions.h> // xQueueCreateWithCaps, xSemaphoreCreateMutexWithCaps
 #include <esp_sleep.h>     // standby light sleep (standby_run)
 #include <driver/gpio.h>   // gpio_wakeup_enable for the standby wake pins
 #include <driver/rtc_io.h> // RTC-domain pull for the standby ext0 wake pin
@@ -16,6 +18,7 @@
 #include "multi_heap.h" // ESP-IDF arena allocator for the Lua PSRAM arena
 #include <lvgl.h>
 #include "lv_mem_psram.h"  // LVGL's small-block pool
+#include "heap_fit.h"      // HEAP_FIT: the tile worker's stack, the serial receive ring
 #include "theme/lv_theme_meshpunk.h"
 #include "emoji_font.h"
 #include "theme_font.h"
@@ -3431,12 +3434,9 @@ static uint16_t *s_rgb565_buf = nullptr;
 static const uint32_t RGB565_BUF_SIZE = 256 * 256 * 2;  // 131072 bytes
 
 // Serializes conversions: the Core-1 fetch worker and the legacy _png_to_bin
-// Lua binding (Core 0) share s_rgb565_buf. Created from the Lua thread before
-// the worker can exist, so creation never races.
+// Lua binding (Core 0) share s_rgb565_buf. tile_fetch_init() makes it in
+// setup().
 static SemaphoreHandle_t s_convert_mutex = nullptr;
-static void ensure_convert_mutex() {
-  if (!s_convert_mutex) s_convert_mutex = xSemaphoreCreateMutex();
-}
 struct ConvertLock {
   explicit ConvertLock(SemaphoreHandle_t m) : m_(m) {
     if (m_) xSemaphoreTake(m_, portMAX_DELAY);
@@ -3869,8 +3869,6 @@ static int lua_png_to_bin(lua_State *L) {
   const char *src_path = luaL_checkstring(L, 1);
   const char *dst_path = luaL_checkstring(L, 2);
 
-  ensure_convert_mutex();
-
   uint32_t png_size = 0;
   void *png_data = meshpunk_read_all(src_path, &png_size, false);
   if (!png_data) {
@@ -4062,6 +4060,19 @@ static TaskHandle_t s_tile_task_handle = nullptr;
 static bool s_tile_map_closed = false;
 static SemaphoreHandle_t s_tile_mutex = nullptr;
 
+// The tile fetch's two queues and two mutexes, made once in setup(), in PSRAM:
+// tasks alone use them (the Lua thread and the tile worker), no interrupt
+// handler. A tile session then takes and returns internal RAM for the worker
+// and its HTTPS client only.
+static void tile_fetch_init() {
+  s_convert_mutex = xSemaphoreCreateMutexWithCaps(MALLOC_CAP_SPIRAM);
+  s_tile_mutex    = xSemaphoreCreateMutexWithCaps(MALLOC_CAP_SPIRAM);
+  s_tile_req_q    = xQueueCreateWithCaps(4, sizeof(TileFetchReq), MALLOC_CAP_SPIRAM);
+  s_tile_res_q    = xQueueCreateWithCaps(8, sizeof(TileFetchRes), MALLOC_CAP_SPIRAM);
+  if (!s_convert_mutex || !s_tile_mutex || !s_tile_req_q || !s_tile_res_q)
+    SLog.println("[tile] FAIL: no PSRAM for the tile fetch queues and mutexes");
+}
+
 static void tile_fetch_task(void *param) {
   SLog.printf("[TASK] tile_fetch starting on core=%d\n", xPortGetCoreID());
   for (;;) {
@@ -4111,15 +4122,6 @@ static int lua_tile_fetch_start(lua_State *L) {
   const char *bin_path = luaL_checkstring(L, 2);
   const char *key = luaL_checkstring(L, 3);
 
-  // Lua thread only — safe to create everything lazily here, and the convert
-  // mutex must exist before the worker can race the legacy _png_to_bin.
-  ensure_convert_mutex();
-  if (!s_tile_req_q) {
-    s_tile_req_q = xQueueCreate(4, sizeof(TileFetchReq));
-    s_tile_res_q = xQueueCreate(8, sizeof(TileFetchRes));
-    s_tile_mutex = xSemaphoreCreateMutex();
-  }
-
   TileFetchReq req;
   memset(&req, 0, sizeof(req));
   if (strlen(url) >= sizeof(req.url) || strlen(bin_path) >= sizeof(req.bin_path)
@@ -4141,7 +4143,7 @@ static int lua_tile_fetch_start(lua_State *L) {
     // Priority 1: below mesh_task (2) so radio servicing always preempts
     // TLS/decode work; same tier as gps_task. 16KB stack — the TLS
     // handshake is the deep part.
-    xTaskCreatePinnedToCore(tile_fetch_task, "tile_fetch", 16 * 1024,
+    xTaskCreatePinnedToCore(tile_fetch_task, "tile_fetch", HEAP_FIT(16 * 1024),
                             nullptr, 1, &s_tile_task_handle, 1);
   }
   xSemaphoreGive(s_tile_mutex);
@@ -4160,10 +4162,6 @@ static int lua_tile_fetch_start(lua_State *L) {
 // running, the scratch buffers are freed here. The next _tile_fetch_start
 // clears s_tile_map_closed and creates a worker. Called by the Map on close.
 static int lua_tile_fetch_close(lua_State *L) {
-  if (!s_tile_req_q) {             // no fetch since boot: no worker, no queues
-    tile_scratch_free();
-    return 0;
-  }
   xSemaphoreTake(s_tile_mutex, portMAX_DELAY);
   xQueueReset(s_tile_req_q);
   xQueueReset(s_tile_res_q);
@@ -4182,10 +4180,6 @@ static int lua_tile_fetch_close(lua_State *L) {
 // _tile_fetch_poll() -> key, ok, stage | nil
 // Pop one completed fetch; call in a loop until nil. stage is "" on success.
 static int lua_tile_fetch_poll(lua_State *L) {
-  if (!s_tile_res_q) {
-    lua_pushnil(L);
-    return 1;
-  }
   TileFetchRes res;
   if (xQueueReceive(s_tile_res_q, &res, 0) != pdTRUE) {
     lua_pushnil(L);
@@ -7077,7 +7071,10 @@ void setup() {
   // default 256-byte ring overflowed (dropping bytes MID-FRAME) whenever the
   // Core-1 link task starved a few hundred ms. 4 KB rides out multi-second
   // stalls; the link layer's CRC + retransmit covers whatever still drops.
-  Serial.setRxBufferSize(4096);
+  // On the S3 boards (HWCDC) the ring is a FreeRTOS queue, one heap block of
+  // the queue's header plus the bytes: sized for a block of 4,096
+  // (heap_fit.h).
+  Serial.setRxBufferSize(HEAP_FIT(4096) - sizeof(StaticQueue_t));
   Serial.begin(115200);
   SLog.println("Delaying for 50ms...");
   delay(50);
@@ -7550,6 +7547,13 @@ void setup() {
   // session timers — the USB-host backend registers later via the tdeck
   // driver's link socket). See src/tdeck_link.cpp.
   tdeck_link_init();
+
+  // The Map's tile fetch queues and mutexes (PSRAM).
+  tile_fetch_init();
+
+  // A module launch's arguments and the Lua sockets' slots (PSRAM).
+  elf_host_init();
+  lua_net_init();
 
   // The small-block strip is the last PSRAM allocation of setup() before the
   // first luaBringUp(): the theme font buffers allocated there start right

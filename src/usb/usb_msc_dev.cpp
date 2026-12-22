@@ -88,7 +88,7 @@ static const char* const k_new_storage_call = "tinyusb_msc_new_storage_sdmmc";
 #else
 // S3 boards: the application medium (p4/libraries/esp_tinyusb/MESHPUNK.md).
 // The TinyUSB task calls these with sector-aligned bursts
-// (CONFIG_TINYUSB_MSC_BUFSIZE = 4096 → up to 8 sectors); anything unaligned
+// (CONFIG_TINYUSB_MSC_BUFSIZE = 512 → one sector); anything unaligned
 // is refused rather than guessed at. SD access shares the SPI bus — same
 // take/release pair as every SD user.
 static esp_err_t app_read(uint32_t lba, uint32_t offset, size_t size, void* dest) {

@@ -48,7 +48,7 @@
 #define TDECK_MIC_I2S_PORT   I2S_NUM_1
 #define TDECK_MIC_SETTLE_MS  150        // from a codec start to the first frame (see the header)
 #define TDECK_MIC_DMA_BUFS   8          // the port's RX DMA buffers
-#define TDECK_MIC_DMA_FRAMES 256        // frames per buffer: 2 KB, one reader chunk (MIC_CHUNK_FRAMES)
+#define TDECK_MIC_DMA_FRAMES 254        // frames per buffer, one reader chunk (MIC_CHUNK_FRAMES): 2,032 bytes, a heap block of 2,048 (../heap_fit.h)
 
 static bool     s_port_up     = false;
 static bool     s_codec_up    = false;  // registers set (codec_setup)

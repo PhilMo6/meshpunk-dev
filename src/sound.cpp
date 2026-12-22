@@ -10,6 +10,7 @@
 #include <freertos/task.h>
 #include <freertos/semphr.h>
 #include "meshpunk_sync.h"
+#include "heap_fit.h"      // HEAP_FIT: the sound task's stack size
 #include "meshpunk_fs.h"   // LuaFileHandle
 
 extern "C" {
@@ -159,22 +160,17 @@ void audio_eof_mp3(const char* name) {
 }
 
 // ── External audio ring buffer (mono → upsampled to 44100 Hz stereo) ──────────
-// 4096 samples = 93ms at 44100. Was doubled to 8192 on 2026-07-27 to see whether
-// a deeper cushion helped the DOS module; hw result was "no real new improvement
-// in quality", so it is back to 4096 and the 8KB of internal .bss with it.
-// Kept in the notes because it IS the hard ceiling on stall absorption:
-// ceiling on how long a stall a pushing module can absorb: the DOS emulator's
-// guest interrupt handler can stall its main loop ~29ms, and the module has to
-// keep both a cushion AND room for a catch-up batch inside this ring or
-// sound_extern_push() silently drops the excess.
-// Cost is 8KB of .bss in INTERNAL RAM. That is the same scarce pool
-// the DOS module allocates its hot state from -- if its startup log starts
-// saying "psram" instead of "internal", this is why, and the fix would be to
-// move this ring to PSRAM (the drain below is a plain task loop, not an ISR,
-// so it can live there).
+// 4096 samples = 93ms at 44100: the ceiling on how long a stall a pushing
+// module can absorb. The DOS emulator's guest interrupt handler can stall its
+// main loop ~29ms, and the module has to keep both a cushion AND room for a
+// catch-up batch inside this ring or sound_extern_push() silently drops the
+// excess. A ring of 8192 samples gave the DOS module no audible gain.
+// The ring is 8KB of PSRAM taken in sound_init(): its writer
+// (sound_extern_push, on a module's task) and its reader (the sound task's
+// mixer) are tasks, no interrupt handler touches it.
 // Power of two matters: the % below compiles to an AND.
 #define EXTERN_RING_SIZE 4096
-static int16_t s_extern_ring[EXTERN_RING_SIZE];
+static int16_t* s_extern_ring = nullptr;
 static volatile int s_extern_head = 0;
 static volatile int s_extern_tail = 0;
 static volatile int s_extern_upsample = 4;  // 44100 / input_rate (default 11025 Hz)
@@ -200,11 +196,13 @@ void sound_init(Audio* audio_ptr, void (*prefs_save_fn)()) {
     // the hook leaves continueI2S=true and the lib plays I2S itself (the old
     // locks-held-while-pacing behavior) — degraded but functional.
     s_stage = (int16_t*)ps_malloc(STAGE_MAX_FRAMES * 2 * sizeof(int16_t));
+    s_extern_ring = (int16_t*)ps_malloc(EXTERN_RING_SIZE * sizeof(int16_t));
+    if (!s_extern_ring) SLog.println("[SOUND] FAIL: no PSRAM for the module audio ring");
     // 12KB stack: a pull-model ELF module's synth (sound_extern_set_pull)
     // runs its code on this task, on top of the mixer's ~4KB of locals.
     xTaskCreatePinnedToCore(
         sound_task_body, "sound_task",
-        12 * 1024, nullptr, 3, &s_sound_task, 1
+        HEAP_FIT(12 * 1024), nullptr, 3, &s_sound_task, 1
     );
 }
 
