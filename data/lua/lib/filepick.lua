@@ -161,21 +161,28 @@ function M.open(root, opts)
             if count >= MAX_SHOW then break end
             if shown(e, cur) then
                 count = count + 1
-                local name = e.name
-                if #name > 30 then name = name:sub(1, 29) .. "~" end
                 local entry = e
                 local full = fileman.join(cur, e.name)
-                if e.type == "dir" then
-                    local row = c:Button { w = lvgl.PCT(100), h = 24 }
-                    row:Label { text = name .. "/", align = lvgl.ALIGN.LEFT_MID }
-                    row:onClicked(function() show_folder(full) end)
-                elseif mode == "file" then
-                    local row = c:Button { w = lvgl.PCT(100), h = 24 }
-                    row:Label { text = name, align = lvgl.ALIGN.LEFT_MID }
-                    row:Label { text = fileman.size_str(e.size), align = lvgl.ALIGN.RIGHT_MID }
-                    row:onClicked(function() finish(full, entry) end)
+                if e.type == "dir" or mode == "file" then
+                    local row = c:Button {
+                        w = lvgl.PCT(100), h = 24,
+                        flex = { flex_direction = "row", align_items = "center", align_content = "center" },
+                    }
+                    row:Label {
+                        text = e.type == "dir" and (e.name .. "/") or e.name,
+                        flex_grow = 1, long_mode = lvgl.LABEL_CONST.LONG_SCROLL_FOCUS,
+                    }
+                    if e.type == "dir" then
+                        row:onClicked(function() show_folder(full) end)
+                    else
+                        row:Label { text = fileman.size_str(e.size) }
+                        row:onClicked(function() finish(full, entry) end)
+                    end
                 else
-                    c:Label { text = "   " .. name, w = lvgl.PCT(100), h = 20 }
+                    c:Label {
+                        text = "   " .. e.name, w = lvgl.PCT(100), h = 20,
+                        long_mode = lvgl.LABEL_CONST.LONG_SCROLL_FOCUS,
+                    }
                 end
             end
         end

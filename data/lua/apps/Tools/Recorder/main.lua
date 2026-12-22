@@ -123,12 +123,6 @@ local function size_text(bytes)
     return string.format("%d KB", math.floor(bytes / 1024 + 0.5))
 end
 
-local function elide(s, n)
-    s = tostring(s or "")
-    if #s > n then return s:sub(1, n - 1) .. "~" end
-    return s
-end
-
 local function base_name(path)
     return (path:match("([^/]+)$") or path)
 end
@@ -318,9 +312,14 @@ local function button(parent, text, w, h, fn)
 end
 
 local function row_button(parent, text, sub, fn)
-    local b = parent:Button { w = lvgl.PCT(100), h = 26 }
-    b:Label { text = elide(text, 26), align = lvgl.ALIGN.LEFT_MID }
-    if sub then b:Label { text = elide(sub, 18), align = lvgl.ALIGN.RIGHT_MID } end
+    local b = parent:Button {
+        w = lvgl.PCT(100), h = 26,
+        flex = { flex_direction = "row", align_items = "center", align_content = "center" },
+    }
+    b:Label { text = text, flex_grow = 1, long_mode = lvgl.LABEL_CONST.LONG_SCROLL_FOCUS }
+    if sub then
+        b:Label { text = sub, max_width = lvgl.PCT(50), long_mode = lvgl.LABEL_CONST.LONG_SCROLL_FOCUS }
+    end
     b:onClicked(fn)
     return b
 end
@@ -473,7 +472,7 @@ local function refresh_record()
         ui.mic_text = mic_label()
         ui.mic_lbl.text = ui.mic_text
     end
-    ui.where.text   = "Save to " .. elide(cfg.dir, 30)
+    ui.where.text   = "Save to " .. cfg.dir
     ui.space.text   = space_text()
     if not rec then ui.level.fill:set { w = 0 } end
     ui.was_recording = rec
@@ -563,7 +562,7 @@ show_record = function()
         gain_up:Label { text = "Gain +", align = lvgl.ALIGN.CENTER }
         gain_up:onevent(lvgl.EVENT.SHORT_CLICKED, function() set_gain(cfg.gain + 1) end)
         gain_up:onevent(lvgl.EVENT.LONG_PRESSED_REPEAT, function() set_gain(cfg.gain + 1) end)
-        ui.where = c:Label { text = "", w = lvgl.PCT(70) }
+        ui.where = c:Label { text = "", w = lvgl.PCT(70), long_mode = lvgl.LABEL_CONST.LONG_SCROLL_ONCE }
         button(c, "Change", lvgl.PCT(28), 26, choose_folder)
         ui.space = c:Label { text = "", w = lvgl.PCT(100) }
         button(c, "Recordings", lvgl.PCT(100), 30, function() show_list() end)
@@ -577,7 +576,7 @@ show_list = function()
         local c = content_of(v)
         c:Label { text = "Recordings", w = lvgl.PCT(70), h = 22 }
         button(c, "Back", lvgl.PCT(28), 22, function() show_record() end)
-        c:Label { text = elide(cfg.dir, 40), w = lvgl.PCT(100) }
+        c:Label { text = cfg.dir, w = lvgl.PCT(100), long_mode = lvgl.LABEL_CONST.LONG_SCROLL_ONCE }
         local list = _fs_list(cfg.dir)
         local files = {}
         for _, e in ipairs(list or {}) do
@@ -671,7 +670,10 @@ end
 show_player = function(path)
     swap_view(function(v)
         local c = content_of(v)
-        c:Label { text = elide(strip_wav(base_name(path)), 24), w = lvgl.PCT(70), h = 22 }
+        c:Label {
+            text = strip_wav(base_name(path)), w = lvgl.PCT(70), h = 22,
+            long_mode = lvgl.LABEL_CONST.LONG_SCROLL_ONCE,
+        }
         button(c, "Back", lvgl.PCT(28), 22, function()
             stop_playback()
             show_list()

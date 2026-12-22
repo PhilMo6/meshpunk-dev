@@ -132,12 +132,6 @@ local function controls_h(body, ctrls)
     return bottom - top
 end
 
-local function truncate(str, max)
-    if not str then return "" end
-    if #str <= max then return str end
-    return string.sub(str, 1, max - 2) .. ".."
-end
-
 local function name_color(name)
     if not name or name == "" then return "#cccccc" end
     local h = 0
@@ -878,12 +872,12 @@ show_inbox = function()
         if c.last then
             -- last.text arrives composed from C; sender names do not (they
             -- round-trip as identity) — compose them for display only.
-            preview = truncate(utils.emojiText(c.last.from or "") .. ": " .. (c.last.text or ""), 24)
+            preview = (utils.emojiText(c.last.from or "") .. ": " .. (c.last.text or "")):gsub("[\r\n]+", " ")
         end
-        local left = row:Label { align = lvgl.ALIGN.LEFT_MID }
+        local left = row:Label { flex_grow = 1, long_mode = lvgl.LABEL_CONST.LONG_SCROLL_FOCUS }
         left.text = prefix .. utils.emojiText(c.name) .. (preview ~= "" and ("  " .. preview) or "")
         if c.unread and c.unread > 0 then left:set { text_color = COL_HILITE } end
-        local right = row:Label { align = lvgl.ALIGN.RIGHT_MID, text_color = COL_META }
+        local right = row:Label { text_color = COL_META }
         local rt = (c.ts and c.ts > 0) and utils.relTime(c.ts) or ""
         if c.unread and c.unread > 0 then
             right:set { text = "(" .. c.unread .. ") " .. rt, text_color = COL_ACCENT }
@@ -906,7 +900,10 @@ show_inbox = function()
     -- the keyed entry so updates never need to re-bind (which would stack
     -- handlers and fire show_chat multiple times).
     local function new_row(key, c)
-        local row = list:Button { w = lvgl.PCT(100), h = 28 }
+        local row = list:Button {
+            w = lvgl.PCT(100), h = 28,
+            flex = { flex_direction = "row", align_items = "center", align_content = "center" },
+        }
         fill_row(row, c)
         convoRows[key] = { row = row, c = c }
         -- Tap/click to open; suppressed while the list is being scrolled.

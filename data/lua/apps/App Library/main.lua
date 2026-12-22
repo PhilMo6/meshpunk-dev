@@ -742,6 +742,27 @@ local function type_badge(entry)
     return (entry.type == "elf") and "[ELF]" or "[Lua]"
 end
 
+-- A catalog row: `name` over `sub`, `state` at the right (nil: none). A text
+-- too long for its place scrolls while the row is selected; firmware without
+-- that long mode clips it. h = 52 fits two label lines in the themes' fonts.
+local function text_row(content, name, sub, state, color)
+    local mode = lvgl.LABEL_CONST.LONG_SCROLL_FOCUS or lvgl.LABEL_CONST.LONG_CLIP
+    local row = content:Button {
+        w = lvgl.PCT(100), h = 52, pad_top = 0, pad_bottom = 0,
+        flex = { flex_direction = "row", align_items = "center", align_content = "center" },
+    }
+    local box = row:Object {
+        flex_grow = 1, h = lvgl.PCT(100), radius = 0,
+        bg_opa = 0, border_width = 0, pad_left = 0, pad_right = 0, pad_top = 8, pad_bottom = 8,
+    }
+    box:clear_flag(lvgl.FLAG.CLICKABLE)
+    box:clear_flag(lvgl.FLAG.SCROLLABLE)
+    box:Label { text = name, w = lvgl.PCT(100), align = lvgl.ALIGN.TOP_LEFT, long_mode = mode, text_color = color }
+    box:Label { text = sub, w = lvgl.PCT(100), align = lvgl.ALIGN.BOTTOM_LEFT, long_mode = mode, text_color = color }
+    if state then row:Label { text = state } end
+    return row
+end
+
 -- Final install dir for a catalog entry at a location ("sd"|"internal").
 local function target_dir(entry, loc)
     local drive = (loc == "sd") and "S" or "L"
@@ -1715,15 +1736,8 @@ local function proto_row(content, pe)
     end
     if inst and active_proto() == pe.id then state = state .. " (active)" end
 
-    local row = content:Button { w = lvgl.PCT(100), h = 52 }
-    row:Label {
-        text = pe.name .. "  v" .. tostring(pe.version) .. "  [Protocol]",
-        align = lvgl.ALIGN.TOP_LEFT,
-    }
-    local desc = pe.description or ""
-    if #desc > 30 then desc = desc:sub(1, 29) .. "~" end
-    row:Label { text = desc, align = lvgl.ALIGN.BOTTOM_LEFT }
-    row:Label { text = state, align = lvgl.ALIGN.RIGHT_MID }
+    local row = text_row(content, pe.name .. "  v" .. tostring(pe.version) .. "  [Protocol]",
+                         pe.description or "", state)
     nav.tap(row, function() proto_menu(pe) end)
 end
 
@@ -1731,15 +1745,9 @@ end
 -- directly (its detail menu offers the same thing).
 local function proto_update_row(content, su)
     local pe = su.entry
-    local row = content:Button { w = lvgl.PCT(100), h = 52 }
-    row:Label {
-        text = pe.name .. "  v" .. tostring(su.inst.version)
-            .. " > v" .. tostring(pe.version) .. "  [Protocol]",
-        align = lvgl.ALIGN.TOP_LEFT,
-    }
-    row:Label { text = package_has_lora(pe) and "LoRa protocol package" or "Protocol package",
-                align = lvgl.ALIGN.BOTTOM_LEFT }
-    row:Label { text = "Update", align = lvgl.ALIGN.RIGHT_MID }
+    local row = text_row(content, pe.name .. "  v" .. tostring(su.inst.version)
+                             .. " > v" .. tostring(pe.version) .. "  [Protocol]",
+                         package_has_lora(pe) and "LoRa protocol package" or "Protocol package", "Update")
     nav.tap(row, function()
         run_proto_install(pe, nil, function(err)
             if err then
@@ -1756,14 +1764,9 @@ end
 -- it lives (drivers have no detail menu — Tools > USB Host manages them).
 local function driver_update_row(content, du)
     local de, inst = du.entry, du.inst
-    local row = content:Button { w = lvgl.PCT(100), h = 52 }
-    row:Label {
-        text = (de.name or de.id) .. "  v" .. tostring(inst.version)
-            .. " > v" .. tostring(de.version) .. "  [Driver]",
-        align = lvgl.ALIGN.TOP_LEFT,
-    }
-    row:Label { text = "USB driver - loads at next plug-in", align = lvgl.ALIGN.BOTTOM_LEFT }
-    row:Label { text = "Update", align = lvgl.ALIGN.RIGHT_MID }
+    local row = text_row(content, (de.name or de.id) .. "  v" .. tostring(inst.version)
+                             .. " > v" .. tostring(de.version) .. "  [Driver]",
+                         "USB driver - loads at next plug-in", "Update")
     nav.tap(row, function()
         dl.run_install(root, {
             entry = de, kind = "drivers", loc = inst.loc,
@@ -1786,14 +1789,9 @@ end
 -- back with it).
 local function slot_proto_issue_row(content, bi)
     local pe = bi.entry
-    local row = content:Button { w = lvgl.PCT(100), h = 52 }
-    row:Label {
-        text = bi.sp.id .. "  v" .. tostring(bi.have)
-            .. " > v" .. tostring(bi.want) .. "  [" .. slot_label(bi.sp.slot) .. " protocol]",
-        align = lvgl.ALIGN.TOP_LEFT,
-    }
-    row:Label { text = "Reinstalls the " .. pe.name .. " package", align = lvgl.ALIGN.BOTTOM_LEFT }
-    row:Label { text = "Repair", align = lvgl.ALIGN.RIGHT_MID }
+    local row = text_row(content, bi.sp.id .. "  v" .. tostring(bi.have)
+                             .. " > v" .. tostring(bi.want) .. "  [" .. slot_label(bi.sp.slot) .. " protocol]",
+                         "Reinstalls the " .. pe.name .. " package", "Repair")
     nav.tap(row, function()
         run_proto_install(pe, nil, function(err)
             if err then
@@ -1968,15 +1966,8 @@ local function theme_row(content, te)
     end
     if inst and theme.current() == te.id then state = state .. " (active)" end
 
-    local row = content:Button { w = lvgl.PCT(100), h = 52 }
-    row:Label {
-        text = te.name .. "  v" .. tostring(te.version) .. "  [Theme]",
-        align = lvgl.ALIGN.TOP_LEFT,
-    }
-    local desc = te.description or ""
-    if #desc > 30 then desc = desc:sub(1, 29) .. "~" end
-    row:Label { text = desc, align = lvgl.ALIGN.BOTTOM_LEFT }
-    row:Label { text = state, align = lvgl.ALIGN.RIGHT_MID }
+    local row = text_row(content, te.name .. "  v" .. tostring(te.version) .. "  [Theme]",
+                         te.description or "", state)
     nav.tap(row, function() theme_menu(te, inst) end)
 end
 
@@ -1984,14 +1975,9 @@ end
 -- detail menu offers the same thing).
 local function theme_update_row(content, tu)
     local te = tu.entry
-    local row = content:Button { w = lvgl.PCT(100), h = 52 }
-    row:Label {
-        text = te.name .. "  v" .. tostring(tu.inst.version)
-            .. " > v" .. tostring(te.version) .. "  [Theme]",
-        align = lvgl.ALIGN.TOP_LEFT,
-    }
-    row:Label { text = "UI theme", align = lvgl.ALIGN.BOTTOM_LEFT }
-    row:Label { text = "Update", align = lvgl.ALIGN.RIGHT_MID }
+    local row = text_row(content, te.name .. "  v" .. tostring(tu.inst.version)
+                             .. " > v" .. tostring(te.version) .. "  [Theme]",
+                         "UI theme", "Update")
     nav.tap(row, function()
         run_theme_install(te, nil, function(err)
             if err then
@@ -2256,17 +2242,8 @@ local function catalog_row(content, e)
         state = "Install"
     end
 
-    -- h=52 fits two label lines above/below the button's own padding
-    -- (h=40 squeezed name and description into each other on hw).
-    local row = content:Button { w = lvgl.PCT(100), h = 52 }
-    row:Label {
-        text = e.name .. "  v" .. tostring(e.version) .. "  " .. type_badge(e),
-        align = lvgl.ALIGN.TOP_LEFT,
-    }
-    local desc = e.description or ""
-    if #desc > 30 then desc = desc:sub(1, 29) .. "~" end
-    row:Label { text = desc, align = lvgl.ALIGN.BOTTOM_LEFT }
-    row:Label { text = state, align = lvgl.ALIGN.RIGHT_MID }
+    local row = text_row(content, e.name .. "  v" .. tostring(e.version) .. "  " .. type_badge(e),
+                         e.description or "", state)
     nav.tap(row, function() app_menu(entry, inst) end)
 end
 
@@ -2434,12 +2411,8 @@ show_others = function(cat)
             local badge = (kind == "proto") and "[Protocol]"
                        or (kind == "theme") and "[Theme]"
                        or type_badge(e)
-            local row = content:Button { w = lvgl.PCT(100), h = 52 }
-            row:Label {
-                text = e.name .. "  v" .. tostring(e.version) .. "  " .. badge,
-                align = lvgl.ALIGN.TOP_LEFT, text_color = "#808080",
-            }
-            row:Label { text = why, align = lvgl.ALIGN.BOTTOM_LEFT, text_color = "#808080" }
+            local row = text_row(content, e.name .. "  v" .. tostring(e.version) .. "  " .. badge,
+                                 why, nil, "#808080")
             nav.tap(row, function()
                 if kind == "proto" then proto_menu(e)
                 elseif kind == "theme" then theme_menu(e, theme_inst(e))

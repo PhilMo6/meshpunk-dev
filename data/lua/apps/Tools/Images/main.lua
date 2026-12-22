@@ -183,15 +183,16 @@ show_browser = function(path)
             if shown >= MAX_SHOW then break end
             shown = shown + 1
 
-            local row = content:Button { w = lvgl.PCT(100), h = 24 }
-            local name = e.name
-            if #name > 28 then name = name:sub(1, 27) .. "~" end
+            local row = content:Button {
+                w = lvgl.PCT(100), h = 24,
+                flex = { flex_direction = "row", align_items = "center", align_content = "center" },
+            }
             row:Label {
-                text = (e.type == "dir") and (name .. "/") or name,
-                align = lvgl.ALIGN.LEFT_MID,
+                text = (e.type == "dir") and (e.name .. "/") or e.name,
+                flex_grow = 1, long_mode = lvgl.LABEL_CONST.LONG_SCROLL_FOCUS,
             }
             if e.type == "file" then
-                row:Label { text = fileman.size_str(e.size), align = lvgl.ALIGN.RIGHT_MID }
+                row:Label { text = fileman.size_str(e.size) }
                 shot_no = shot_no + 1
                 local n = shot_no
                 row:onClicked(function() show_viewer(n) end)

@@ -168,7 +168,10 @@ local function run_task(task, title, on_done)
     nav.push(box)
 
     box:Label { text = title, w = lvgl.PCT(100), h = 18 }
-    local cur_lbl = box:Label { text = "...", w = lvgl.PCT(100), h = 18 }
+    local cur_lbl = box:Label {
+        text = "...", w = lvgl.PCT(100), h = 18,
+        long_mode = lvgl.LABEL_CONST.LONG_SCROLL_ONCE,
+    }
     local cnt_lbl = box:Label { text = "", w = lvgl.PCT(100), h = 16 }
     local cancel_btn = box:Button { w = lvgl.PCT(100), h = 26 }
     cancel_btn:Label { text = "Cancel", align = lvgl.ALIGN.CENTER }
@@ -183,9 +186,7 @@ local function run_task(task, title, on_done)
             if done then break end
         end
         if not done then
-            local name = tostring(task.current or "")
-            if #name > 24 then name = name:sub(1, 23) .. "~" end
-            cur_lbl.text = name
+            cur_lbl.text = tostring(task.current or "")
             cnt_lbl.text = (task.files_done or 0) .. " / " .. (task.files_total or "?")
             return
         end
@@ -318,9 +319,10 @@ end
 local function action_menu(entry)
     local path = fileman.join(cur_path, entry.name)
     modal({ w = 190 }, function(box, close)
-        local title = entry.name
-        if #title > 20 then title = title:sub(1, 19) .. "~" end
-        box:Label { text = title, w = lvgl.PCT(100), h = 18 }
+        box:Label {
+            text = entry.name, w = lvgl.PCT(100), h = 18,
+            long_mode = lvgl.LABEL_CONST.LONG_SCROLL_ONCE,
+        }
 
         local function item(text, fn)
             local b = box:Button { w = lvgl.PCT(100), h = 24 }
@@ -498,20 +500,19 @@ show_browser = function(path)
             if shown >= MAX_SHOW then break end
             shown = shown + 1
 
-            local row = content:Button { w = lvgl.PCT(100), h = 24 }
-            local name = e.name
-            if #name > 28 then name = name:sub(1, 27) .. "~" end
-            local marked = clip and clip.src == fileman.join(cur_path, e.name)
-            row:Label {
-                text = (e.type == "dir" and (name .. "/") or name)
-                    .. (marked and "  *" or ""),
-                align = lvgl.ALIGN.LEFT_MID,
+            local row = content:Button {
+                w = lvgl.PCT(100), h = 24,
+                flex = { flex_direction = "row", align_items = "center", align_content = "center" },
             }
+            row:Label {
+                text = e.type == "dir" and (e.name .. "/") or e.name,
+                flex_grow = 1, long_mode = lvgl.LABEL_CONST.LONG_SCROLL_FOCUS,
+            }
+            if clip and clip.src == fileman.join(cur_path, e.name) then
+                row:Label { text = "*" }
+            end
             if e.type == "file" then
-                row:Label {
-                    text = fileman.size_str(e.size),
-                    align = lvgl.ALIGN.RIGHT_MID,
-                }
+                row:Label { text = fileman.size_str(e.size) }
             end
             local entry = e
             -- Short tap enters a folder (or opens the menu for a file / when
@@ -547,13 +548,12 @@ show_browser = function(path)
         local free = (total and used) and fileman.size_str(total - used) .. " free" or ""
         local clip_note = ""
         if clip then
-            local n = clip.name
-            if #n > 12 then n = n:sub(1, 11) .. "~" end
-            clip_note = "  |  clip: " .. n .. " (" .. clip.op .. ")"
+            clip_note = "  |  clip: " .. clip.name .. " (" .. clip.op .. ")"
         end
         content:Label {
             text = #entries .. " items  " .. free .. clip_note,
             w = lvgl.PCT(100), h = 16,
+            long_mode = lvgl.LABEL_CONST.LONG_SCROLL_ONCE,
         }
     end)
 end

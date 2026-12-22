@@ -173,12 +173,6 @@ local function cut(s, max)
     return s
 end
 
-local function elide(s, n)
-    s = tostring(s or "")
-    if #s <= n then return s end
-    return cut(s, n - 2) .. ".."
-end
-
 local function onoff(b) return b and "On" or "Off" end
 
 local function secs_text(s)
@@ -539,9 +533,12 @@ end
 
 -- A full-width row: its name on the left, a value on the right; fn(value_label).
 local function row(parent, text, value, fn)
-    local b = parent:Button { w = lvgl.PCT(100), h = 26 }
-    b:Label { text = elide(text, 24), align = lvgl.ALIGN.LEFT_MID }
-    local v = b:Label { text = value or "", align = lvgl.ALIGN.RIGHT_MID }
+    local b = parent:Button {
+        w = lvgl.PCT(100), h = 26,
+        flex = { flex_direction = "row", align_items = "center", align_content = "center" },
+    }
+    b:Label { text = text, flex_grow = 1, long_mode = lvgl.LABEL_CONST.LONG_SCROLL_FOCUS }
+    local v = b:Label { text = value or "", max_width = lvgl.PCT(50), long_mode = lvgl.LABEL_CONST.LONG_SCROLL_FOCUS }
     b:onClicked(function() fn(v) end)
     return b, v
 end
@@ -768,7 +765,7 @@ show_main = function()
         for _, t in ipairs(TRIGGERS) do
             row(c, t.title, trigger_state(t.key), function() show_trigger(t.key) end)
         end
-        row(c, "Send to", cfg.target_name ~= "" and elide(cfg.target_name, 16) or "(choose)",
+        row(c, "Send to", cfg.target_name ~= "" and cfg.target_name or "(choose)",
             function() show_picker("") end)
         row(c, "Disarm code", cfg.code ~= "" and "Set" or "None", function(val)
             prompt("Disarm code (empty = none)", "", { max_length = 16, password = true }, function(text)
@@ -986,7 +983,7 @@ show_picker = function(filter)
         local head = #rows .. " of " .. #peers .. " contacts (" .. tostring(proto) .. ")"
         if #peers >= MAX_PEERS then head = head .. "; the list holds " .. MAX_PEERS .. " at most" end
         c:Label { text = head, w = lvgl.PCT(100) }
-        row(c, "Filter", filter ~= "" and elide(filter, 12) or "(none)", function()
+        row(c, "Filter", filter ~= "" and filter or "(none)", function()
             prompt("Show contacts whose name contains", filter, { max_length = 31 }, function(text)
                 return nil, function() show_picker(text) end
             end)

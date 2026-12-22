@@ -211,9 +211,10 @@ local function show_tile_dir_screen(path)
                 break
             end
             local row = dir_overlay:Button({ w = W - 16, h = 28 })
-            local name = e.name
-            if #name > 30 then name = name:sub(1, 29) .. "~" end
-            row:Label({ text = name .. "/", align = lvgl.ALIGN.LEFT_MID })
+            row:Label({
+                text = e.name .. "/", w = lvgl.PCT(100), align = lvgl.ALIGN.LEFT_MID,
+                long_mode = lvgl.LABEL_CONST.LONG_SCROLL_FOCUS,
+            })
             local sub = fileman.join(path, e.name)
             row:onClicked(function() show_tile_dir_screen(sub) end)
         end
