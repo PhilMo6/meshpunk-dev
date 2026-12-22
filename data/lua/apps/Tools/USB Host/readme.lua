@@ -55,14 +55,14 @@ A full- or low-speed accessory behind a high-speed hub (a keyboard, mouse or gam
     else
         body = body .. [[
 
-This chip's USB has 8 channels and every device takes two or three, so a hub with two accessories fits; a third one may get no driver.
+This chip's USB has 8 channels. A hub takes two, and each device one plus one for each connection its driver uses: a keyboard or a mouse takes two, most gamepads two or three. So a hub with two or three accessories fits. A device whose driver finds no free channel waits, and starts by itself when one is free.
 
 Plugging in a webcam restarts host mode once to make room for its pictures, and the other accessories connect again. A webcam and an audio adapter do not work at the same time.
 ]]
     end
     body = body .. [[
 
-USB devices lists every attached device. Switch off, on a device behind a hub, frees the USB channels it takes: some hubs bring devices of their own, such as a card reader or a network chip, and those take channels too. A switched-off device comes back when it is plugged in again, or with Switch them back on, which restarts host mode.
+USB devices lists every attached device, how many USB channels are in use, and which device waits for one. Switch off, on a device behind a hub, frees the channels it takes and keeps the device off: some hubs bring devices of their own, such as a card reader or a network chip, and those take channels too. A device on the Kept off list is switched off again every time it connects. Switch back on takes it off the list and restarts host mode.
 ]]
 elseif p4 then
     body = body .. [[

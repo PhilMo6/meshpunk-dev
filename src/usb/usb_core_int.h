@@ -22,6 +22,12 @@ const UsbHostApi*        usbcore_api(void);
 // it is; the core resumes it (its resume hook) when the stream closes.
 bool usbcore_audio_held(void);
 
+// The calling driver's claim of an interface's alternate setting, every
+// endpoint: the claim behind api->claim_interface (usb_core.cpp, core_claim),
+// with the host library's result. *no_channel: it failed for want of a host
+// channel, and the core has the driver wait for one. usb_task context ONLY.
+esp_err_t usbcore_claim(uint8_t ifnum, uint8_t alt, bool* no_channel);
+
 // EP0 control request — usb_task context ONLY (self-pumps both event
 // handlers). Drivers off usb_task use api->control instead.
 bool usbcore_ctrl_req(uint8_t bmReqType, uint8_t bReq, uint16_t wValue,

@@ -254,10 +254,12 @@ struct UsbDev {
 };
 static UsbDev s_devs[USB_MAX_DEVICES];
 
-// The devices switched off since host mode started (_usb_port_off: their hub
-// ports disabled, port_off), for _usb_device().off. A switched-off device
-// comes back when it is plugged in again or when host mode starts again,
-// which clears the list. usb_task writes an entry before it counts it.
+// The devices switched off in this host session (their hub ports disabled:
+// by _usb_port_off through port_off_dev, or by the host library after
+// kept_filter refused them), for _usb_device().off. A device switched off
+// again takes its entry again, one that is back attached leaves the list
+// (off_forget), and host mode's start clears it. usb_task writes an entry
+// before it counts it.
 #define USB_MAX_OFF 4
 struct UsbOffDev {
     uint16_t vid, pid;
@@ -267,6 +269,36 @@ struct UsbOffDev {
 static UsbOffDev    s_off[USB_MAX_OFF];
 static volatile int s_noff    = 0;
 static volatile int s_off_req = -1;     // the address _usb_port_off asked for; -1 = none
+
+// The devices the user keeps switched off: USB_OFF_FILE, one a line,
+// "VVVV:PPPP name" (VID and PID in hex; the name is what the app's page and
+// the log show). USB Host writes the file (its devices page). kept_load
+// reads up to USB_OFF_LINES lines of it into s_kept, in usb_task, when host
+// mode starts and at every _usb_port_off (USB Host writes the file, then
+// asks for the switch-off). kept_filter looks in s_kept: it runs inside the
+// host library's processing, where it must not block, so it reads no file.
+// s_kept is PSRAM, allocated by the first load that finds the file and
+// freed when host mode stops.
+#define USB_OFF_FILE  "/littlefs/meshpunk/usb_off"
+#define USB_OFF_LINES 16
+struct UsbKept {
+    uint16_t vid, pid;
+    char     name[32];
+};
+static UsbKept* s_kept  = NULL;
+static int      s_nkept = 0;
+
+// The controller's host channels (usb_host_lib_channels: 8 on the S3, 16 on
+// the P4's high-speed port) and how many are allocated, read by usb_task
+// once a pass (chan_service) for _usb_device().channels; 0 while host mode is
+// off. A device holds one from its enumeration, a hub two, and a claim one
+// per endpoint it allocates.
+static volatile int s_chan_total  = 0;
+static volatile int s_chan_in_use = 0;
+// The allocated count at the latest claim that failed for want of a channel
+// (core_claim); -1 = none since the waiting drivers were last tried. A count
+// below it means a channel came free (chan_service).
+static int s_chan_wait_mark = -1;
 
 // The device and the registry slot of the driver call in progress
 // (usb_task): set around every driver hook and pipe callback (CallCtx,
@@ -350,6 +382,12 @@ struct DrvSlot {
     FILE*    file;
     bool     file_sd;
     uint32_t file_size;
+    // Host channels (usb_task only). chan_short: a claim of the driver's
+    // failed for want of a channel during its latest start (core_claim).
+    // chan_wait: that start failed, so the driver waits for a channel: the
+    // loop does not start it again until chan_service has probed it again.
+    bool     chan_short;
+    bool     chan_wait;
 };
 
 #define DRV_CONF_MAX 1024
@@ -379,6 +417,8 @@ void usb_registry_add_builtin(const UsbDriverDesc* d) {
     s_drv[s_ndrv].pub_len  = 0;
     s_drv[s_ndrv].pub_seq  = 0;
     s_drv[s_ndrv].file     = NULL;
+    s_drv[s_ndrv].chan_short = false;
+    s_drv[s_ndrv].chan_wait  = false;
     s_ndrv++;
     portEXIT_CRITICAL(&s_reg_mux);
 }
@@ -642,6 +682,8 @@ static void dyn_scan_and_load(const IfTriple* triples, int ntriples) {
             s_drv[s_ndrv].pub_len  = 0;
             s_drv[s_ndrv].pub_seq  = 0;
             s_drv[s_ndrv].file     = NULL;
+            s_drv[s_ndrv].chan_short = false;
+            s_drv[s_ndrv].chan_wait  = false;
             s_ndrv++;
             portEXIT_CRITICAL(&s_reg_mux);
             strncpy(loaded[nloaded], de->d_name, 31);
@@ -1922,11 +1964,53 @@ int usbmic_set_gain(uint8_t step) {
 static const void* api_device_desc(void) { return s_cur ? s_cur->dd : NULL; }
 static const void* api_config_desc(void) { return s_cur ? s_cur->cfg : NULL; }
 
+// A claim for the calling driver's device (usb_task): every endpoint of the
+// alternate setting (eps NULL), or the n listed ones
+// (usb_host_interface_claim_endpoints: the others take no host channel).
+// The host library refuses a pipe that finds no free channel with
+// ESP_ERR_NOT_SUPPORTED, the code an unsupported pipe gets too: a claim
+// refused with it while fewer channels were free than it has endpoints
+// failed for want of a channel. The driver's slot is then marked
+// (chan_short) and the count kept (s_chan_wait_mark), so the usb_task loop
+// has the driver wait for a channel in place of its give-up. *no_channel,
+// when given, says which it was.
+static esp_err_t core_claim(uint8_t ifnum, uint8_t alt, const uint8_t* eps, uint8_t n, bool* no_channel) {
+    if (no_channel) *no_channel = false;
+    if (!s_cur || !s_cur->dev) return ESP_ERR_INVALID_STATE;
+    int total = 0, in_use = 0;
+    usb_host_lib_channels(&total, &in_use);
+    const esp_err_t err = eps ? usb_host_interface_claim_endpoints(s_client, s_cur->dev, ifnum, alt, eps, n)
+                              : usb_host_interface_claim(s_client, s_cur->dev, ifnum, alt);
+    if (err == ESP_OK) return ESP_OK;
+    int need = n;
+    if (!eps) {
+        int off = 0;
+        const usb_intf_desc_t* id = s_cur->cfg ? usb_parse_interface_descriptor(s_cur->cfg, ifnum, alt, &off) : NULL;
+        need = id ? id->bNumEndpoints : 0;
+    }
+    if (err == ESP_ERR_NOT_SUPPORTED && total > 0 && total - in_use < need) {
+        if (s_cur_slot >= 0) s_drv[s_cur_slot].chan_short = true;
+        s_chan_wait_mark = in_use;
+        if (no_channel) *no_channel = true;
+        ulog("No free USB channel for %s: %d of %d in use, it needs %d",
+             s_cur_slot >= 0 ? s_drv[s_cur_slot].d->name : "the driver", in_use, total, need);
+    } else {
+        ulog("claim IF%u alt%u failed: %s", ifnum, alt, esp_err_to_name(err));
+    }
+    return err;
+}
+
 static bool api_claim_interface(uint8_t ifnum, uint8_t alt) {
-    if (!s_cur || !s_cur->dev) return false;
-    esp_err_t err = usb_host_interface_claim(s_client, s_cur->dev, ifnum, alt);
-    if (err != ESP_OK) ulog("claim IF%u alt%u failed: %s", ifnum, alt, esp_err_to_name(err));
-    return err == ESP_OK;
+    return core_claim(ifnum, alt, NULL, 0, NULL) == ESP_OK;
+}
+
+static bool api_claim_endpoints(uint8_t ifnum, uint8_t alt, const uint8_t* eps, uint8_t n) {
+    if (!eps || n == 0) return false;
+    return core_claim(ifnum, alt, eps, n, NULL) == ESP_OK;
+}
+
+esp_err_t usbcore_claim(uint8_t ifnum, uint8_t alt, bool* no_channel) {
+    return core_claim(ifnum, alt, NULL, 0, no_channel);
 }
 
 static void api_release_interface(uint8_t ifnum) {
@@ -2222,6 +2306,7 @@ static const UsbHostApi s_api = {
     &sock_screen_info,
     &sock_screen_take,
     &sock_screen_row,
+    &api_claim_endpoints,
 };
 
 const UsbHostApi* usbcore_api(void) { return &s_api; }
@@ -2278,7 +2363,11 @@ static void fifo_note(const UsbDev* ud, bool bound) {
 // then let every driver that serves no device yet probe it. Keeps the device
 // open so DEV_GONE fires on unplug. A hub is closed again: with
 // CONFIG_USB_HOST_HUBS_SUPPORTED the host library's hub driver runs it, and
-// every device behind it connects as its own NEW_DEV event.
+// every device behind it connects as its own NEW_DEV event. A device behind
+// a hub that USB_OFF_FILE lists does not come here: kept_filter refuses it
+// during its enumeration.
+
+static void off_forget(const UsbDev* ud);
 
 static void describe_device(UsbDev* ud, uint8_t addr) {
     ulog("Device connected, addr %u — opening...", addr);
@@ -2350,6 +2439,11 @@ static void describe_device(UsbDev* ud, uint8_t addr) {
         }
     }
 #endif
+
+    // The device is attached: it leaves the session's switched-off list (it
+    // was plugged in again after a switch-off, or after USB_OFF_FILE stopped
+    // listing it).
+    off_forget(ud);
 
     err = usb_host_get_active_config_descriptor(dev, &ud->cfg);
     if (err != ESP_OK || !ud->cfg) {
@@ -2626,13 +2720,149 @@ static void driver_gave_up(const int8_t* gave, int n) {
     }
 }
 
-// Switches off the hub port of the device at addr (_usb_port_off), in
-// usb_task. The host library disables the port (hub_port_disable: no more
-// resets of it, ClearPortFeature PORT_ENABLE to the hub) and reports the
-// device gone, so its DEV_GONE releases it here as an unplug does and its
-// channels go back; the device stays plugged in and powered. The port stays
-// disabled until the device is plugged in again or host mode starts again.
-// A device on the board's own port is refused.
+// The session list's entry of the device (vid, pid) on hub port `port`, or
+// NULL.
+static UsbOffDev* off_entry(uint16_t vid, uint16_t pid, uint8_t port) {
+    for (int k = 0; k < s_noff; k++)
+        if (s_off[k].vid == vid && s_off[k].pid == pid && s_off[k].port == port) return &s_off[k];
+    return NULL;
+}
+
+// Device ud is attached and stays on: its entry leaves the session list (it
+// was plugged in again, or USB_OFF_FILE lists it no more).
+static void off_forget(const UsbDev* ud) {
+    UsbOffDev* o = off_entry(ud->info.vid, ud->info.pid, ud->port);
+    if (!o) return;
+    const int last = s_noff - 1;
+    *o = s_off[last];
+    s_noff = last;
+}
+
+// Reads USB_OFF_FILE into s_kept (usb_task). No file: the list is empty. A
+// line longer than the buffer is read to its end, so its tail is not taken
+// for a line; a line that does not start "VVVV:PPPP" is passed over.
+static void kept_load(void) {
+    s_nkept = 0;
+    FILE* f = fopen(USB_OFF_FILE, "r");
+    if (!f) return;
+    if (!s_kept)
+        s_kept = (UsbKept*)heap_caps_malloc(sizeof(UsbKept) * USB_OFF_LINES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_kept) {
+        ulog("Kept-off list not read: no memory for its %d entries", USB_OFF_LINES);
+        fclose(f);
+        return;
+    }
+    char line[64];
+    for (int n = 0; n < USB_OFF_LINES && fgets(line, sizeof(line), f); n++) {
+        if (!strchr(line, '\n')) {
+            int c;
+            while ((c = fgetc(f)) != EOF && c != '\n') {}
+        }
+        char* end = NULL;
+        const unsigned long v = strtoul(line, &end, 16);
+        if (end == line || *end != ':') continue;
+        char* end2 = NULL;
+        const unsigned long p = strtoul(end + 1, &end2, 16);
+        if (end2 == end + 1) continue;
+        UsbKept* k = &s_kept[s_nkept];
+        k->vid = (uint16_t)v;
+        k->pid = (uint16_t)p;
+        while (*end2 == ' ' || *end2 == '\t') end2++;
+        size_t len = strcspn(end2, "\r\n");
+        while (len > 0 && end2[len - 1] == ' ') len--;
+        if (len > sizeof(k->name) - 1) len = sizeof(k->name) - 1;
+        memcpy(k->name, end2, len);
+        k->name[len] = 0;
+        s_nkept = s_nkept + 1;
+    }
+    fclose(f);
+}
+
+// The entry of the device (vid, pid) in s_kept: the user keeps it off. NULL:
+// s_kept does not list it.
+static const UsbKept* kept_find(uint16_t vid, uint16_t pid) {
+    for (int k = 0; k < s_nkept; k++)
+        if (s_kept[k].vid == vid && s_kept[k].pid == pid) return &s_kept[k];
+    return NULL;
+}
+
+// The host library's enumeration filter (usb_host_config_t.enum_filter_cb),
+// called in usb_task, inside the library's processing, for every device
+// once its device descriptor is read: false refuses the device. A device
+// behind a hub that s_kept lists is refused. The library then ends its
+// enumeration, disables its hub port and removes it before it handles the
+// hub's next port: the device takes no USB channel and no device entry, and
+// no NEW_DEV comes for it. The port stays disabled until the device is
+// plugged in again, its hub enumerates again or host mode starts again, and
+// each of those asks here again. A device on the board's own port (hub_port
+// 0) is never refused. A refused device is entered in the session's
+// switched-off list under the name the file has for it (its strings are not
+// read by then); with that list full it is refused all the same. cfg_value
+// stays the library's default.
+static bool kept_filter(const usb_device_desc_t* dd, uint8_t* cfg_value, uint8_t hub_port) {
+    (void)cfg_value;
+    if (hub_port == 0) return true;
+    const UsbKept* k = kept_find(dd->idVendor, dd->idProduct);
+    if (!k) return true;
+    UsbOffDev* o = off_entry(k->vid, k->pid, hub_port);
+    if (!o && s_noff < USB_MAX_OFF) {
+        o = &s_off[s_noff];
+        o->vid = k->vid;
+        o->pid = k->pid;
+        memcpy(o->product, k->name, sizeof(o->product));
+        o->port = hub_port;
+        s_noff = s_noff + 1;
+    }
+    if (k->name[0]) ulog("Kept off: %s, hub port %u", k->name, hub_port);
+    else            ulog("Kept off: device %04X:%04X, hub port %u", k->vid, k->pid, hub_port);
+    return false;
+}
+
+// Switches off the hub port device ud is on, in usb_task. The host library
+// disables the port (hub_port_disable: no more resets of it,
+// ClearPortFeature PORT_ENABLE to the hub) and reports the device gone, so
+// its DEV_GONE releases it here as an unplug does and its channels go back;
+// the device stays plugged in and powered. The port stays disabled until the
+// device is plugged in again, its hub enumerates again or host mode starts
+// again. A device on the board's own port is refused. kept: USB_OFF_FILE
+// lists the device, which the log line says. False: not switched off
+// (logged).
+static bool port_off_dev(UsbDev* ud, bool kept) {
+    usb_device_info_t info;
+    esp_err_t err = usb_host_device_info(ud->dev, &info);
+    if (err != ESP_OK) {
+        ulog("Switch off: addr %u: %s", ud->addr, esp_err_to_name(err));
+        return false;
+    }
+    if (!info.parent.dev_hdl || info.parent.port_num == 0) {
+        ulog("Switch off: addr %u is on the board's own port", ud->addr);
+        return false;
+    }
+    UsbOffDev* o = off_entry(ud->info.vid, ud->info.pid, info.parent.port_num);
+    if (!o && s_noff >= USB_MAX_OFF) {
+        ulog("Switch off: %d devices are switched off already", USB_MAX_OFF);
+        return false;
+    }
+    err = hub_port_disable(info.parent.dev_hdl, info.parent.port_num);
+    if (err != ESP_OK) {
+        ulog("Switch off: hub port %u: %s", info.parent.port_num, esp_err_to_name(err));
+        return false;
+    }
+    if (!o) {
+        o = &s_off[s_noff];
+        o->vid = ud->info.vid;
+        o->pid = ud->info.pid;
+        memcpy(o->product, ud->info.product, sizeof(o->product));
+        o->product[sizeof(o->product) - 1] = 0;
+        o->port = info.parent.port_num;
+        s_noff = s_noff + 1;
+    }
+    ulog("Switched off: %s, hub port %u (%s)", o->product[0] ? o->product : "device", o->port,
+         kept ? "kept off" : "back after a replug or a host restart");
+    return true;
+}
+
+// _usb_port_off's request: the device at addr.
 static void port_off(uint8_t addr) {
     UsbDev* ud = NULL;
     for (int k = 0; k < USB_MAX_DEVICES; k++)
@@ -2641,34 +2871,8 @@ static void port_off(uint8_t addr) {
         ulog("Switch off: no device at addr %u", addr);
         return;
     }
-    usb_device_info_t info;
-    esp_err_t err = usb_host_device_info(ud->dev, &info);
-    if (err != ESP_OK) {
-        ulog("Switch off: addr %u: %s", addr, esp_err_to_name(err));
-        return;
-    }
-    if (!info.parent.dev_hdl || info.parent.port_num == 0) {
-        ulog("Switch off: addr %u is on the board's own port", addr);
-        return;
-    }
-    if (s_noff >= USB_MAX_OFF) {
-        ulog("Switch off: %d devices are switched off already", USB_MAX_OFF);
-        return;
-    }
-    err = hub_port_disable(info.parent.dev_hdl, info.parent.port_num);
-    if (err != ESP_OK) {
-        ulog("Switch off: hub port %u: %s", info.parent.port_num, esp_err_to_name(err));
-        return;
-    }
-    UsbOffDev* o = &s_off[s_noff];
-    o->vid = ud->info.vid;
-    o->pid = ud->info.pid;
-    memcpy(o->product, ud->info.product, sizeof(o->product));
-    o->product[sizeof(o->product) - 1] = 0;
-    o->port = info.parent.port_num;
-    s_noff = s_noff + 1;
-    ulog("Switched off: %s, hub port %u (back after a replug or a host restart)",
-         o->product[0] ? o->product : "device", o->port);
+    kept_load();                        // USB Host wrote the file before it asked
+    port_off_dev(ud, kept_find(ud->info.vid, ud->info.pid) != NULL);
 }
 
 // ── Host task ────────────────────────────────────────────────────────────────
@@ -2684,12 +2888,17 @@ static void lib_report(const char* line, void* arg) {
 }
 
 // Installs the host library (the S3: with the split s_split names) and
-// registers this core's client. Runs in usb_task: esp_intr_alloc binds the
-// host interrupt to the calling core, core 1.
+// registers this core's client. The library asks kept_filter about every
+// device it enumerates and reports to lib_report. Runs in usb_task:
+// esp_intr_alloc binds the host interrupt to the calling core, core 1.
+#if !CONFIG_USB_HOST_ENABLE_ENUM_FILTER_CALLBACK
+#error "CONFIG_USB_HOST_ENABLE_ENUM_FILTER_CALLBACK must be y: the host library asks kept_filter about every device"
+#endif
 static esp_err_t host_install(void) {
     usb_host_config_t host_cfg = {};
     host_cfg.skip_phy_setup = false;
     host_cfg.intr_flags     = 0;
+    host_cfg.enum_filter_cb = kept_filter;
     host_cfg.report_cb      = lib_report;
 #if CONFIG_IDF_TARGET_ESP32S3
     host_cfg.fifo_settings_custom.rx_fifo_lines = fifo_rx_lines(s_split);
@@ -2752,8 +2961,9 @@ static void device_release(UsbDev* ud, bool present) {
         }
         slot_input_clear(&s_drv[i]);
         slot_screen_release(&s_drv[i]);
-        s_drv[i].probed = false;
-        s_drv[i].dev    = -1;
+        s_drv[i].probed    = false;
+        s_drv[i].dev       = -1;
+        s_drv[i].chan_wait = false;
     }
     dyn_unload_unprobed();              // stopped above; pool space returns here
     if (ud->dev) {
@@ -2762,6 +2972,43 @@ static void device_release(UsbDev* ud, bool present) {
     }
     memset(ud, 0, sizeof(*ud));
     s_wait_logged = false;
+}
+
+// Host channels, once a pass of the usb_task loop: the counts for
+// _usb_device(), and the drivers that wait for a channel (DrvSlot.chan_wait).
+// When fewer channels are allocated than at the latest claim that failed for
+// want of one, each waiting driver probes its device again (probe is the
+// driver's state reset: a driver that dropped its profile at the failed
+// start has it back) and the loop starts it. A driver whose probe now
+// refuses the device is unbound; a built-in is then offered to the other
+// devices.
+static void chan_service(void) {
+    int total = 0, in_use = 0;
+    if (usb_host_lib_channels(&total, &in_use) != ESP_OK) return;
+    s_chan_total  = total;
+    s_chan_in_use = in_use;
+    if (s_chan_wait_mark < 0 || in_use >= s_chan_wait_mark) return;
+    s_chan_wait_mark = -1;
+    bool dyn_unbound = false;
+    for (int i = 0; i < s_ndrv; i++) {
+        DrvSlot* st = &s_drv[i];
+        if (!st->chan_wait) continue;
+        st->chan_wait = false;
+        UsbDev* ud = slot_dev(i);
+        if (!st->probed || !ud || ud->gone) continue;
+        bool ok;
+        {
+            CallCtx c(i, ud);
+            ok = st->d->probe && st->d->probe(&s_api);
+        }
+        if (ok) continue;
+        ulog("drv: %s takes the device at addr %u no more", st->d->name, ud->addr);
+        st->probed = false;
+        st->dev    = -1;
+        if (st->builtin) offer_builtin(i);
+        else             dyn_unbound = true;
+    }
+    if (dyn_unbound) dyn_unload_unprobed();
 }
 
 // A step of host_release that did not finish within its bound: the line goes
@@ -2878,6 +3125,7 @@ static void usb_task(void*) {
     if (host_install() != ESP_OK) {
         s_running = false; vTaskDelete(NULL); return;
     }
+    kept_load();                        // before the loop's first enumeration asks kept_filter
 
     // Board port power (power_dev.h): true when the board itself supplies
     // 5 V to an attached device.
@@ -2988,12 +3236,18 @@ static void usb_task(void*) {
         }
 #endif
 
+        // Host channels: the counts, and the drivers that wait for one.
+        chan_service();
+
         // Per-driver want/start/stop + tick. want() folds in driver prefs
         // (audio routing) and driver give-up (a start failure that
         // invalidates the driver's own profile drops want to false — the
         // monolith's no-retry-spin semantics). Don't START mid-guard. The
         // drivers that give up are handled after the pass (driver_gave_up
-        // can unload modules, which moves the slots).
+        // can unload modules, which moves the slots). A start that failed
+        // at a claim for want of a host channel (chan_short, core_claim) is
+        // no give-up: the driver stays on its device and waits (chan_wait)
+        // until chan_service has probed it again.
         int8_t gave[USB_MAX_DRIVERS];
         int    ngave = 0;
         for (int i = 0; i < s_ndrv; i++) {
@@ -3002,9 +3256,16 @@ static void usb_task(void*) {
             if (!st->probed) continue;
             CallCtx c(i, slot_dev(i));
             bool w = d->want ? d->want() : true;
-            if (w && !st->running) {
+            if (w && !st->running && !st->chan_wait) {
+                st->chan_short = false;
                 st->running = d->start(&s_api);
-                if (!st->running && d->want && !d->want()) gave[ngave++] = (int8_t)i;
+                if (!st->running && st->chan_short) {
+                    st->chan_wait = true;
+                    const UsbDev* wd = slot_dev(i);
+                    ulog("drv: %s waits for a USB channel (addr %u)", d->name, wd ? wd->addr : 0);
+                } else if (!st->running && d->want && !d->want()) {
+                    gave[ngave++] = (int8_t)i;
+                }
             } else if (!w && st->running) {
                 d->stop(&s_api, true);
                 st->running = false;
@@ -3020,9 +3281,16 @@ static void usb_task(void*) {
     }
 
     // Teardown in the order usb_host.h requires. The host library is not
-    // installed here only after a FIFO change whose install failed.
+    // installed here only after a reinstall whose install failed.
     const bool released = s_installed;
     if (released) host_release();
+    s_chan_total  = 0;
+    s_chan_in_use = 0;
+    s_nkept = 0;
+    if (s_kept) {
+        heap_caps_free(s_kept);
+        s_kept = NULL;
+    }
     cam_service();                      // a request still waiting: every driver has stopped
     mic_service();
     restore_serial_jtag_phy();
@@ -3085,6 +3353,9 @@ bool usb_manager_start() {
     memset(s_devs, 0, sizeof(s_devs));
     s_noff    = 0;                          // the switched-off ports come back with this session
     s_off_req = -1;
+    s_chan_total     = 0;
+    s_chan_in_use    = 0;
+    s_chan_wait_mark = -1;
     s_new_count   = 0;
     s_wait_logged = false;
     s_cur      = NULL;
@@ -3104,6 +3375,8 @@ bool usb_manager_start() {
         s_drv[i].probed  = false;
         s_drv[i].running = false;
         s_drv[i].dev     = -1;
+        s_drv[i].chan_short = false;
+        s_drv[i].chan_wait  = false;
         slot_input_clear(&s_drv[i]);
     }
     // 8KB stack. A 6KB trim caused crashes ("works then dies after a short
@@ -3130,13 +3403,17 @@ bool usb_manager_running() { return s_running; }
 // every attached device in entry order: {addr, vid, pid, product, kind,
 // rate, bits (the audio adapter's stream; 0 otherwise), drivers =
 // "name,name", port = the hub port it is on (0 = the board's own port),
-// ifaces = its interfaces: {num, cls, sub, proto, usage_page, usage}
-// (UsbIface)}, and off = the devices switched off since host mode started:
-// {vid, pid, product, port} (UsbOffDev; empty while host mode is off).
+// waiting = true while a driver of its waits for a host channel
+// (DrvSlot.chan_wait), ifaces = its interfaces: {num, cls, sub, proto,
+// usage_page, usage} (UsbIface)}, off = the devices switched off in this
+// host session: {vid, pid, product, port} (UsbOffDev; empty while host mode
+// is off), and channels = {total, in_use}: the controller's host channels
+// and how many are allocated (chan_service).
 static int lua_usb_device(lua_State* L) {
     UsbDeviceInfo infos[USB_MAX_DEVICES];
     uint8_t       addrs[USB_MAX_DEVICES];
     uint8_t       ports[USB_MAX_DEVICES];
+    bool          waits[USB_MAX_DEVICES];
     char          drivers[USB_MAX_DEVICES][48];
     UsbIface      ifs[USB_MAX_DEVICES][USB_DEV_IFACES];
     uint8_t       nifs[USB_MAX_DEVICES];
@@ -3147,12 +3424,14 @@ static int lua_usb_device(lua_State* L) {
         infos[n].product[sizeof(infos[n].product) - 1] = 0;
         addrs[n] = s_devs[k].addr;
         ports[n] = s_devs[k].port;
+        waits[n] = false;
         nifs[n]  = s_devs[k].nifs <= USB_DEV_IFACES ? s_devs[k].nifs : 0;
         memcpy(ifs[n], s_devs[k].ifs, sizeof(ifs[n]));
         drivers[n][0] = 0;
         portENTER_CRITICAL(&s_reg_mux);
         for (int i = 0; i < s_ndrv; i++) {
             if (!s_drv[i].probed || s_drv[i].dev != k) continue;
+            if (s_drv[i].chan_wait) waits[n] = true;
             const size_t used = strlen(drivers[n]);
             snprintf(drivers[n] + used, sizeof(drivers[n]) - used, "%s%s", used ? "," : "", s_drv[i].d->name);
         }
@@ -3191,6 +3470,10 @@ static int lua_usb_device(lua_State* L) {
     }
     lua_setfield(L, -2, "off");
     lua_newtable(L);
+    lua_pushinteger(L, s_chan_total);   lua_setfield(L, -2, "total");
+    lua_pushinteger(L, s_chan_in_use);  lua_setfield(L, -2, "in_use");
+    lua_setfield(L, -2, "channels");
+    lua_newtable(L);
     for (int k = 0; k < n; k++) {
         lua_newtable(L);
         lua_pushinteger(L, addrs[k]);                lua_setfield(L, -2, "addr");
@@ -3202,6 +3485,7 @@ static int lua_usb_device(lua_State* L) {
         lua_pushinteger(L, infos[k].bits);           lua_setfield(L, -2, "bits");
         lua_pushstring(L, drivers[k]);               lua_setfield(L, -2, "drivers");
         lua_pushinteger(L, ports[k]);                lua_setfield(L, -2, "port");
+        lua_pushboolean(L, waits[k]);                lua_setfield(L, -2, "waiting");
         lua_newtable(L);
         for (int j = 0; j < nifs[k]; j++) {
             lua_newtable(L);
@@ -3244,9 +3528,10 @@ void usb_manager_register_lua(lua_State* L) {
     // _usb_port_off(addr) -> true | nil, err: has the usb task switch off the
     // hub port the device at addr is on (port_off). The device goes as on an
     // unplug, is listed in _usb_device().off, and comes back when it is
-    // plugged in again or host mode starts again. Refused: host mode off, a
-    // switch-off still waiting, no device at addr, a device on the board's
-    // own port.
+    // plugged in again or host mode starts again, unless USB_OFF_FILE lists
+    // it: such a device is refused whenever it enumerates behind a hub
+    // (kept_filter). Refused: host mode off, a switch-off still waiting,
+    // no device at addr, a device on the board's own port.
     lua_register(L, "_usb_port_off", [](lua_State* L) -> int {
         const lua_Integer addr = luaL_checkinteger(L, 1);
         const char* why = NULL;

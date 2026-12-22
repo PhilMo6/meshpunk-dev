@@ -200,6 +200,13 @@ CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=4096
 # devices of their own. The driver has no transaction translator
 # (components/usb/ext_hub.c).
 CONFIG_USB_HOST_HUBS_SUPPORTED=y
+# The enumeration filter: the host library asks src/usb/usb_core.cpp
+# (kept_filter) about each device once it has read its device descriptor. A
+# device behind a hub that L:/meshpunk/usb_off lists is refused there: its
+# enumeration ends, its hub port is disabled and the channel of its control
+# pipe is free again before the hub's next port is handled. With this option
+# on and no callback given, the library refuses every device.
+CONFIG_USB_HOST_ENABLE_ENUM_FILTER_CALLBACK=y
 # Root port reset: USB 2.0 section 7.1.7.5 requires at least 50 ms from a root
 # port (TDRSTR); the library's default is 30.
 CONFIG_USB_HOST_RESET_HOLD_MS=50

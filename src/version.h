@@ -875,6 +875,24 @@
 //                  `screen_take` and `screen_row` at the end of UsbHostApi
 //                  (abi 2, USB_DRIVER_ABI_POINTER, with input_pointer); one
 //                  display driver at a time, and a change wakes usb_task.
+//                  ALSO this level, USB host channels: the driver ABI's
+//                  `claim_endpoints(ifnum, alt, eps, n)` at the end of
+//                  UsbHostApi (abi 2, USB_DRIVER_ABI_POINTER, with
+//                  input_pointer) claims an interface with only the listed
+//                  endpoints allocated; an allocated endpoint holds one of
+//                  the controller's host channels (8 on the S3 boards, 16 on
+//                  the T-Display P4), used or not. A driver whose start
+//                  fails at a claim for want of a channel stays on its
+//                  device and is probed and started again once a channel is
+//                  free. `_usb_device()` gained `channels` = {total, in_use}
+//                  and `devices[i].waiting` (a driver of the device waits
+//                  for a channel). A device behind a hub that
+//                  L:/meshpunk/usb_off lists (one "VVVV:PPPP name" a line,
+//                  VID and PID in hex; USB Host writes the file) is refused
+//                  whenever it enumerates: its hub port is disabled, it
+//                  takes no channel, and `_usb_device().off` lists it. The
+//                  firmware reads the file when host mode starts and at
+//                  each `_usb_port_off`.
 //                  ALSO this level, no USB pause for internal-flash writes:
 //                  the driver ABI's `flash_guard_pending()` always returns
 //                  false and the core calls no driver's busy/park/resume

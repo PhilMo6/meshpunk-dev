@@ -10,7 +10,8 @@
 // APPEND-ONLY. A driver's `abi` names the host API it needs:
 // USB_DRIVER_ABI_VERSION (1) = UsbHostApi up to mic_lost (v0.6.0-dev3),
 // USB_DRIVER_ABI_POINTER (2) = also input_pointer, input_kbd_nav,
-// input_mods and the screen socket (screen_open .. screen_row). One
+// input_mods, the screen socket (screen_open .. screen_row) and
+// claim_endpoints. One
 // number per release, counted against what has shipped: every entry added
 // in the same release shares it. The core loads drivers of
 // versions 1..USB_DRIVER_ABI_MAX and refuses any other (logged, non-fatal),
@@ -40,10 +41,20 @@
 //  - Several devices can be attached at once (behind a hub). A driver serves
 //    one device at a time: the one it probed true for. The calls below that
 //    name no device (device_desc, config_desc, claim_interface,
-//    release_interface, control, pipe_open) act on that device; a pipe's
+//    claim_endpoints, release_interface, control, pipe_open) act on that
+//    device; a pipe's
 //    calls act on the device it was opened for. control() from outside
 //    usb_task works only while one device is attached: pipe_control() names
 //    the device through a pipe.
+//  - The core calls start() on every pass of usb_task while the driver is
+//    not running and want() is true or NULL. A driver that will not start
+//    on this device drops its profile, so want() goes false: the core then
+//    takes it off the device until the device is plugged in again. One
+//    failed start is not for the driver to judge: a claim that found no
+//    free host channel (the controller has 8 on the S3 boards, 16 on the
+//    T-Display P4; the core logs it). The core then keeps the driver on the
+//    device without calling start(), calls probe() again once a channel is
+//    free, and start() after it.
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -376,6 +387,17 @@ typedef struct UsbHostApi {
     // Row y of the copy, screen_info's w pixels; NULL when y is not below its
     // h. The row may change while it is read; it is then marked again.
     const uint16_t* (*screen_row)(uint16_t y);
+
+    // ── Claim with named endpoints (USB_DRIVER_ABI_POINTER) ─────────────────
+    // As claim_interface, but of the alternate setting's endpoints only the
+    // n whose addresses eps[] lists are allocated, each listed once. An
+    // allocated endpoint holds one of the controller's host channels from
+    // the claim to the release, used or not: a driver that does not use
+    // every endpoint of its interface lists the ones it does. A transfer to
+    // an endpoint that is not listed fails. release_interface releases the
+    // claim. usb_task. A driver that calls it declares abi
+    // USB_DRIVER_ABI_POINTER, which an older core refuses.
+    bool            (*claim_endpoints)(uint8_t ifnum, uint8_t alt, const uint8_t* eps, uint8_t n);
 } UsbHostApi;
 
 // A class driver. Built-ins register this via the core; modules export it

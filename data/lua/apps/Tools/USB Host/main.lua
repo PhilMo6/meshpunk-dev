@@ -11,7 +11,10 @@
 -- (a boot-time self-heal covers resets mid-session). The P4's console is a
 -- separate UART bridge and stays up.
 -- USB devices (firmware with _usb_port_off) lists the attached devices and
--- switches off the hub port of one behind a hub, which frees its USB slots.
+-- switches off the hub port of one behind a hub, which frees its USB
+-- channels. Firmware whose _usb_device() has `channels` also keeps such a
+-- device off (the Kept off list), shows how many channels are in use, and
+-- marks a device whose driver waits for one.
 local lvgl  = require("lvgl")
 local apps  = require("lib/apps")
 local nav   = require("lib/nav")
@@ -190,29 +193,36 @@ local content = root:Object {
 }
 nav.replace(content, { flags = nav.ROLLOVER + nav.SCROLL_FIRST })
 
-content:Label { text = "USB Host", w = lvgl.PCT(70), h = 26 }
+-- A block of text on the theme's card, so it reads over any wallpaper: a
+-- plain Object gets the theme's card style (its background and its text
+-- colour), as on the Read Me app's pages. The box is not scrollable and not
+-- clickable, so the page's navigation passes over it, and it is as tall as
+-- its text. w = its width (default: the page's). Returns the label.
+local function text_box(parent, text, w)
+    local box = parent:Object { w = w or lvgl.PCT(100), h = lvgl.SIZE_CONTENT, pad_all = 4 }
+    box:clear_flag(lvgl.FLAG.SCROLLABLE)
+    box:clear_flag(lvgl.FLAG.CLICKABLE)
+    return box:Label { text = text, w = lvgl.PCT(100) }
+end
+
+text_box(content, "USB Host", lvgl.PCT(70))
 local back_btn = content:Button { w = 50, h = 22 }
 back_btn:Label { text = "Home", align = lvgl.ALIGN.CENTER }
 back_btn:onClicked(function() apps.go_home() end)
 
 -- Firmware without the USB manager bridge: hint instead of erroring.
 if not (_usb_start and _usb_poll) then
-    content:Label {
-        text = "This firmware build has no USB\nmanager support - rebuild needed.",
-        w = lvgl.PCT(100), h = 40,
-    }
+    text_box(content, "This firmware build has no USB\nmanager support - rebuild needed.")
     return root
 end
 
 -- As tall as its text: on a 320x240 screen a message of two sentences takes
 -- three lines of the theme's font.
-local status  = content:Label {
-    text = p4 and "Idle. Start switches the USB port to host mode.\nAccessories go in the USB-A socket."
-               or "Idle. Start switches USB to host mode\n(USB serial off until Stop).",
-    w = lvgl.PCT(100), h = lvgl.SIZE_CONTENT,
-}
+local status  = text_box(content,
+    p4 and "Idle. Start switches the USB port to host mode.\nAccessories go in the USB-A socket."
+        or "Idle. Start switches USB to host mode\n(USB serial off until Stop).")
 -- One line per attached device (several behind a hub).
-local dev_lbl  = content:Label { text = "No device.", w = lvgl.PCT(100), h = lvgl.SIZE_CONTENT }
+local dev_lbl  = text_box(content, "No device.")
 
 -- The driver offer (find_offer): on the page only while there is one.
 local offer_btn = content:Button { w = lvgl.PCT(100), h = 28 }
@@ -265,11 +275,9 @@ if _usb_port_off then
 end
 
 -- Log panel: newest lines PREPENDED so results are visible without scrolling.
-local log_panel = content:Object {
-    w = lvgl.PCT(100), h = 74,
-    bg_color = "#111111", bg_opa = 255, radius = 4,
-    border_width = 1, border_color = "#444444", pad_all = 4,
-}
+-- A plain Object, so it has the theme's card colours as the text boxes have;
+-- it stays scrollable and focusable, which is how the log is scrolled.
+local log_panel = content:Object { w = lvgl.PCT(100), h = 74, pad_all = 4 }
 local log_lbl = log_panel:Label { text = "(no output yet)", w = lvgl.PCT(100), h = lvgl.SIZE_CONTENT }
 
 local MAX_LINES = 40
@@ -593,11 +601,12 @@ end
 
 -- One entry of _usb_device().devices: product [kind] (its drivers), with the
 -- audio adapter's stream format and the thumb drive's size on their lines.
+-- e.waiting: a driver of the device waits for a free USB channel.
 local function device_line(e, d)
     local s = string.format("%s [%s]", (e.product ~= "" and e.product) or "device", e.kind)
     local drv = e.drivers or ""
     if drv == "" then return s .. "  (no driver)" end
-    s = s .. "  (" .. drv .. ")"
+    s = s .. "  (" .. drv .. (e.waiting and ": waits for a USB channel" or "") .. ")"
     local list = "," .. drv .. ","
     if list:find(",audio,", 1, true) and (e.rate or 0) > 0 then
         s = s .. string.format("  %dHz/%dbit%s", e.rate, e.bits, d.streaming and "  >>USB" or "")
@@ -606,13 +615,16 @@ local function device_line(e, d)
     return s
 end
 
--- What the devices page shows, as one string: the attached devices and their
--- drivers, and how many are switched off (d = _usb_device()).
+-- What the devices page shows, as one string: the attached devices, their
+-- drivers and whether one waits for a channel, how many are switched off,
+-- and how many channels are in use (d = _usb_device()).
 local function devices_sig(d)
     if not (d and d.devices) then return _usb_running() and "empty" or "off" end
     local s = {}
-    for _, e in ipairs(d.devices) do s[#s + 1] = string.format("%d:%s", e.addr or 0, e.drivers or "") end
-    return table.concat(s, " ") .. "|off " .. #(d.off or {})
+    for _, e in ipairs(d.devices) do
+        s[#s + 1] = string.format("%d:%s%s", e.addr or 0, e.drivers or "", e.waiting and "?" or "")
+    end
+    return table.concat(s, " ") .. "|off " .. #(d.off or {}) .. "|ch " .. tostring(d.channels and d.channels.in_use)
 end
 
 -- Device status. d.devices: firmware that serves several devices at once
@@ -718,19 +730,16 @@ show_drivers = function(msg)
     nav.replace(drv_view, { flags = nav.ROLLOVER + nav.SCROLL_FIRST })
     if old_view then old_view:delete() end
 
-    drv_view:Label { text = "USB drivers", w = lvgl.PCT(70), h = 26 }
+    text_box(drv_view, "USB drivers", lvgl.PCT(70))
     local back = drv_view:Button { w = 60, h = 28 }
     back:Label { text = "Back", align = lvgl.ALIGN.CENTER }
     back:onClicked(drivers_close)
 
     if not _usb_drivers then
-        drv_view:Label { text = "This firmware is too old for downloaded drivers.", w = lvgl.PCT(100) }
+        text_box(drv_view, "This firmware is too old for downloaded drivers.")
         return
     end
-    drv_view:Label {
-        text = msg or "Disable and Remove take effect the next time the device is plugged in.",
-        w = lvgl.PCT(100),
-    }
+    text_box(drv_view, msg or "Disable and Remove take effect the next time the device is plugged in.")
 
     local live, pool = drivers_live()
     local inst = {}
@@ -759,7 +768,7 @@ show_drivers = function(msg)
         if e and type(e.description) == "string" and e.description ~= "" then
             text = text .. "\n" .. e.description
         end
-        drv_view:Label { text = text, w = lvgl.PCT(100) }
+        text_box(drv_view, text)
 
         local gated = e and dl.fw_required and dl.fw_required(e)
         local newer = e and it and dl.version_newer and dl.version_newer(e.version, it.version)
@@ -774,7 +783,7 @@ show_drivers = function(msg)
                 end)
             end)
         elseif gated and (not it or newer) then
-            drv_view:Label { text = "This version needs a firmware update.", w = lvgl.PCT(100) }
+            text_box(drv_view, "This version needs a firmware update.")
         end
         if it then
             local en = drv_view:Button { w = lvgl.PCT(48), h = 28 }
@@ -817,13 +826,13 @@ show_drivers = function(msg)
         count = count + 1
     end
     if count == 0 then
-        drv_view:Label { text = "No drivers installed.", w = lvgl.PCT(100) }
+        text_box(drv_view, "No drivers installed.")
     end
 
     -- The live catalog (WiFi); the page is built again with it.
     if dl_ok then
         if not drv_cat then
-            drv_view:Label { text = "The App Library's drivers are not listed yet.", w = lvgl.PCT(100) }
+            text_box(drv_view, "The App Library's drivers are not listed yet.")
         end
         local fetch = drv_view:Button { w = lvgl.PCT(100), h = 28 }
         fetch:Label { text = "Refresh from App Library", align = lvgl.ALIGN.CENTER }
@@ -838,20 +847,88 @@ show_drivers = function(msg)
         end)
     end
     if pool then
-        drv_view:Label {
-            text = string.format("Driver memory free: %d KB", math.floor(pool / 1024)),
-            w = lvgl.PCT(100),
-        }
+        text_box(drv_view, string.format("Driver memory free: %d KB", math.floor(pool / 1024)))
     end
+end
+
+-- ── Devices kept switched off ───────────────────────────────────────────────
+-- OFF_FILE lists them, one a line: "VVVV:PPPP name" (VID and PID in hex).
+-- Firmware whose _usb_device() has `channels` reads the file when host mode
+-- starts and at each _usb_port_off, OFF_MAX lines of it, and refuses a
+-- listed device behind a hub whenever it enumerates (usb_core.cpp,
+-- kept_filter): its hub port is disabled and it takes no USB channel.
+local OFF_FILE = "L:/meshpunk/usb_off"
+local OFF_MAX  = 16
+
+local function kept_read()
+    local out = {}
+    local data = fileman.read(OFF_FILE)
+    if not data then return out end
+    for line in data:gmatch("[^\r\n]+") do
+        local v, p, name = line:match("^(%x+):(%x+)%s*(.-)%s*$")
+        if v then out[#out + 1] = { vid = tonumber(v, 16), pid = tonumber(p, 16), name = name } end
+    end
+    return out
+end
+
+-- The list written as the file; an empty list removes the file.
+local function kept_write(list)
+    if #list == 0 then
+        if fileman.exists(OFF_FILE) then return fileman.remove(OFF_FILE) end
+        return true
+    end
+    local t = {}
+    for _, k in ipairs(list) do
+        t[#t + 1] = string.format("%04X:%04X %s", k.vid, k.pid, k.name or "")
+    end
+    fileman.mkdir("L:/meshpunk")
+    return fileman.write(OFF_FILE, table.concat(t, "\n") .. "\n")
+end
+
+local function kept_has(vid, pid)
+    for _, k in ipairs(kept_read()) do
+        if k.vid == vid and k.pid == pid then return true end
+    end
+    return false
+end
+
+-- The device joins the list: true, or false and why not.
+local function kept_add(vid, pid, name)
+    local list = kept_read()
+    for _, k in ipairs(list) do
+        if k.vid == vid and k.pid == pid then return true end
+    end
+    if #list >= OFF_MAX then return false, OFF_MAX .. " devices are kept off already" end
+    -- One line of text, 40 characters at most.
+    local clean = tostring(name or ""):gsub("%c", " "):gsub("%s+$", ""):sub(1, 40)
+    list[#list + 1] = { vid = vid, pid = pid, name = clean }
+    return kept_write(list)
+end
+
+local function kept_remove(vid, pid)
+    local out = {}
+    for _, k in ipairs(kept_read()) do
+        if not (k.vid == vid and k.pid == pid) then out[#out + 1] = k end
+    end
+    return kept_write(out)
 end
 
 -- ── Devices page ─────────────────────────────────────────────────────────────
 -- The attached devices, one block each, with Switch off for a device behind
 -- a hub (_usb_port_off, FW_API 17): the firmware switches off that hub port,
--- the device goes as on an unplug and the USB slots it took are free again.
--- It comes back when it is plugged in again, or when host mode starts again
--- (Switch them back on). `msg` replaces the note under the title until what
--- the page shows changes.
+-- the device goes as on an unplug and the USB channels it took are free
+-- again. `msg` replaces the note under the title until what the page shows
+-- changes.
+--
+-- Firmware that keeps devices off (its _usb_device() has `channels`): Switch
+-- off also puts the device on the Kept off list (OFF_FILE), so it is
+-- switched off again whenever it attaches, and each device on the list has
+-- Switch back on, which takes it off the list and restarts host mode. The
+-- page also gives the channel count there, and says which device waits for
+-- a channel.
+--
+-- Older firmware: a switched-off device comes back when it is plugged in
+-- again, or when host mode starts again (Switch them back on).
 
 local function devices_close()
     -- Pop-before-delete: re-point nav at the main page, THEN drop the view.
@@ -861,10 +938,11 @@ local function devices_close()
     dev_msg, dev_sig = nil, nil
 end
 
--- Host mode stops, and starts again once it has stopped: every device that
--- was switched off comes back (the hub's ports start over).
+-- Host mode stops, and starts again once it has stopped: the hub's ports
+-- start over, so every device that was switched off comes back, but for the
+-- ones kept off. done_msg: the devices page's note once it has started.
 local restarting = false
-local function host_restart()
+local function host_restart(done_msg)
     if restarting then return end
     restarting = true
     _usb_stop()
@@ -877,7 +955,7 @@ local function host_restart()
         local ok = _usb_start()
         status.text = ok and "Host started again." or "Start FAILED - see log."
         if dev_view then
-            show_devices(ok and "Host mode started again: the devices that were switched off come back."
+            show_devices(ok and (done_msg or "Host mode started again: the devices that were switched off come back.")
                             or "Host mode did not start again: see the log on the main page.")
         end
     end }
@@ -896,52 +974,102 @@ show_devices = function(msg)
     nav.replace(dev_view, { flags = nav.ROLLOVER + nav.SCROLL_FIRST })
     if old_view then old_view:delete() end
 
-    dev_view:Label { text = "USB devices", w = lvgl.PCT(70), h = 26 }
+    text_box(dev_view, "USB devices", lvgl.PCT(70))
     local back = dev_view:Button { w = 60, h = 28 }
     back:Label { text = "Back", align = lvgl.ALIGN.CENTER }
     back:onClicked(devices_close)
 
-    dev_view:Label {
-        text = msg or "Switch off frees the USB slots of a device behind a hub. It comes back when it is plugged in again, or with Switch them back on.",
-        w = lvgl.PCT(100),
-    }
     local d = _usb_device()
     dev_sig = devices_sig(d)
-    if not _usb_running() then
-        dev_view:Label { text = "Host mode is off: Start it on the main page.", w = lvgl.PCT(100) }
-        return
+    local kept = kept_read()
+    -- The firmware keeps devices off: known from an attached device's table,
+    -- or from a list this app could only have written on such firmware.
+    local keeps = (d ~= nil and d.channels ~= nil) or #kept > 0
+    -- One box: the page's note and, on firmware that counts them, how many
+    -- USB channels are in use.
+    local note = msg or (keeps and "Switch off frees the USB channels of a device behind a hub and keeps it off, until Switch back on."
+                               or "Switch off frees the USB slots of a device behind a hub. It comes back when it is plugged in again, or with Switch them back on.")
+    if d and d.channels and (d.channels.total or 0) > 0 then
+        note = note .. string.format("\nUSB channels: %d of %d in use", d.channels.in_use or 0, d.channels.total)
     end
-    local devs = (d and d.devices) or {}
-    for _, e in ipairs(devs) do
-        local port = e.port or 0
-        dev_view:Label {
-            text = device_line(e, d) .. "\n" .. (port > 0 and ("Hub port " .. port) or "On the board's own port"),
-            w = lvgl.PCT(100),
-        }
-        if port > 0 then
-            local name = (e.product ~= "" and e.product) or "The device"
-            local b = dev_view:Button { w = lvgl.PCT(100), h = 28 }
-            b:Label { text = "Switch off", align = lvgl.ALIGN.CENTER }
-            b:onClicked(function()
-                local ok, err = _usb_port_off(e.addr)
-                show_devices(ok and (name .. " is being switched off.")
-                                or ("Not switched off: " .. tostring(err) .. "."))
-            end)
+    text_box(dev_view, note)
+
+    if not _usb_running() then
+        text_box(dev_view, "Host mode is off: Start it on the main page.")
+    else
+        local devs = (d and d.devices) or {}
+        for _, e in ipairs(devs) do
+            local port = e.port or 0
+            local text = device_line(e, d) .. "\n" .. (port > 0 and ("Hub port " .. port) or "On the board's own port")
+            if e.waiting then
+                text = text .. "\nWaits for a free USB channel: unplug or switch off another device."
+            end
+            text_box(dev_view, text)
+            if port > 0 then
+                local name = (e.product ~= "" and e.product) or "The device"
+                local b = dev_view:Button { w = lvgl.PCT(100), h = 28 }
+                b:Label { text = "Switch off", align = lvgl.ALIGN.CENTER }
+                b:onClicked(function()
+                    local vid, pid = e.vid or 0, e.pid or 0
+                    local fw_keeps = d.channels ~= nil
+                    -- On the list first: the firmware's log line then says
+                    -- the device is kept off.
+                    local had = fw_keeps and kept_has(vid, pid)
+                    if fw_keeps and not had then
+                        local kok, kerr = kept_add(vid, pid, e.product)
+                        if not kok then
+                            show_devices("Not switched off: " .. tostring(kerr or "the list was not saved") .. ".")
+                            return
+                        end
+                    end
+                    local ok, err = _usb_port_off(e.addr)
+                    if not ok and fw_keeps and not had then kept_remove(vid, pid) end
+                    show_devices(ok and (name .. (fw_keeps and " is switched off and stays off."
+                                                            or " is being switched off."))
+                                    or ("Not switched off: " .. tostring(err) .. "."))
+                end)
+            end
+        end
+        if #devs == 0 then
+            text_box(dev_view, "No device is attached.")
         end
     end
-    if #devs == 0 then
-        dev_view:Label { text = "No device is attached.", w = lvgl.PCT(100) }
+
+    -- The devices kept off, attached or not, each with its Switch back on.
+    for i, k in ipairs(kept) do
+        local name = (k.name ~= "" and k.name) or string.format("%04X:%04X", k.vid, k.pid)
+        text_box(dev_view, (i == 1 and "Kept off:\n" or "") .. name)
+        local on = dev_view:Button { w = lvgl.PCT(100), h = 28 }
+        on:Label { text = "Switch back on", align = lvgl.ALIGN.CENTER }
+        on:onClicked(function()
+            local ok, err = kept_remove(k.vid, k.pid)
+            if not ok then
+                show_devices("Not switched back on: " .. tostring(err or "the list was not saved") .. ".")
+            elseif _usb_running() then
+                host_restart(name .. " is switched back on: host mode started again.")
+            else
+                show_devices(name .. " is switched back on.")
+            end
+        end)
     end
-    local off = (d and d.off) or {}
-    if #off > 0 then
-        local names = {}
-        for _, o in ipairs(off) do
+
+    -- Devices switched off in this host session that are not kept off (older
+    -- firmware keeps none): they come back with a host restart.
+    local names = {}
+    for _, o in ipairs((d and d.off) or {}) do
+        local is_kept = false
+        for _, k in ipairs(kept) do
+            if k.vid == o.vid and k.pid == o.pid then is_kept = true end
+        end
+        if not is_kept then
             names[#names + 1] = string.format("%s (hub port %d)", (o.product ~= "" and o.product) or "device", o.port)
         end
-        dev_view:Label { text = "Switched off:\n" .. table.concat(names, "\n"), w = lvgl.PCT(100) }
+    end
+    if #names > 0 then
+        text_box(dev_view, "Switched off:\n" .. table.concat(names, "\n"))
         local on = dev_view:Button { w = lvgl.PCT(100), h = 28 }
         on:Label { text = "Switch them back on", align = lvgl.ALIGN.CENTER }
-        on:onClicked(host_restart)
+        on:onClicked(function() host_restart() end)
     end
 end
 

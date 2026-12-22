@@ -270,11 +270,12 @@ static void audio_stream_stop(bool dev_present) {
 
 // Returns true when the stream is up (registry `running`); false = retry on
 // a later pass (the monolith's audio never invalidated its profile on a
-// transient claim/alloc failure, so neither do we). A claim the host
-// refuses with ESP_ERR_NOT_SUPPORTED (no host channel left, or a packet
-// larger than the FIFO takes) is refused again on every pass: the profile is dropped,
-// so want() turns false and the core takes it as the driver giving up on
-// the device.
+// transient claim/alloc failure, so neither do we). A claim refused for
+// want of a host channel: the core has the driver wait for one
+// (usbcore_claim). A claim the host refuses with ESP_ERR_NOT_SUPPORTED for
+// another reason (a packet larger than the FIFO takes) is refused again on
+// every pass: the profile is dropped, so want() turns false and the core
+// takes it as the driver giving up on the device.
 static bool audio_stream_start() {
     if (!usbcore_dev() || !s_prof.valid) return false;
     int ch = s_prof.channels ? s_prof.channels : 2;
@@ -284,11 +285,10 @@ static bool audio_stream_start() {
         return false;
     }
 
-    esp_err_t err = usb_host_interface_claim(usbcore_client(), usbcore_dev(),
-                                             s_prof.ifnum, s_prof.alt);
+    bool no_channel = false;
+    esp_err_t err = usbcore_claim(s_prof.ifnum, s_prof.alt, &no_channel);   // logs a failure
     if (err != ESP_OK) {
-        ulog("claim IF%u alt%u failed: %s", s_prof.ifnum, s_prof.alt, esp_err_to_name(err));
-        if (err == ESP_ERR_NOT_SUPPORTED) {
+        if (err == ESP_ERR_NOT_SUPPORTED && !no_channel) {
             s_prof.valid = false;
             ulog("Audio: the host refuses this stream; the audio driver gives up on the device.");
         }
