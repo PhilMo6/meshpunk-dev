@@ -31,7 +31,7 @@
 // screen fits in.
 //
 // Commands from apps (_usb_drv_write("udl", text)), for bring-up and the
-// USB Host app: "mirror", "picture", "mode pref|640|720|1080",
+// USB Host app: "mirror", "picture", "mode pref|640|720|1080", "reload",
 // "copy dst|src|off", "speed <bytes a transfer> <seconds>", "blank", "edid",
 // "stats". The latest result line is published (_usb_drv_read("udl")) and
 // logged. The picture's line gives the time from its first command encoded
@@ -41,7 +41,9 @@
 // burst runs from the first changed row taken while the mirror was idle to
 // the last transfer back with nothing left to send) and leaves the job
 // running. Every other command stops the job running and waits for the
-// transfers in flight. Settings in
+// transfers in flight. "reload" reads the mode setting from the conf file
+// again and sets the mode by it, then runs the mirror or the picture (the
+// USB Host app's options page saves conf, then sends it). Settings in
 // the driver's conf file, one "key=value" a line: mode=pref|640|720|1080
 // (else the rule), copy=dst|src|off (the copy command's address order; dst =
 // destination first), xfer=<bytes a transfer> (default: 2048 at full
@@ -997,30 +999,81 @@ static uint32_t parse_u32(const char* s) {
     return v;
 }
 
+// One line of the conf file. mode_only: the "reload" command's pass, which
+// takes the mode alone (the other settings are read at a start).
+static void conf_line(const char* line, bool mode_only) {
+    if (strncmp(line, "mode=", 5) == 0) s_mode_conf = (int8_t)mode_by_name(line + 5);
+    if (mode_only) return;
+    if (strncmp(line, "copy=", 5) == 0) s_copy_order = copy_by_name(line + 5);
+    if (strncmp(line, "xfer=", 5) == 0) {
+        const uint32_t x = parse_u32(line + 5);
+        if (x >= XFER_MIN && x <= XFER_MAX) s_xfer_want = x;
+    }
+    if (strncmp(line, "start=", 6) == 0) {
+        if (strncmp(line + 6, "picture", 7) == 0) s_start_job = JOB_PICTURE;
+        else if (strncmp(line + 6, "idle", 4) == 0) s_start_job = JOB_NONE;
+        else s_start_job = JOB_MIRROR;
+    }
+}
+
+// Conf text, given in pieces: each whole line goes to conf_line. A line's
+// start is kept from one piece to the next; what a line has past the buffer
+// is dropped.
+typedef struct {
+    char     line[48];
+    uint32_t k;
+    bool     mode_only;
+} ConfLines;
+
+static void conf_feed(ConfLines* a, const uint8_t* c, uint32_t len) {
+    for (uint32_t i = 0; i < len; i++) {
+        const char ch = (char)c[i];
+        if (ch == '\n' || ch == '\r') {
+            a->line[a->k] = 0;
+            if (a->k) conf_line(a->line, a->mode_only);
+            a->k = 0;
+        } else if (a->k < sizeof(a->line) - 1) {
+            a->line[a->k++] = ch;
+        }
+    }
+}
+
+// The text's end: a last line without a line end.
+static void conf_end(ConfLines* a) {
+    a->line[a->k] = 0;
+    if (a->k) conf_line(a->line, a->mode_only);
+    a->k = 0;
+}
+
+// The conf the core read at this attach.
 static void read_conf(void) {
     uint32_t len = 0;
     const uint8_t* c = s_hapi->config(&usbdrv_ops, &len);
     if (!c || !len) return;
-    char line[48];
-    uint32_t i = 0;
-    while (i < len) {
-        uint32_t k = 0;
-        while (i < len && c[i] != '\n' && c[i] != '\r' && k < sizeof(line) - 1) line[k++] = (char)c[i++];
-        while (i < len && c[i] != '\n' && c[i] != '\r') i++;          // the rest of a long line
-        while (i < len && (c[i] == '\n' || c[i] == '\r')) i++;
-        line[k] = 0;
-        if (strncmp(line, "mode=", 5) == 0) s_mode_conf = (int8_t)mode_by_name(line + 5);
-        if (strncmp(line, "copy=", 5) == 0) s_copy_order = copy_by_name(line + 5);
-        if (strncmp(line, "xfer=", 5) == 0) {
-            const uint32_t x = parse_u32(line + 5);
-            if (x >= XFER_MIN && x <= XFER_MAX) s_xfer_want = x;
-        }
-        if (strncmp(line, "start=", 6) == 0) {
-            if (strncmp(line + 6, "picture", 7) == 0) s_start_job = JOB_PICTURE;
-            else if (strncmp(line + 6, "idle", 4) == 0) s_start_job = JOB_NONE;
-            else s_start_job = JOB_MIRROR;
-        }
+    ConfLines a;
+    a.k = 0;
+    a.mode_only = false;
+    conf_feed(&a, c, len);
+    conf_end(&a);
+}
+
+// The mode setting from the conf file as it is now, in the driver's own
+// folder (the "reload" command: the USB Host app saved it). No file or no
+// mode line: the rule.
+static void reload_mode(void) {
+    s_mode_conf = -1;
+    if (!s_hapi->file_open(&usbdrv_ops, "conf")) return;
+    ConfLines a;
+    a.k = 0;
+    a.mode_only = true;
+    uint8_t buf[64];
+    for (;;) {
+        const int32_t n = s_hapi->file_read(&usbdrv_ops, buf, sizeof(buf));
+        if (n <= 0) break;
+        conf_feed(&a, buf, (uint32_t)n);
     }
+    s_hapi->file_close(&usbdrv_ops);
+    conf_end(&a);
 }
 
 // A command, with the transfers idle.
@@ -1036,6 +1089,14 @@ static void command(const char* c) {
         const uint8_t next = s_screen_open ? JOB_MIRROR : JOB_PICTURE;
         s_mode = -1;                                  // set it again
         run(m, next);
+        return;
+    }
+    if (strcmp(c, "reload") == 0) {
+        reload_mode();
+        if (s_state == ST_NOMON) return;              // taken when a monitor answers
+        const uint8_t next = s_screen_open ? JOB_MIRROR : JOB_PICTURE;
+        s_mode = -1;                                  // chosen and set again
+        run(-1, next);
         return;
     }
     if (strncmp(c, "copy ", 5) == 0) {
@@ -1074,7 +1135,7 @@ static void command(const char* c) {
         edid_restart();
         return;
     }
-    result("commands: mirror picture mode copy speed blank edid stats");
+    result("commands: mirror picture mode reload copy speed blank edid stats");
 }
 
 // ── The driver ───────────────────────────────────────────────────────────────

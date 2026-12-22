@@ -713,11 +713,179 @@ end
 -- looked yet, false = no catalog to be had.
 local drv_cat = nil
 
+-- ── Driver options ───────────────────────────────────────────────────────────
+-- A driver's package may hold an `options` file: the settings this app shows
+-- for it and saves to the `conf` file in its folder. The file is data:
+--   <conf key> = <label>        an option
+--     <value> = <label>         a choice of it (indented); the first one is
+--                               the default and writes no conf line
+--   live                        the running driver takes "reload": it reads
+--                               its conf again and applies it at once
+--   status                      the line the driver publishes is a status text
+--   # ...                       a comment
+-- Other lines are passed over. A save replaces the option's conf line and
+-- keeps every other line of the file.
+local opts = {}
+
+-- The file's text as { live, status, list = { { key, label, choices = {
+-- { value, label }, ... } }, ... } }; an option without a choice is left out.
+function opts.parse(text)
+    local o = { live = false, status = false, list = {} }
+    local all, cur = {}, nil
+    for line in text:gmatch("[^\r\n]+") do
+        if not line:match("^%s*#") then
+            local indent, k, v = line:match("^(%s*)([^=%s][^=]-)%s*=%s*(.-)%s*$")
+            if k and indent ~= "" then
+                if cur then cur.choices[#cur.choices + 1] = { value = k, label = v } end
+            elseif k then
+                cur = { key = k, label = v, choices = {} }
+                all[#all + 1] = cur
+            else
+                local word = line:match("^(%a+)%s*$")
+                if word == "live" then o.live = true end
+                if word == "status" then o.status = true end
+            end
+        end
+    end
+    for _, op in ipairs(all) do
+        if #op.choices > 0 then o.list[#o.list + 1] = op end
+    end
+    return o
+end
+
+-- The lines of the conf file in driver folder `dir` (none without the file).
+function opts.conf_lines(dir)
+    local out = {}
+    local data = fileman.read(dir .. "/conf")
+    if data then
+        for line in data:gmatch("[^\r\n]+") do out[#out + 1] = line end
+    end
+    return out
+end
+
+-- The choice of option `op` the conf lines hold: its default without a line,
+-- and a value the options file does not list as it stands.
+function opts.current(lines, op)
+    for _, line in ipairs(lines) do
+        local k, v = line:match("^([^=]+)=(.-)%s*$")
+        if k == op.key then
+            for _, c in ipairs(op.choices) do
+                if c.value == v then return c end
+            end
+            return { value = v, label = v }
+        end
+    end
+    return op.choices[1]
+end
+
+-- Saves `choice` of option `op` in dir's conf: the option's line replaced
+-- (none for the default), the other lines kept; a conf left empty is
+-- removed. True, or false and why not.
+function opts.save(dir, op, choice)
+    local out = {}
+    for _, line in ipairs(opts.conf_lines(dir)) do
+        if line:match("^([^=]+)=") ~= op.key then out[#out + 1] = line end
+    end
+    if choice.value ~= op.choices[1].value then out[#out + 1] = op.key .. "=" .. choice.value end
+    if #out == 0 then
+        if fileman.exists(dir .. "/conf") then return fileman.remove(dir .. "/conf") end
+        return true
+    end
+    return fileman.write(dir .. "/conf", table.concat(out, "\n") .. "\n")
+end
+
+-- The options page of installed driver `it` (drivers_scan's entry), in the
+-- drivers page's place; Back builds the drivers page again. One block an
+-- option: its label, then a button with the choice in force, which opens the
+-- list of choices. A pick is saved at once. With `live` and the driver
+-- running it is also applied ("reload"); else it takes effect when the device
+-- is plugged in again or host mode starts. With `status` and the driver
+-- running the note ends with the driver's published line. `msg` replaces the
+-- note's first part (the result of the last pick).
+function opts.show(it, name, msg)
+    local o = opts.parse(fileman.read(it.dir .. "/options") or "")
+    content:add_flag(lvgl.FLAG.HIDDEN)
+    local old_view = drv_view
+    drv_view = root:Object {
+        flex = { flex_direction = "row", flex_wrap = "wrap" },
+        w = W, h = H,
+        border_width = 0, pad_all = 6, pad_row = 6, bg_opa = 0,
+    }
+    -- Re-point nav BEFORE deleting the old view (pop-before-delete rule).
+    nav.replace(drv_view, { flags = nav.ROLLOVER + nav.SCROLL_FIRST })
+    if old_view then old_view:delete() end
+    local view = drv_view
+
+    text_box(drv_view, name .. " options", lvgl.PCT(70))
+    local back = drv_view:Button { w = 60, h = 28 }
+    back:Label { text = "Back", align = lvgl.ALIGN.CENTER }
+    back:onClicked(function() show_drivers() end)
+
+    local st = drivers_live()[it.id]
+    local running = _usb_running() and st ~= nil and st.running == true
+    local applies = o.live and running and _usb_drv_write ~= nil
+    local later = "It takes effect the next time the device is plugged in or host mode starts."
+    local note = msg or (applies and "A choice is saved and applied at once."
+                                  or ("A choice is saved. " .. later))
+    if o.status and running and _usb_drv_read then
+        local now = _usb_drv_read(it.id)
+        if type(now) == "string" and now ~= "" then note = note .. "\nNow: " .. now end
+    end
+    text_box(drv_view, note)
+
+    local function pick(op, choice)
+        local ok, err = opts.save(it.dir, op, choice)
+        if not ok then
+            opts.show(it, name, "Not saved: " .. tostring(err or "the file was not written") .. ".")
+            return
+        end
+        if applies and _usb_drv_write(it.id, "reload") == true then
+            opts.show(it, name, "Saved and applied.")
+            -- The driver's line follows its mode change: the page is built
+            -- once more for it, when it is still this page.
+            if o.status then
+                local shown = drv_view
+                local t
+                t = apps.add_timer { period = 1500, cb = function()
+                    t:delete()
+                    if drv_view == shown then opts.show(it, name, "Saved and applied.") end
+                end }
+            end
+        else
+            opts.show(it, name, "Saved. " .. later)
+        end
+    end
+
+    local lines = opts.conf_lines(it.dir)
+    for _, op in ipairs(o.list) do
+        local cur = opts.current(lines, op)
+        text_box(view, op.label)
+        local ob = view:Button { w = lvgl.PCT(100), h = 28 }
+        ob:Label { text = cur.label, align = lvgl.ALIGN.CENTER }
+        ob:onClicked(function()
+            modal(function(box, close)
+                box:Label { text = op.label, w = lvgl.PCT(100) }
+                for _, c in ipairs(op.choices) do
+                    local cb = box:Button { w = lvgl.PCT(100), h = 28 }
+                    cb:Label { text = (c.value == cur.value and "* " or "") .. c.label, align = lvgl.ALIGN.CENTER }
+                    cb:onClicked(function()
+                        close()
+                        pick(op, c)
+                    end)
+                end
+                local x = box:Button { w = lvgl.PCT(100), h = 28 }
+                x:Label { text = "Cancel", align = lvgl.ALIGN.CENTER }
+                x:onClicked(close)
+            end)
+        end)
+    end
+end
+
 -- The page: one block a driver, its line of text (the name, the version,
 -- where it is installed and whether it is in use, then the catalog's
 -- description) and its buttons under it, each as wide as the page or half of
--- it. `msg` replaces the note under the title (the result of the last
--- action).
+-- it; a driver with options has an Options button. `msg` replaces the note
+-- under the title (the result of the last action).
 show_drivers = function(msg)
     content:add_flag(lvgl.FLAG.HIDDEN)
     local old_view = drv_view
@@ -799,6 +967,13 @@ show_drivers = function(msg)
                 drivers_remove(it.dir)
                 show_drivers(name .. " is removed.")
             end)
+            -- Its options, when its package describes any.
+            local otext = fileman.read(it.dir .. "/options")
+            if otext and #opts.parse(otext).list > 0 then
+                local ob = drv_view:Button { w = lvgl.PCT(100), h = 28 }
+                ob:Label { text = "Options", align = lvgl.ALIGN.CENTER }
+                ob:onClicked(function() opts.show(it, name) end)
+            end
         end
     end
 

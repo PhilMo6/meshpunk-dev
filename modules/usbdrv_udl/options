@@ -1,0 +1,12 @@
+# udl: the options the USB Host app shows for this driver and saves to its
+# conf file. An option is "<conf key> = <label>" with its choices indented
+# under it, "<value> = <label>" each; the first choice is the default and
+# writes no conf line. "live": the running driver takes "reload". "status":
+# the line the driver publishes is a status text.
+live
+status
+mode = Screen mode
+  auto = The monitor's own mode
+  640 = 640x480
+  720 = 1280x720
+  1080 = 1920x1080
