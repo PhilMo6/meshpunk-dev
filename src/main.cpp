@@ -7411,6 +7411,8 @@ void setup() {
   // The crypto hardware's lock and interrupts (TLS, the WPA2 join) are made
   // here too, on core 1, at the low end of the internal heap (net_boot.h).
   net_boot_crypto_residents();
+  // The USB host interrupt's descriptor likewise (usb_manager.h).
+  usb_manager_boot_residents();
   log_boot_mem("after BLE early");
 
   // The Core 1 task stacks join the other long-lived internal-RAM residents

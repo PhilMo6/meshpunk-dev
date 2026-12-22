@@ -38,6 +38,9 @@
 #include <usb/usb_host.h>
 #include <esp_heap_caps.h>
 #include <esp_system.h>               // esp_system_abort: a host stop that cannot finish
+#include <esp_intr_alloc.h>           // the host interrupt's boot allocation (usb_manager_boot_residents)
+#include <soc/usb_dwc_periph.h>       // usb_dwc_info: the controller's interrupt source
+#include "../boards/core1_job.h"      // board_run_on_core1
 #if CONFIG_IDF_TARGET_ESP32S3
 #include <soc/rtc_cntl_struct.h>    // the S3's PHY select (restore_serial_jtag_phy)
 #include <soc/usb_serial_jtag_struct.h>
@@ -3303,6 +3306,38 @@ static void usb_task(void*) {
 }
 
 // ── Lifecycle ────────────────────────────────────────────────────────────────
+
+// The host interrupt's vector descriptor. esp_intr_alloc() keeps one
+// descriptor per interrupt line and core for the rest of the boot, made at
+// the line's first use (IDF esp_hw_support/intr_alloc.c, get_desc_for_int;
+// esp_intr_free leaves it). The host library allocates its interrupt at
+// every install and frees it at the uninstall (hcd_install, hcd_uninstall).
+// Made at host mode's first start, the descriptor lies above that session's
+// blocks and splits the free space they give back.
+// usb_manager_boot_residents() allocates and frees the interrupt once at
+// boot: on core 1 and with hcd_install's flags (usb_task installs there,
+// intr_flags 0), so the allocator picks the line it picks at a host start.
+// It takes the lowest free line that fits at each call: when another driver
+// holds this line at a host start, the host gets the next one, and that
+// line's descriptor is made then.
+static void host_intr_resident_isr(void*) {}
+
+static void host_intr_resident_job(void* arg) {
+    esp_err_t* err = (esp_err_t*)arg;
+    intr_handle_t h = NULL;
+    *err = esp_intr_alloc(usb_dwc_info.controllers[0].irq, ESP_INTR_FLAG_INTRDISABLED,
+                          host_intr_resident_isr, NULL, &h);
+    if (*err == ESP_OK) *err = esp_intr_free(h);
+}
+
+void usb_manager_boot_residents(void) {
+    esp_err_t err = ESP_FAIL;
+    if (!board_run_on_core1(host_intr_resident_job, &err)) {
+        SLog.println("[USB] FAIL: the core-1 job did not run: no host interrupt descriptor made");
+    } else if (err != ESP_OK) {
+        SLog.printf("[USB] FAIL: the host interrupt's boot allocation: %s\n", esp_err_to_name(err));
+    }
+}
 
 void usb_manager_init(void (*prefs_save_fn)()) {
     s_prefs_save = prefs_save_fn;

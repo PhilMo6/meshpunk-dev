@@ -21,6 +21,8 @@ struct lua_State;
 
 // ── Lifecycle ────────────────────────────────────────────────────────────────
 void usb_manager_init(void (*prefs_save_fn)());   // call once at boot (main.cpp)
+void usb_manager_boot_residents(void);            // the host interrupt's vector descriptor; once at boot, with the
+                                                  // other boot residents (main.cpp)
 bool usb_manager_start();
 void usb_manager_stop();
 bool usb_manager_running();

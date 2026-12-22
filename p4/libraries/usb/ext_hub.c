@@ -18,7 +18,15 @@
 #define EXT_HUB_MAX_STATUS_BYTES_SIZE               (sizeof(uint32_t))
 #define EXT_HUB_STATUS_CHANGE_FLAG                  (1 << 0)
 #define EXT_HUB_STATUS_PORT1_CHANGE_FLAG            (1 << 1)
-#define EXT_HUB_CTRL_TRANSFER_MAX_DATA_LEN          CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE
+// MESHPUNK: the data stage of the hub driver's requests: device status (2 bytes), the hub descriptor's fixed part (7),
+// hub status (4), port status (4); a port feature request has none. The buffer holds one packet of a full- or
+// high-speed control endpoint (64 bytes; a hub is never low speed).
+#define EXT_HUB_CTRL_TRANSFER_MAX_DATA_LEN          64
+ESP_STATIC_ASSERT(sizeof(usb_device_status_t) <= EXT_HUB_CTRL_TRANSFER_MAX_DATA_LEN &&
+                  sizeof(usb_hub_descriptor_t) <= EXT_HUB_CTRL_TRANSFER_MAX_DATA_LEN &&
+                  sizeof(usb_hub_status_t) <= EXT_HUB_CTRL_TRANSFER_MAX_DATA_LEN &&
+                  sizeof(usb_port_status_t) <= EXT_HUB_CTRL_TRANSFER_MAX_DATA_LEN,
+                  "EXT_HUB_CTRL_TRANSFER_MAX_DATA_LEN is smaller than a request of the hub driver");
 
 /**
  * @brief Device state

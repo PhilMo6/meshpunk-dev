@@ -191,6 +191,41 @@ HAL's `halt_requested` and notifies the task waiting for the halt.
   #696 and `p4/libraries/usb` (its MESHPUNK.md says why): a device gone at
   the end of the debounce is a disconnection, and the port recovers.
 
+## MESHPUNK edit: a hub's control buffer sized for the hub driver's requests
+
+- `ext_hub.c`, `EXT_HUB_CTRL_TRANSFER_MAX_DATA_LEN`: 64, one packet of a
+  full- or high-speed control endpoint (a hub is never low speed), in place
+  of `CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE` (4096 in this build). The
+  hub driver sends five requests through that transfer: device status (2
+  bytes of data), the hub descriptor's fixed part (7), hub status (4), port
+  status (4) and the port feature requests (no data). A static assert keeps
+  the four sizes within the constant. ESP-IDF 5.5.6 and esp-usb 1.7.0 give
+  every hub a buffer of the enumeration's size, which the enumeration needs
+  for a device's configuration descriptor and a hub does not: internal DMA
+  RAM for as long as the hub is attached. The same edit is in
+  `p4/libraries/usb`.
+
+## MESHPUNK edit: the transfer descriptor lists and the frame list at their own size
+
+- `hcd_dwc.c`, `dma_list_alloc()`, called by `port_obj_alloc()` (the frame
+  list) and `buffer_block_alloc()` (a pipe's two transfer descriptor lists):
+  where internal RAM is not behind a cache (the ESP32-S3) and the lists are
+  not in PSRAM, the memory is asked for with `MALLOC_CAP_INTERNAL |
+  MALLOC_CAP_8BIT` at the 512-byte boundary the controller needs, and a
+  block outside the chip's DMA range (`esp_ptr_dma_capable()`; RTC memory
+  matches `MALLOC_CAP_INTERNAL`) is refused. ESP-IDF 5.5.6 asks with
+  `MALLOC_CAP_DMA | MALLOC_CAP_CACHE_ALIGNED`, and for those capabilities
+  ESP-IDF's heap rounds the size up to the alignment asked for
+  (`esp_heap_adjust_alignment_to_hw()`, `esp_mm/heap_align_hw.c`): a list of
+  24 bytes (control), 16 (bulk), 256 (interrupt) or 128 (the frame list)
+  takes 512. The rounding is for memory behind a cache, whose blocks must
+  cover whole cache lines for the cache syncs; such targets (the ESP32-P4)
+  keep the stock call. The controller reads and writes only the descriptors
+  of a list (`HCTSIZ.NTD` gives it the list's length) and the frame list's
+  32 entries, so the rest of each 512-byte page can hold other heap blocks.
+  The same edit is in `p4/libraries/usb`, where it compiles to the stock
+  call.
+
 ## Comparing with a newer ESP-IDF
 
 `diff -r -x test_apps -x host_test <idf>/components/usb s3/libraries/usb`
@@ -218,4 +253,8 @@ eleventh while its `root_port_handle_events()` aborts on NOT_FOUND from
 while its `hcd_port_handle_event()` reports a connection that the debounce did
 not find (PR #696), and the thirteenth while its `_buffer_check_done()` waits
 1 ms in the channel interrupt after each low-speed-via-hub control stage
-(IDF-12986).
+(IDF-12986). The hub's control buffer edit is needed while `ext_hub.c` sizes
+that buffer with `CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE` (esp-usb 1.7.0
+does), and `dma_list_alloc()` while `buffer_block_alloc()` and
+`port_obj_alloc()` ask for their lists with `MALLOC_CAP_DMA` at a 512-byte
+alignment (esp-usb 1.7.0 does).

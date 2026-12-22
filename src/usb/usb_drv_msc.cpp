@@ -39,6 +39,7 @@ static UsbPipe*          s_pipe_cmd  = NULL;    // one IN packet: CBW out / CSW 
 static UsbPipe*          s_pipe_data = NULL;    // 16KB: data phases
 static volatile bool     s_msc_on    = false;   // claimed + unit ready
 static SemaphoreHandle_t s_msc_mutex = nullptr; // serializes transactions
+static StaticSemaphore_t s_msc_mutex_mem;       // its storage (the first probe of a boot makes it; never deleted)
 static uint32_t          s_msc_tag   = 1;       // CBW tag counter
 static uint32_t          s_msc_sectors = 0;     // capacity (last LBA + 1)
 static uint32_t          s_msc_ssize   = 0;     // logical sector size
@@ -233,7 +234,7 @@ static void msc_close_pipes(const UsbHostApi* api) {
 
 static bool msc_probe(const UsbHostApi* api) {
     s_mapi = api;
-    if (!s_msc_mutex) s_msc_mutex = xSemaphoreCreateMutex();  // priority inheritance
+    if (!s_msc_mutex) s_msc_mutex = xSemaphoreCreateMutexStatic(&s_msc_mutex_mem);  // priority inheritance
     memset(&s_msc_prof, 0, sizeof(s_msc_prof));
     s_msc_on      = false;
     s_msc_sectors = 0;

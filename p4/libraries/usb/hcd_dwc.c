@@ -26,6 +26,7 @@
 
 #include "esp_cache.h"
 #include "esp_private/esp_cache_private.h"
+#include "esp_memory_utils.h"
 
 // ----------------------------------------------------- Macros --------------------------------------------------------
 
@@ -1258,11 +1259,43 @@ static void  _calculate_fifo_from_bias(port_t *port, const usb_dwc_hal_context_t
 
 // --------------------------------------------- Host Controller Driver ------------------------------------------------
 
+/**
+ * @brief MESHPUNK: Allocate the memory of the frame list or of a transfer descriptor list: zeroed, at the boundary the
+ *        controller needs, within reach of its DMA
+ *
+ * ESP-IDF's heap rounds the size of a MALLOC_CAP_DMA or MALLOC_CAP_CACHE_ALIGNED block up to the alignment asked for
+ * (esp_heap_adjust_alignment_to_hw()): with those capabilities a list of 16 to 256 bytes at a 512-byte boundary takes
+ * 512 bytes. Memory behind a cache keeps them: its blocks must cover whole cache lines for the cache syncs. Internal
+ * RAM that is not behind a cache (the ESP32-S3) is asked for without them, so the block has the list's own size.
+ * MALLOC_CAP_INTERNAL also matches RTC memory, which is outside the chip's DMA range (esp_ptr_dma_capable()): a block
+ * from there is refused.
+ *
+ * @param align Alignment in bytes (USB_DWC_FRAME_LIST_MEM_ALIGN, USB_DWC_QTD_LIST_MEM_ALIGN)
+ * @param bytes Size of the list in bytes
+ * @param caps Capabilities for memory behind a cache
+ * @return void* The memory, NULL when there is none
+ */
+static void *dma_list_alloc(size_t align, size_t bytes, uint32_t caps)
+{
+#if SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE || defined(CONFIG_USB_HOST_DWC_DMA_CAP_MEMORY_IN_PSRAM)
+    return heap_caps_aligned_calloc(align, bytes, 1, caps);
+#else
+    (void)caps;
+    void *mem = heap_caps_aligned_calloc(align, bytes, 1, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (mem != NULL && !esp_ptr_dma_capable(mem)) {
+        heap_caps_free(mem);
+        mem = NULL;
+    }
+    return mem;
+#endif
+}
+
 static port_t *port_obj_alloc(void)
 {
     port_t *port = calloc(1, sizeof(port_t));
     usb_dwc_hal_context_t *hal = malloc(sizeof(usb_dwc_hal_context_t));
-    void *frame_list = heap_caps_aligned_calloc(USB_DWC_FRAME_LIST_MEM_ALIGN, FRAME_LIST_LEN, sizeof(uint32_t), MALLOC_CAP_DMA | MALLOC_CAP_CACHE_ALIGNED | MALLOC_CAP_INTERNAL);
+    // MESHPUNK: dma_list_alloc()
+    void *frame_list = dma_list_alloc(USB_DWC_FRAME_LIST_MEM_ALIGN, FRAME_LIST_LEN * sizeof(uint32_t), MALLOC_CAP_DMA | MALLOC_CAP_CACHE_ALIGNED | MALLOC_CAP_INTERNAL);
     SemaphoreHandle_t port_mux = xSemaphoreCreateMutex();
     if (port == NULL || hal == NULL || frame_list == NULL || port_mux == NULL) {
         free(port);
@@ -1921,7 +1954,8 @@ static dma_buffer_block_t *buffer_block_alloc(usb_transfer_type_t type)
     }
 
     // Transfer descriptor list: Must be 512 aligned and DMA capable (USB-DWC requirement) and its size must be cache aligned
-    void *xfer_desc_list = heap_caps_aligned_calloc(USB_DWC_QTD_LIST_MEM_ALIGN, desc_list_len * sizeof(usb_dwc_ll_dma_qtd_t), 1, XFER_DESC_LIST_CAPS);
+    // MESHPUNK: dma_list_alloc()
+    void *xfer_desc_list = dma_list_alloc(USB_DWC_QTD_LIST_MEM_ALIGN, desc_list_len * sizeof(usb_dwc_ll_dma_qtd_t), XFER_DESC_LIST_CAPS);
 
     if ((xfer_desc_list == NULL) || ((uintptr_t)xfer_desc_list & (USB_DWC_QTD_LIST_MEM_ALIGN - 1))) {
         free(buffer);

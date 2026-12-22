@@ -439,6 +439,31 @@ The firmware (`src/usb/usb_core.cpp`) cancels a control transfer where it
 gives up on it, and waits for the given-up transfers before it closes a
 device. The same edits are in `s3/libraries/usb`.
 
+## MESHPUNK edit: a hub's control buffer sized for the hub driver's requests
+
+- `ext_hub.c`, `EXT_HUB_CTRL_TRANSFER_MAX_DATA_LEN`: 64, one packet of a
+  full- or high-speed control endpoint (a hub is never low speed), in place
+  of `CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE` (4096 in this build). The
+  hub driver sends five requests through that transfer: device status (2
+  bytes of data), the hub descriptor's fixed part (7), hub status (4), port
+  status (4) and the port feature requests (no data). A static assert keeps
+  the four sizes within the constant. ESP-IDF 5.5.6 and esp-usb 1.7.0 give
+  every hub a buffer of the enumeration's size, which the enumeration needs
+  for a device's configuration descriptor and a hub does not. The same edit
+  is in `s3/libraries/usb`.
+
+## MESHPUNK edit: the transfer descriptor lists and the frame list through one allocation function
+
+- `hcd_dwc.c`, `dma_list_alloc()`, called by `port_obj_alloc()` (the frame
+  list) and `buffer_block_alloc()` (a pipe's two transfer descriptor lists).
+  On the ESP32-P4 internal RAM is behind a cache
+  (`SOC_CACHE_INTERNAL_MEM_VIA_L1CACHE`), so the function makes the stock
+  call (`heap_caps_aligned_calloc()` with `MALLOC_CAP_DMA |
+  MALLOC_CAP_CACHE_ALIGNED`) and this build allocates as ESP-IDF 5.5.6 does.
+  The function's other branch is for the ESP32-S3 (`s3/libraries/usb`, its
+  MESHPUNK.md says what it does there); it is here so the two copies of the
+  file differ only by the full/low-speed-only edits.
+
 ## Comparing with a newer ESP-IDF
 
 `diff -r -x test_apps -x host_test <idf>/components/usb p4/libraries/usb`
