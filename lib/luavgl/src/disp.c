@@ -122,7 +122,7 @@ static int luavgl_disp_load_scr(lua_State *L)
     anim = LV_SCR_LOAD_ANIM_OVER_RIGHT;
   } else if (lv_strcmp(str, "over_top") == 0) {
     anim = LV_SCR_LOAD_ANIM_OVER_TOP;
-  } else if (lv_strcmp(str, "over_botto") == 0) {
+  } else if (lv_strcmp(str, "over_bottom") == 0) { /* MESHPUNK: upstream compares with "over_botto" */
     anim = LV_SCR_LOAD_ANIM_OVER_BOTTOM;
   } else if (lv_strcmp(str, "move_left") == 0) {
     anim = LV_SCR_LOAD_ANIM_MOVE_LEFT;
@@ -130,11 +130,10 @@ static int luavgl_disp_load_scr(lua_State *L)
     anim = LV_SCR_LOAD_ANIM_MOVE_RIGHT;
   } else if (lv_strcmp(str, "move_top") == 0) {
     anim = LV_SCR_LOAD_ANIM_MOVE_TOP;
-  } else if (lv_strcmp(str, "move_botto") == 0) {
+  } else if (lv_strcmp(str, "move_bottom") == 0) { /* MESHPUNK: upstream compares with "move_botto" */
     anim = LV_SCR_LOAD_ANIM_MOVE_BOTTOM;
   } else if (lv_strcmp(str, "fade_on") == 0) {
     anim = LV_SCR_LOAD_ANIM_FADE_ON;
-#if LV_VERSION_CHECK(8, 3, 0)
   } else if (lv_strcmp(str, "fade_in") == 0) {
     anim = LV_SCR_LOAD_ANIM_FADE_IN;
   } else if (lv_strcmp(str, "fade_out") == 0) {
@@ -147,7 +146,6 @@ static int luavgl_disp_load_scr(lua_State *L)
     anim = LV_SCR_LOAD_ANIM_OUT_TOP;
   } else if (lv_strcmp(str, "out_bottom") == 0) {
     anim = LV_SCR_LOAD_ANIM_OUT_BOTTOM;
-#endif
   }
   lua_pop(L, 1);
 

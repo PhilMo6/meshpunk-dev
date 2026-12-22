@@ -272,11 +272,9 @@ static int luavgl_anim_create(lua_State *L)
   lv_anim_t *cfg = &a->cfg;
   lv_anim_init(cfg);
   cfg->var = a;
-#if LV_VERSION_CHECK(8, 3, 0)
+  /* MESHPUNK: LVGL calls deleted_cb when the animation ends and when it is
+   * stopped; completed_cb only when it ends. */
   cfg->deleted_cb = luavgl_anim_delete_cb;
-#else
-  cfg->completed_cb = luavgl_anim_delete_cb;
-#endif
   cfg->exec_cb = luavgl_anim_exec_cb;
 
   /* leave only anim userdata and para table on stack */

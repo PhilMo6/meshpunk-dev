@@ -58,10 +58,8 @@ static const struct style_map_s {
     {"transform_scale_x",    LV_STYLE_TRANSFORM_SCALE_X,    STYLE_TYPE_INT                       },
     {"transform_scale_y",    LV_STYLE_TRANSFORM_SCALE_Y,    STYLE_TYPE_INT                       }, /* MESHPUNK: upstream has SCALE_X here */
     {"transform_rotation",   LV_STYLE_TRANSFORM_ROTATION,   STYLE_TYPE_INT                       },
-#if LV_VERSION_CHECK(8, 3, 0)
     {"transform_pivot_x",    LV_STYLE_TRANSFORM_PIVOT_X,    STYLE_TYPE_INT                       },
     {"transform_pivot_y",    LV_STYLE_TRANSFORM_PIVOT_Y,    STYLE_TYPE_INT                       },
-#endif
     {"pad_top",              LV_STYLE_PAD_TOP,              STYLE_TYPE_INT                       },
     {"pad_bottom",           LV_STYLE_PAD_BOTTOM,           STYLE_TYPE_INT                       },
     {"pad_left",             LV_STYLE_PAD_LEFT,             STYLE_TYPE_INT                       },
@@ -128,9 +126,6 @@ static const struct style_map_s {
     /* need to build pointer from table parameter */
     {"bg_grad",              LV_STYLE_BG_GRAD,              STYLE_TYPE_SPECIAL                   }, /* pointer from table */
     {"color_filter_dsc",     LV_STYLE_COLOR_FILTER_DSC,     STYLE_TYPE_SPECIAL                   }, /**/
-#if LV_VERSION_CHECK(8, 3, 0)
-    {"anim",                 LV_STYLE_ANIM,                 STYLE_TYPE_SPECIAL                   }, /* anim para */
-#endif
     {"transition",           LV_STYLE_TRANSITION,           STYLE_TYPE_SPECIAL                   }, /* transition */
 
     /* styles combined */
@@ -169,15 +164,6 @@ static void lv_style_set_cb(lv_style_prop_t prop, lv_style_value_t value,
   lv_style_t *s = args;
   lv_style_set_prop(s, prop, value);
 }
-
-#if LV_VERSION_CHECK(8, 3, 0)
-static void lv_style_set_inherit_cb(lv_style_prop_t prop,
-                                    lv_style_value_t value, void *args)
-{
-  lv_style_t *s = args;
-  lv_style_set_prop_meta(s, prop, LV_STYLE_PROP_META_INHERIT);
-}
-#endif
 
 static uint8_t to_int(char c)
 {
@@ -377,7 +363,12 @@ static int luavgl_set_style_kv(lua_State *L, style_set_cb_t cb, void *args)
   style_type_t type = p->type & 0x0f;
   int v;
 
-  if (!luavgl_is_style_inherit(L)) {
+  /* MESHPUNK: LVGL 9 has no "inherit" mark for a style property. */
+  if (luavgl_is_style_inherit(L)) {
+    return luaL_error(L, "style %s: \"inherit\" is not a value in LVGL 9", key);
+  }
+
+  {
     /* get normal values */
     switch (type) {
     case STYLE_TYPE_INT:
@@ -447,10 +438,6 @@ static int luavgl_set_style_kv(lua_State *L, style_set_cb_t cb, void *args)
 
     case LV_STYLE_COLOR_FILTER_DSC:
       break;
-#if LV_VERSION_CHECK(8, 3, 0)
-    case LV_STYLE_ANIM:
-      break;
-#endif
     case LV_STYLE_TRANSITION:
       break;
 
@@ -488,6 +475,12 @@ static int luavgl_set_style_kv(lua_State *L, style_set_cb_t cb, void *args)
   return 0;
 }
 
+/* luavgl_iterate's callback for a style's table. -1: value, -2: name */
+static int luavgl_style_set_kv_cb(lua_State *L, void *data)
+{
+  return luavgl_set_style_kv(L, lv_style_set_cb, data);
+}
+
 /**
  * style:set({x = 0, y = 0, bg_opa = 123})
  */
@@ -500,28 +493,8 @@ static int luavgl_style_set(lua_State *L)
     return 0;
   }
 
-  lua_pushnil(L); /* nil as initial key to iterate through table */
-  while (lua_next(L, -2)) {
-    /* -1: value, -2: key */
-    if (!lua_isstring(L, -2)) {
-      /* we expect string as key, ignore it if not */
-      LV_LOG_WARN("ignore non-string key in table");
-      lua_pop(L, 1);
-      continue;
-    }
-
-#if LV_VERSION_CHECK(8, 3, 0)
-    /* special value check */
-    bool inherit = luavgl_is_style_inherit(L);
-
-    luavgl_set_style_kv(L, inherit ? lv_style_set_inherit_cb : lv_style_set_cb,
-                        s);
-#else
-    luavgl_set_style_kv(L, lv_style_set_cb, s);
-#endif
-
-    lua_pop(L, 1); /* remove value, keep the key to continue. */
-  }
+  /* MESHPUNK: the table at the top, its names in luavgl_iterate's order. */
+  luavgl_iterate(L, -1, luavgl_style_set_kv_cb, s);
 
   return 0;
 }
@@ -615,16 +588,6 @@ static void obj_style_set_cb(lv_style_prop_t prop, lv_style_value_t value,
   lv_obj_set_local_style_prop(info->obj, prop, value, info->selector);
 }
 
-#if LV_VERSION_CHECK(8, 3, 0)
-static void obj_style_inherit_set_cb(lv_style_prop_t prop,
-                                     lv_style_value_t value, void *args)
-{
-  struct obj_style_s *info = args;
-  lv_obj_set_local_style_prop_meta(info->obj, prop, LV_STYLE_PROP_META_INHERIT,
-                                   info->selector);
-}
-#endif
-
 static int luavgl_obj_set_style_kv(lua_State *L, lv_obj_t *obj, int selector)
 {
   struct obj_style_s info = {
@@ -632,15 +595,14 @@ static int luavgl_obj_set_style_kv(lua_State *L, lv_obj_t *obj, int selector)
       .selector = selector,
   };
 
-#if LV_VERSION_CHECK(8, 3, 0)
-  /* special value check */
-  bool inherit = luavgl_is_style_inherit(L);
-
-  return luavgl_set_style_kv(
-      L, inherit ? obj_style_inherit_set_cb : obj_style_set_cb, &info);
-#else
   return luavgl_set_style_kv(L, obj_style_set_cb, &info);
-#endif
+}
+
+/* luavgl_iterate's callback for obj:set_style{}. -1: value, -2: name */
+static int luavgl_obj_set_style_kv_cb(lua_State *L, void *data)
+{
+  struct obj_style_s *info = data;
+  return luavgl_obj_set_style_kv(L, info->obj, info->selector);
 }
 
 /**
@@ -665,19 +627,12 @@ static int luavgl_obj_set_style(lua_State *L)
     lua_pop(L, 1); /* later we use stack[-1] to get table. */
   }
 
-  lua_pushnil(L); /* nil as initial key to iterate through table */
-  while (lua_next(L, -2)) {
-    /* -1: value, -2: key */
-    if (!lua_isstring(L, -2)) {
-      /* we expect string as key, ignore it if not */
-      LV_LOG_WARN("ignore non-string key in table");
-      lua_pop(L, 1);
-      continue;
-    }
-
-    luavgl_obj_set_style_kv(L, obj, selector);
-    lua_pop(L, 1); /* remove value, keep the key to continue. */
-  }
+  /* MESHPUNK: the table at the top, its names in luavgl_iterate's order. */
+  struct obj_style_s info = {
+      .obj = obj,
+      .selector = selector,
+  };
+  luavgl_iterate(L, -1, luavgl_obj_set_style_kv_cb, &info);
 
   lua_settop(L, 1);
   return 1;

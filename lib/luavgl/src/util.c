@@ -485,24 +485,149 @@ LUALIB_API int luavgl_pushproperty(lua_State *L, const lv_property_t *prop)
   }
 }
 
+/* MESHPUNK: the names that are applied before the plain ones (rank 0, 1) and
+ * after them (rank 3, 4); every other name has rank 2. Sorted by name.
+ * Rank 0 and 1 set several things at once or switch a widget's mode, so a
+ * plain name in the same table has the last word: `align` puts x and y to 0,
+ * `pad_all` sets the four sides, `one_line` sets the height to the content.
+ * Rank 3 is a widget's content, set once its lists and modes are: a
+ * dropdown's `options` puts `selected` back to 0. Rank 4 acts on the content
+ * that is there: `password_mode` hides the text at once (text set in
+ * password mode shows for the show time first), `max_length` and
+ * `accepted_chars` are for what is typed (text set under them is added one
+ * character at a time, with a layout for each). */
+static const struct {
+  const char *name;
+  int rank;
+} luavgl_key_ranks[] = {
+    {"accepted_chars", 4},
+    {"align",          0},
+    {"cursor_pos",     4},
+    {"flex",           0},
+    {"max_length",     4},
+    {"one_line",       0},
+    {"options",        0},
+    {"pad_all",        0},
+    {"pad_gap",        0},
+    {"pad_hor",        1},
+    {"pad_ver",        1},
+    {"password_mode",  4},
+    {"selected",       3},
+    {"selected_str",   3},
+    {"size",           0},
+    {"text",           3},
+};
+
+static int luavgl_key_rank(const char *name)
+{
+  int lo = 0;
+  int hi = (int)(sizeof(luavgl_key_ranks) / sizeof(luavgl_key_ranks[0])) - 1;
+  while (lo <= hi) {
+    int mid = (lo + hi) / 2;
+    int c = lv_strcmp(name, luavgl_key_ranks[mid].name);
+    if (c == 0) {
+      return luavgl_key_ranks[mid].rank;
+    }
+    if (c < 0) {
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  return 2;
+}
+
+/* One name of the table luavgl_iterate walks: where its copy is on the
+ * stack (0 = the first one), and its rank. */
+typedef struct {
+  int pos;
+  int rank;
+} luavgl_name_t;
+
+/* Tables of up to this many names are ordered in a local array; a larger
+ * one in a block from Lua. */
+#define LUAVGL_ITERATE_LOCAL 32
+
+/**
+ * Hand a table's entries to cb (-1: value, -2: key), in a fixed order.
+ * MESHPUNK: lua_next's own order follows the string hashes, which Lua seeds
+ * anew at every start, and some names undo each other (see
+ * luavgl_key_ranks). The number keys go first, in lua_next's order (the
+ * array part, by index); then the names by rank, then by alphabet. Other
+ * keys are left out.
+ */
 LUALIB_API void luavgl_iterate(lua_State *L, int index,
                                int (*cb)(lua_State *, void *), void *cb_para)
 {
-  int i = index < 0 ? index - 1 : index;
+  luavgl_name_t local[LUAVGL_ITERATE_LOCAL];
+  luavgl_name_t *names = local;
+  int n = 0;
 
-  lua_pushnil(L); /* nil as initial key to iterate through table */
-  while (lua_next(L, i)) {
+  index = lua_absindex(L, index);
+  const int base = lua_gettop(L);
+
+  /* A copy of each name stays on the stack, at base + 1 + its position,
+   * under the key that lua_next walks with. */
+  lua_pushnil(L);
+  while (lua_next(L, index)) {
     /* -1: value, -2: key */
-    if (!lua_isstring(L, -2)) {
-      /* we expect string as key, ignore it if not */
-      LV_LOG_INFO("ignore non-string key in table");
-      lua_pop(L, 1);
-      continue;
+    /* Room for this entry's copies and, above them, the slots a C function
+     * may use without asking: cb runs on top of all the names. */
+    luaL_checkstack(L, LUA_MINSTACK + 4, "names of a table");
+    int t = lua_type(L, -2);
+    if (t == LUA_TNUMBER) {
+      /* cb gets copies: it may turn the key into a string where it is. */
+      lua_pushvalue(L, -2);
+      lua_pushvalue(L, -2);
+      cb(L, cb_para);
+      lua_pop(L, 2);
+    } else if (t == LUA_TSTRING) {
+      lua_pushvalue(L, -2);
+      lua_insert(L, -3);
+      n++;
     }
-
-    cb(L, cb_para);
-    lua_pop(L, 1); /* remove value, keep the key to continue. */
+    lua_pop(L, 1);
   }
+
+  /* The block of a large table, the key and value given to cb, and cb's
+   * own slots. */
+  luaL_checkstack(L, LUA_MINSTACK + 4, "names of a table");
+  if (n > LUAVGL_ITERATE_LOCAL) {
+    /* Stays on the stack, above the names, until the end. */
+    names = lua_newuserdata(L, (size_t)n * sizeof(luavgl_name_t));
+  }
+
+  for (int i = 0; i < n; i++) {
+    names[i].pos = i;
+    names[i].rank = luavgl_key_rank(lua_tostring(L, base + 1 + i));
+  }
+
+  /* Insertion sort by rank, then by name. */
+  for (int i = 1; i < n; i++) {
+    const luavgl_name_t cur = names[i];
+    const char *cur_name = lua_tostring(L, base + 1 + cur.pos);
+    int j = i - 1;
+    while (j >= 0) {
+      if (names[j].rank < cur.rank ||
+          (names[j].rank == cur.rank &&
+           lv_strcmp(lua_tostring(L, base + 1 + names[j].pos), cur_name) < 0)) {
+        break;
+      }
+      names[j + 1] = names[j];
+      j--;
+    }
+    names[j + 1] = cur;
+  }
+
+  for (int i = 0; i < n; i++) {
+    lua_pushvalue(L, base + 1 + names[i].pos);
+    lua_pushvalue(L, -1);
+    lua_rawget(L, index);
+    cb(L, cb_para);
+    lua_pop(L, 2);
+  }
+
+  lua_settop(L, base);
 }
 
 LUALIB_API int luavgl_set_property_array(lua_State *L, void *obj,

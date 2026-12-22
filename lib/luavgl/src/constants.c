@@ -474,14 +474,12 @@ static const rotable_Reg scr_load_anim_const_table[] = {
     {.name = "MOVE_TOP",    .integer = LV_SCR_LOAD_ANIM_MOVE_TOP   },
     {.name = "MOVE_BOTTOM", .integer = LV_SCR_LOAD_ANIM_MOVE_BOTTOM},
     {.name = "FADE_ON",     .integer = LV_SCR_LOAD_ANIM_FADE_ON    },
-#if LV_VERSION_CHECK(8, 3, 0)
     {.name = "FADE_IN",     .integer = LV_SCR_LOAD_ANIM_FADE_IN    },
     {.name = "FADE_OUT",    .integer = LV_SCR_LOAD_ANIM_FADE_OUT   },
     {.name = "OUT_LEFT",    .integer = LV_SCR_LOAD_ANIM_OUT_LEFT   },
     {.name = "OUT_RIGHT",   .integer = LV_SCR_LOAD_ANIM_OUT_RIGHT  },
     {.name = "OUT_TOP",     .integer = LV_SCR_LOAD_ANIM_OUT_TOP    },
     {.name = "OUT_BOTTOM",  .integer = LV_SCR_LOAD_ANIM_OUT_BOTTOM },
-#endif
     {0,                     0                                      },
 };
 
