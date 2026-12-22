@@ -24,16 +24,28 @@
 //  - a mode: the register writes between 0xFF <- 0x00 and 0xFF <- 0xFF, the
 //    timing counts coded by a 16-bit LFSR (taps 15, 4, 2, 1 from 0xFFFF).
 //
+// Modes: the monitor's preferred mode (its EDID's first detailed timing),
+// and 640x480 (VESA DMT), 1280x720 and 1920x1080 (CEA-861), all at the
+// adapter's pixel limit or under. The rule: the preferred mode, else the
+// largest of the other three the monitor lists; in both, only a mode the
+// screen fits in.
+//
 // Commands from apps (_usb_drv_write("udl", text)), for bring-up and the
-// USB Host app: "mirror", "picture", "mode 640|720|1080", "copy dst|src|off",
-// "speed <bytes a transfer> <seconds>", "blank", "edid". The latest result
-// line is published (_usb_drv_read("udl")) and logged. A command stops the
-// job running and waits for the transfers in flight. Settings in the
-// driver's conf file, one "key=value" a line: mode=640|720|1080 (else the
-// largest the monitor lists that the screen fits in), copy=dst|src|off (the
-// copy command's address order; dst = destination first), xfer=<bytes a
-// transfer> (default: 2048 at full speed, 8192 at high speed),
-// start=mirror|picture|idle (default mirror).
+// USB Host app: "mirror", "picture", "mode pref|640|720|1080",
+// "copy dst|src|off", "speed <bytes a transfer> <seconds>", "blank", "edid",
+// "stats". The latest result line is published (_usb_drv_read("udl")) and
+// logged. The picture's line gives the time from its first command encoded
+// to its last and the rest taken in it; a speed run sends two buffers,
+// encoded once, again and again (the link's rate, not the encoder's).
+// "stats" logs the mirror's latest and largest burst (rows, bytes, ms; a
+// burst runs from the first changed row taken while the mirror was idle to
+// the last transfer back with nothing left to send) and leaves the job
+// running. Every other command stops the job running and waits for the
+// transfers in flight. Settings in
+// the driver's conf file, one "key=value" a line: mode=pref|640|720|1080
+// (else the rule), copy=dst|src|off (the copy command's address order; dst =
+// destination first), xfer=<bytes a transfer> (default: 2048 at full
+// speed, 8192 at high speed), start=mirror|picture|idle (default mirror).
 //
 // Memory: the two transfer buffers are internal RAM (the host library's DMA
 // buffers). At full speed (the ESP32-S3 boards) 64-byte packets carry at most
@@ -42,6 +54,23 @@
 // 31,732 B with host mode off.
 //
 // Every function here runs in usb_task. The traffic is bulk only.
+//
+// Host channels: the driver claims the vendor interface with its bulk OUT
+// endpoint only (claim_endpoints). The interface's other endpoints (the HP
+// adapter has an interrupt IN and a second bulk OUT) then hold none of the
+// controller's host channels, of which the ESP32-S3 has 8: the adapter takes
+// two, its control pipe and this endpoint.
+//
+// CPU: usb_task runs at priority 4 on CPU 1, and encoding is CPU work.
+//  - The next transfer is encoded in tick(), never in a completion:
+//    usb_host_client_handle_events keeps calling completions while any are
+//    pending, so a completion that submits the next transfer can hold
+//    usb_task inside that call for as long as a job lasts.
+//  - While every tick finds encoding to do, usb_task never blocks: after
+//    BUSY_MS of such ticks the driver sleeps REST_MS, so CPU 1's idle task
+//    (the P4's task watchdog watches it) and the lower-priority tasks on
+//    CPU 1 run. Other devices' events wait out the rest: USB audio keeps
+//    three 10-packet transfers queued.
 
 #include <stdint.h>
 #include <string.h>
@@ -65,8 +94,10 @@
 #define EDID_PER_TICK       16        // EDID bytes read a pass (one control request each)
 #define NOMON_POLL_MS       2000
 #define VENDOR_DESC_MAX     256
+#define BUSY_MS             10u       // ticks that each encoded, this long: then
+#define REST_MS             2u        //   usb_task sleeps this long
 
-// ── Video modes (60 Hz: VESA DMT 640x480, CEA-861 720p and 1080p) ───────────
+// ── Video modes ──────────────────────────────────────────────────────────────
 typedef struct {
     uint16_t w, h;
     uint32_t pclk_khz;
@@ -74,12 +105,15 @@ typedef struct {
     uint16_t vfp, vsw, vbp;
 } VMode;
 
-enum { M640 = 0, M720 = 1, M1080 = 2, NMODES = 3 };
+enum { M640 = 0, M720 = 1, M1080 = 2, MPREF = 3, NMODES = 4 };
 
-static const VMode k_modes[NMODES] = {
+// 60 Hz: VESA DMT 640x480, CEA-861 720p and 1080p; then the monitor's
+// preferred mode, set from its EDID (w = 0: none the driver can use).
+static VMode s_modes[NMODES] = {
     {  640,  480,  25175,  16,  96,  48, 10, 2, 33 },
     { 1280,  720,  74250, 110,  40, 220,  5, 5, 20 },
     { 1920, 1080, 148500,  88,  44, 148,  4, 5, 36 },
+    {    0,    0,      0,   0,   0,   0,  0, 0,  0 },
 };
 
 static const uint8_t k_std_key[16] = {
@@ -98,6 +132,7 @@ static uint8_t  s_ep_out;              // its bulk OUT endpoint (0 = none)
 static uint16_t s_mps_out;
 static bool     s_have_if;
 static bool     s_claimed;
+static bool     s_valid;               // the probe took the device and no start has failed since
 
 static uint32_t s_max_px;              // the vendor descriptor's pixel limit (0 = not read)
 static uint8_t  s_vdesc[VENDOR_DESC_MAX];
@@ -145,12 +180,29 @@ static uint16_t s_ry;
 static uint16_t s_rx;
 static bool     s_copy_test_done;
 
-// Speed run.
+// The job's time (picture, speed run), from its first command.
+static uint32_t s_job_t0;
+static uint32_t s_rest_ms;             // rest taken since s_job_t0
+
+// Speed run: its length, its end, its two buffers' lengths (0 = not
+// encoded yet).
 static uint32_t s_speed_len_ms;
-static uint32_t s_speed_start_ms;
 static uint32_t s_speed_end_ms;
+static uint32_t s_spd_len[2];
 static uint32_t s_bytes;               // bytes the transfers carried
 static uint32_t s_xfers;
+
+// CPU share: every tick since s_busy_t0 encoded.
+static bool     s_busy;
+static uint32_t s_busy_t0;
+
+// Mirror timing (the "stats" command): the burst running, the latest and
+// the largest by bytes since the mirror began, and how many ended.
+typedef struct { uint32_t rows, bytes, ms; } Burst;
+static bool     s_burst_on;
+static uint32_t s_burst_t0;
+static Burst    s_burst, s_last, s_most;
+static uint32_t s_bursts;
 
 // Mirror: the screen socket, the geometry and the span being sent.
 static bool     s_screen_open;
@@ -197,7 +249,7 @@ static uint16_t lfsr16(uint16_t count) {
 }
 
 static inline uint32_t px_addr(uint16_t x, uint16_t y) {
-    return ((uint32_t)y * k_modes[s_mode].w + x) * 2u;
+    return ((uint32_t)y * s_modes[s_mode].w + x) * 2u;
 }
 
 static const char* ep_kind(uint8_t t) {
@@ -319,11 +371,18 @@ static bool edid_byte(uint16_t off, uint8_t* out) {
 }
 
 static bool lists_mode(int m) {
-    const VMode* v = &k_modes[m];
+    const VMode* v = &s_modes[m];
     return s_lists[m] && (s_max_px == 0 || (uint32_t)v->w * v->h <= s_max_px);
 }
 
-// An 18-byte detailed timing descriptor: one of the three modes, near 60 Hz.
+// A mode's refresh rate, whole hertz.
+static uint32_t mode_hz(const VMode* v) {
+    const uint32_t tot = (uint32_t)(v->w + v->hfp + v->hsw + v->hbp) * (uint32_t)(v->h + v->vfp + v->vsw + v->vbp);
+    return tot ? (v->pclk_khz * 1000u + tot / 2u) / tot : 0;
+}
+
+// An 18-byte detailed timing descriptor: one of the three fixed modes, near
+// 60 Hz.
 static void edid_dtd(const uint8_t* d) {
     const uint32_t pclk = (uint32_t)(d[0] | (d[1] << 8)) * 10u;   // kHz
     if (!pclk) return;
@@ -335,14 +394,44 @@ static void edid_dtd(const uint8_t* d) {
     if (!tot) return;
     const uint32_t hz = pclk * 1000u / tot;
     if (hz < 59 || hz > 61) return;
-    for (int m = 0; m < NMODES; m++)
-        if (k_modes[m].w == ha && k_modes[m].h == va) s_lists[m] = true;
+    for (int m = 0; m < MPREF; m++)                                // the fixed modes
+        if (s_modes[m].w == ha && s_modes[m].h == va) s_lists[m] = true;
+}
+
+// The preferred mode: the first detailed timing descriptor (EDID 1.4; 1.3
+// with feature bit 1). Usable when it is a timing, not interlaced, its
+// porches fit its blanking, and its pixel clock fits the clock register (5
+// kHz steps, 16 bits).
+static void edid_pref(const uint8_t* d) {
+    VMode* p = &s_modes[MPREF];
+    memset(p, 0, sizeof(*p));
+    if (!d[0] && !d[1]) return;                                    // a text block
+    if (d[17] & 0x80) return;                                      // interlaced
+    const uint32_t pclk = (uint32_t)(d[0] | (d[1] << 8)) * 10u;   // kHz
+    const uint32_t ha  = d[2] | ((uint32_t)(d[4] & 0xF0) << 4);
+    const uint32_t hb  = d[3] | ((uint32_t)(d[4] & 0x0F) << 8);
+    const uint32_t va  = d[5] | ((uint32_t)(d[7] & 0xF0) << 4);
+    const uint32_t vb  = d[6] | ((uint32_t)(d[7] & 0x0F) << 8);
+    const uint32_t hfp = d[8] | ((uint32_t)(d[11] >> 6) << 8);
+    const uint32_t hsw = d[9] | ((uint32_t)((d[11] >> 4) & 3) << 8);
+    const uint32_t vfp = (uint32_t)(d[10] >> 4) | ((uint32_t)((d[11] >> 2) & 3) << 4);
+    const uint32_t vsw = (uint32_t)(d[10] & 0x0F) | ((uint32_t)(d[11] & 3) << 4);
+    if (!ha || !va || hfp + hsw > hb || vfp + vsw > vb || pclk / 5u > 0xFFFFu) return;
+    p->w = (uint16_t)ha;
+    p->h = (uint16_t)va;
+    p->pclk_khz = pclk;
+    p->hfp = (uint16_t)hfp; p->hsw = (uint16_t)hsw; p->hbp = (uint16_t)(hb - hfp - hsw);
+    p->vfp = (uint16_t)vfp; p->vsw = (uint16_t)vsw; p->vbp = (uint16_t)(vb - vfp - vsw);
+    s_lists[MPREF] = true;
 }
 
 static void edid_parse(void) {
     const uint8_t* e = s_edid;
     memset(s_lists, 0, sizeof(s_lists));
     s_mon_name[0] = 0;
+    if (s_mode == MPREF) s_mode = -1;                              // its timing is read again: set again
+    if (e[19] >= 4 || (e[24] & 0x02)) edid_pref(e + 54);
+    else memset(&s_modes[MPREF], 0, sizeof(VMode));
     if (e[35] & 0x20) s_lists[M640] = true;                       // established 640x480@60
     for (int i = 0; i < 8; i++) {                                  // standard timings
         const uint8_t a = e[38 + i * 2], b = e[39 + i * 2];
@@ -354,8 +443,8 @@ static void edid_parse(void) {
         if (asp == 1) vres = hres * 3 / 4;
         else if (asp == 3) vres = hres * 9 / 16;
         if (hz != 60) continue;
-        for (int m = 0; m < NMODES; m++)
-            if (k_modes[m].w == hres && k_modes[m].h == vres) s_lists[m] = true;
+        for (int m = 0; m < MPREF; m++)                            // the fixed modes
+            if (s_modes[m].w == hres && s_modes[m].h == vres) s_lists[m] = true;
     }
     for (int i = 0; i < 4; i++) {                                  // the four 18-byte blocks
         const uint8_t* d = e + 54 + i * 18;
@@ -444,6 +533,12 @@ static void edid_tick(void) {
          (unsigned)(s_edid[10] | (s_edid[11] << 8)), s_mon_name, (unsigned)s_edid_len);
     ulog("udl: lists 640x480 %s, 1280x720 %s, 1920x1080 %s",
          s_lists[M640] ? "yes" : "no", s_lists[M720] ? "yes" : "no", s_lists[M1080] ? "yes" : "no");
+    const VMode* p = &s_modes[MPREF];
+    if (s_lists[MPREF])
+        ulog("udl: preferred mode %ux%u@%lu, %lu kHz%s", p->w, p->h, (unsigned long)mode_hz(p),
+             (unsigned long)p->pclk_khz, lists_mode(MPREF) ? "" : ": over the adapter's pixel limit");
+    else
+        ulog("udl: no preferred mode the driver can use");
     edid_save();
     s_state = ST_IDLE;
 }
@@ -451,7 +546,7 @@ static void edid_tick(void) {
 // ── Row jobs: clear, test picture, speed run ─────────────────────────────────
 
 static uint16_t picture_px(uint16_t x, uint16_t y) {
-    const uint16_t w = k_modes[s_mode].w, h = k_modes[s_mode].h;
+    const uint16_t w = s_modes[s_mode].w, h = s_modes[s_mode].h;
     const uint16_t white = 0xFFFF, black = 0x0000;
     if (x == 0 || y == 0 || x == w - 1 || y == h - 1) return white;     // the frame
     if (x == (uint16_t)((uint32_t)y * (w - 1) / (h - 1))) return white; // the diagonal
@@ -480,9 +575,9 @@ static uint16_t speed_px(uint16_t x, uint16_t y) {
 
 // The row job's next command(s); false when the job has nothing left.
 static bool row_job_step(uint8_t* b, uint32_t* used) {
-    const VMode* v = &k_modes[s_mode];
+    const VMode* v = &s_modes[s_mode];
     if (s_ry >= v->h) {
-        if (s_job == JOB_SPEED && s_hapi->ticks_ms() < s_speed_end_ms) {
+        if (s_job == JOB_SPEED) {                                  // its end is kick()'s
             s_ry = 0;
             s_rx = 0;
         } else if (s_job == JOB_PICTURE && s_copy_order && !s_copy_test_done) {
@@ -519,6 +614,25 @@ static bool row_job_step(uint8_t* b, uint32_t* used) {
 
 // ── Mirror ───────────────────────────────────────────────────────────────────
 
+// Timing (the header's "stats"): a changed row taken while no burst runs
+// starts one.
+static void burst_row(void) {
+    if (!s_burst_on) {
+        s_burst_on = true;
+        s_burst_t0 = s_hapi->ticks_ms();
+        s_burst.rows = 0;
+        s_burst.bytes = 0;
+    }
+    s_burst.rows++;
+}
+
+static void stats_reset(void) {
+    s_burst_on = false;
+    memset(&s_last, 0, sizeof(s_last));
+    memset(&s_most, 0, sizeof(s_most));
+    s_bursts = 0;
+}
+
 // The screen copy's size again: scale and place it in the mode.
 static void mirror_geometry(void) {
     uint16_t w = 0, h = 0;
@@ -527,7 +641,7 @@ static void mirror_geometry(void) {
     if (!s_hapi->screen_info(&w, &h, &gen)) return;
     s_gen = gen;
     s_sw = w; s_sh = h;
-    const VMode* v = &k_modes[s_mode];
+    const VMode* v = &s_modes[s_mode];
     const uint16_t sx = w ? (uint16_t)(v->w / w) : 0;
     const uint16_t sy = h ? (uint16_t)(v->h / h) : 0;
     s_scale = (uint8_t)(sx < sy ? sx : sy);
@@ -557,6 +671,7 @@ static bool mirror_step(uint8_t* b, uint32_t* used) {
         uint16_t y, x0, x1;
         uint32_t gen;
         if (!s_hapi->screen_take(&y, &x0, &x1, &gen)) return false;
+        burst_row();
         if (gen != s_gen) {
             // A new size or a new whole picture: the output is cleared, then
             // every row (all marked by the copy) goes out at the new place,
@@ -603,19 +718,25 @@ static void job_done(void) {
         s_next = JOB_NONE;
         s_ry = 0; s_rx = 0;
         s_copy_test_done = false;
+        s_job_t0 = s_hapi->ticks_ms();
+        s_rest_ms = 0;
+        s_bytes = 0;
+        s_xfers = 0;
         if (s_job == JOB_SPEED) {
-            s_speed_start_ms = s_hapi->ticks_ms();
-            s_speed_end_ms = s_speed_start_ms + s_speed_len_ms;
-            s_bytes = 0;
-            s_xfers = 0;
+            s_speed_end_ms = s_job_t0 + s_speed_len_ms;
+            s_spd_len[0] = s_spd_len[1] = 0;
         }
         return;
     }
-    if (s_job == JOB_PICTURE) result("test picture sent");
+    const uint32_t ms = s_hapi->ticks_ms() - s_job_t0;
+    char t[64];
+    if (s_job == JOB_PICTURE) {
+        snprintf(t, sizeof(t), "test picture sent: %ux%u in %lu ms, %lu ms resting",
+                 s_modes[s_mode].w, s_modes[s_mode].h, (unsigned long)ms, (unsigned long)s_rest_ms);
+        result(t);
+    }
     if (s_job == JOB_SPEED) {
-        const uint32_t ms = s_hapi->ticks_ms() - s_speed_start_ms;
         const uint32_t bps = ms ? (s_bytes / ms) * 1000u + ((s_bytes % ms) * 1000u) / ms : 0;
-        char t[64];
         snprintf(t, sizeof(t), "speed %u B/xfer: %lu B in %lu ms = %lu B/s",
                  (unsigned)s_xfer, (unsigned long)s_bytes, (unsigned long)ms, (unsigned long)bps);
         result(t);
@@ -644,20 +765,40 @@ static uint32_t produce(uint8_t* b) {
 
 static void xfer_cb(UsbPipe* p, UsbXferResult res, uint32_t actual, void* ctx);
 
-static void kick(void) {
-    if (s_state != ST_RUN || s_cmd_pending) return;
+// Every free pipe gets its next transfer. True when it encoded commands.
+static bool kick(void) {
+    if (s_state != ST_RUN || s_cmd_pending) return false;
+    bool encoded = false;
+    const bool speed_over = s_job == JOB_SPEED && (int32_t)(s_hapi->ticks_ms() - s_speed_end_ms) >= 0;
     for (int i = 0; i < 2; i++) {
         if (!s_pipe[i] || s_hapi->pipe_in_flight(s_pipe[i])) continue;
-        const uint32_t n = produce(s_hapi->pipe_buf(s_pipe[i]));
+        uint32_t n = 0;
+        if (s_job == JOB_SPEED) {
+            if (speed_over) break;
+            if (!s_spd_len[i]) {                        // encoded once, then sent again
+                s_spd_len[i] = produce(s_hapi->pipe_buf(s_pipe[i]));
+                encoded = true;
+            }
+            n = s_spd_len[i];
+        } else {
+            n = produce(s_hapi->pipe_buf(s_pipe[i]));
+            if (n) encoded = true;
+        }
         if (!n) break;
         if (!s_hapi->pipe_submit(s_pipe[i], n, &xfer_cb, 0)) {
             result("transfer submit failed");
             s_state = ST_ERR;
-            return;
+            return encoded;
         }
+        if (s_burst_on) s_burst.bytes += n;
     }
+    // A speed run's result, once its last transfer is back.
+    if (speed_over && pipes_idle()) job_done();
+    return encoded;
 }
 
+// A completion only counts; the next transfer is encoded in tick() (the
+// header's CPU note).
 static void xfer_cb(UsbPipe* p, UsbXferResult res, uint32_t actual, void* ctx) {
     (void)p; (void)ctx;
     if (res != USB_XFER_OK) {
@@ -671,29 +812,73 @@ static void xfer_cb(UsbPipe* p, UsbXferResult res, uint32_t actual, void* ctx) {
     }
     s_bytes += actual;
     s_xfers++;
-    kick();
+}
+
+// After BUSY_MS of ticks that each encoded, usb_task sleeps REST_MS (the
+// header's CPU note).
+static void rest_if_busy(bool encoded) {
+    const uint32_t now = s_hapi->ticks_ms();
+    if (!encoded) {
+        s_busy = false;
+        return;
+    }
+    if (!s_busy) {
+        s_busy = true;
+        s_busy_t0 = now;
+        return;
+    }
+    if (now - s_busy_t0 < BUSY_MS) return;
+    s_hapi->delay_ms(REST_MS);
+    const uint32_t after = s_hapi->ticks_ms();
+    s_rest_ms += after - now;
+    s_busy_t0 = after;
+}
+
+// A burst ends at the tick that finds the mirror with nothing to encode and
+// every transfer back.
+static void burst_end_if_idle(bool encoded) {
+    if (!s_burst_on || encoded || s_job != JOB_MIRROR || s_span_on || !pipes_idle()) return;
+    s_burst.ms = s_hapi->ticks_ms() - s_burst_t0;
+    s_last = s_burst;
+    if (s_burst.bytes > s_most.bytes) s_most = s_burst;
+    s_bursts++;
+    s_burst_on = false;
+}
+
+static void stats_report(void) {
+    ulog("udl: mirror latest burst: %lu rows, %lu bytes in %lu ms",
+         (unsigned long)s_last.rows, (unsigned long)s_last.bytes, (unsigned long)s_last.ms);
+    ulog("udl: mirror largest burst: %lu rows, %lu bytes in %lu ms (%lu bursts)",
+         (unsigned long)s_most.rows, (unsigned long)s_most.bytes, (unsigned long)s_most.ms,
+         (unsigned long)s_bursts);
+    char t[64];
+    snprintf(t, sizeof(t), "last %lur %lums, max %lur %lums, %lu bursts",
+             (unsigned long)s_last.rows, (unsigned long)s_last.ms,
+             (unsigned long)s_most.rows, (unsigned long)s_most.ms, (unsigned long)s_bursts);
+    result(t);
 }
 
 // ── Modes ────────────────────────────────────────────────────────────────────
 
-// The mode by the rule: the setting, else the largest the monitor lists that
-// the chip allows and the screen fits in.
+// The setting (a fixed mode as set; pref only when usable), else the rule
+// (the header): the preferred mode, then 1080p, 720p, 640x480, each only
+// when the monitor gives it, the chip allows it and the screen fits in.
 static int pick_mode(void) {
-    if (s_mode_conf >= 0) return s_mode_conf;
+    if (s_mode_conf >= 0) return (s_mode_conf != MPREF || lists_mode(MPREF)) ? s_mode_conf : -1;
     uint16_t w = 0, h = 0;
     uint32_t gen = 0;
     const bool screen = s_screen_open && s_hapi->screen_info(&w, &h, &gen);
     for (int m = NMODES - 1; m >= 0; m--) {
         if (!lists_mode(m)) continue;
-        if (screen && (w > k_modes[m].w || h > k_modes[m].h)) continue;
+        if (screen && (w > s_modes[m].w || h > s_modes[m].h)) continue;
         return m;
     }
     return -1;
 }
 
 static bool mode_set(int m) {
-    if (m < 0 || m >= NMODES || !s_pipe[0]) return false;
-    const VMode* v = &k_modes[m];
+    if (m < 0 || m >= NMODES || !s_modes[m].w || !s_pipe[0]) return false;
+    const VMode* v = &s_modes[m];
     const uint16_t htotal = (uint16_t)(v->w + v->hfp + v->hsw + v->hbp);
     const uint16_t vtotal = (uint16_t)(v->h + v->vfp + v->vsw + v->vbp);
     const uint32_t base8  = (uint32_t)v->w * v->h * 2u;
@@ -732,7 +917,7 @@ static bool mode_set(int m) {
     }
     s_mode = (int8_t)m;
     char t[40];
-    snprintf(t, sizeof(t), "mode %ux%u@60", v->w, v->h);
+    snprintf(t, sizeof(t), "mode %ux%u@%lu", v->w, v->h, (unsigned long)mode_hz(v));
     result(t);
     return true;
 }
@@ -773,12 +958,15 @@ static void run(int m, uint8_t next) {
     }
     if (m < 0) m = s_mode >= 0 ? s_mode : pick_mode();
     if (m < 0) {
-        result("no mode: the monitor lists none of 640x480, 1280x720, 1920x1080 that fits");
+        result("no mode: none the monitor gives fits the adapter and screen");
         s_state = ST_IDLE;
         return;
     }
     if (m != s_mode && !mode_set(m)) return;
-    if (next == JOB_MIRROR) mirror_geometry();
+    if (next == JOB_MIRROR) {
+        mirror_geometry();
+        stats_reset();
+    }
     s_job = JOB_CLEAR;
     s_next = next;
     s_ry = 0; s_rx = 0;
@@ -789,6 +977,7 @@ static void run(int m, uint8_t next) {
 // ── Settings and commands ────────────────────────────────────────────────────
 
 static int mode_by_name(const char* s) {
+    if (strncmp(s, "pref", 4) == 0) return MPREF;
     if (strncmp(s, "640", 3) == 0)  return M640;
     if (strncmp(s, "720", 3) == 0)  return M720;
     if (strncmp(s, "1080", 4) == 0) return M1080;
@@ -837,11 +1026,13 @@ static void read_conf(void) {
 // A command, with the transfers idle.
 static void command(const char* c) {
     ulog("udl: command \"%s\"", c);
+    if (strcmp(c, "stats") == 0)   { stats_report(); return; }
     if (strcmp(c, "mirror") == 0)  { run(-1, JOB_MIRROR); return; }
     if (strcmp(c, "picture") == 0) { run(-1, JOB_PICTURE); return; }
     if (strncmp(c, "mode ", 5) == 0) {
         const int m = mode_by_name(c + 5);
-        if (m < 0) { result("mode: 640, 720 or 1080"); return; }
+        if (m < 0) { result("mode: pref, 640, 720 or 1080"); return; }
+        if (m == MPREF && !lists_mode(MPREF)) { result("mode pref: no preferred mode the adapter can show"); return; }
         const uint8_t next = s_screen_open ? JOB_MIRROR : JOB_PICTURE;
         s_mode = -1;                                  // set it again
         run(m, next);
@@ -883,7 +1074,7 @@ static void command(const char* c) {
         edid_restart();
         return;
     }
-    result("commands: mirror, picture, mode N, copy dst|src|off, speed B S, blank, edid");
+    result("commands: mirror picture mode copy speed blank edid stats");
 }
 
 // ── The driver ───────────────────────────────────────────────────────────────
@@ -891,6 +1082,7 @@ static void command(const char* c) {
 static bool udl_probe(const UsbHostApi* api) {
     s_hapi = api;
     s_have_if = false;
+    s_valid = false;
     s_ep_out = 0;
     s_mps_out = 0;
     s_claimed = false;
@@ -900,6 +1092,7 @@ static bool udl_probe(const UsbHostApi* api) {
     s_max_px = 0;
     s_edid_len = 128; s_edid_off = 0;
     memset(s_lists, 0, sizeof(s_lists));
+    memset(&s_modes[MPREF], 0, sizeof(VMode));
     s_mon_name[0] = 0;
     s_nomon_said = false;
     s_started = false;
@@ -913,6 +1106,8 @@ static bool udl_probe(const UsbHostApi* api) {
     s_need_flush = false;
     s_screen_open = false;
     s_span_on = false;
+    s_busy = false;
+    stats_reset();
     s_result[0] = 0;
 
     const usb_device_desc_t* dd  = (const usb_device_desc_t*)api->device_desc();
@@ -953,6 +1148,7 @@ static bool udl_probe(const UsbHostApi* api) {
         return false;
     }
     api->log(">>> Display adapter detected (DisplayLink %04X) - driver starting.", s_pid);
+    s_valid = true;
     return true;
 }
 
@@ -984,17 +1180,25 @@ static void vendor_desc(void) {
     ulog("udl: largest mode %lu pixels", (unsigned long)s_max_px);
 }
 
+// A start that fails drops the driver's profile (s_valid: want() goes
+// false), as the ABI has it; the next probe sets it again.
+static bool udl_want(void) { return s_valid; }
+
 static bool udl_start(const UsbHostApi* api) {
     read_conf();
-    if (!api->claim_interface(s_if, 0)) {
-        api->log("udl: claim IF%u failed", s_if);
+    // The interface's bulk OUT endpoint only: its other two endpoints then
+    // hold no host channel.
+    const uint8_t ep = s_ep_out;
+    if (!api->claim_endpoints(s_if, 0, &ep, 1)) {       // the core logged why
+        s_valid = false;
         return false;
     }
     s_claimed = true;
     if (!s_xfer_want) s_xfer_want = s_mps_out <= 64 ? XFER_FS : XFER_HS;   // 64-byte packets: full speed
-    if (!pipes_open(s_xfer_want)) {
+    if (!pipes_open(s_xfer_want)) {                     // it logged why
         api->release_interface(s_if);
         s_claimed = false;
+        s_valid = false;
         return false;
     }
     vendor_desc();
@@ -1018,7 +1222,8 @@ static void udl_stop(const UsbHostApi* api, bool dev_present) {
 }
 
 static void udl_tick(const UsbHostApi* api) {
-    // A new command: the job stops, the command waits for the transfers.
+    // A new command: "stats" is answered at once and the job runs on; any
+    // other stops the job and waits for the transfers.
     uint32_t seq = 0;
     const uint32_t n = api->command(&usbdrv_ops, (uint8_t*)s_cmd, sizeof(s_cmd) - 1, &seq);
     if (seq != s_cmd_seq) {
@@ -1027,9 +1232,13 @@ static void udl_tick(const UsbHostApi* api) {
             uint32_t k = n;
             while (k && (s_cmd[k - 1] == '\n' || s_cmd[k - 1] == '\r' || s_cmd[k - 1] == ' ')) k--;
             s_cmd[k] = 0;
-            s_cmd_pending = k > 0;
-            s_job = JOB_NONE;
-            s_span_on = false;
+            if (strcmp(s_cmd, "stats") == 0) {
+                stats_report();
+            } else {
+                s_cmd_pending = k > 0;
+                s_job = JOB_NONE;
+                s_span_on = false;
+            }
         }
     }
     if (s_cmd_pending && pipes_idle() && s_state != ST_EDID) {
@@ -1051,9 +1260,12 @@ static void udl_tick(const UsbHostApi* api) {
         case ST_NOMON:
             if ((int32_t)(api->ticks_ms() - s_nomon_at) >= 0) edid_restart();
             break;
-        case ST_RUN:
-            kick();
+        case ST_RUN: {
+            const bool encoded = kick();
+            burst_end_if_idle(encoded);
+            rest_if_busy(encoded);
             break;
+        }
         default:
             break;
     }
@@ -1061,7 +1273,7 @@ static void udl_tick(const UsbHostApi* api) {
 
 static void udl_status(char* out, uint32_t n) {
     if (!n) return;
-    if (s_mode >= 0) snprintf(out, n, "%ux%u", k_modes[s_mode].w, k_modes[s_mode].h);
+    if (s_mode >= 0) snprintf(out, n, "%ux%u", s_modes[s_mode].w, s_modes[s_mode].h);
     else if (s_state == ST_NOMON) snprintf(out, n, "%s", "no monitor");
     else out[0] = 0;
 }
@@ -1070,7 +1282,7 @@ extern "C" const UsbDriverDesc usbdrv_ops = {
     USB_DRIVER_ABI_POINTER,              // calls the screen socket
     "udl",
     &udl_probe,
-    0,                                    // want: whenever probed
+    &udl_want,
     &udl_start,
     &udl_stop,
     0, 0, 0,                              // busy, park, resume
