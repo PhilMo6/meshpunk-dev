@@ -37,8 +37,8 @@
       never be discovered), on the SAME drive as the destination so the final
       fileman.rename() is one atomic hop;
     * a .version file (version\nlocation\ncategory[\nlocked]\nid=<id>
-      \ntarget=<build target>\ncatalog=<catalog id>) inside the installed
-      dir marks it store-managed and drives update detection;
+      \ntarget=<build target>\ncatalog=<catalog id>[\nresident=1]) inside
+      the installed dir marks it store-managed and drives update detection;
     * callers own any post-install cache refresh (apps.refresh() for apps;
       themes need none — lib/theme rescans on every list/apply).
 
@@ -536,7 +536,9 @@ end
 -- A "target=<build target>" line (same rule) names the ELF build the install
 -- carries; absent on markers written before it. A "catalog=<id>" line (same
 -- rule) names the catalog the install came from ("stable" | "dev" |
--- "custom"); absent on markers written before it.
+-- "custom"); absent on markers written before it. A "resident=1" line (same
+-- rule) says the package has a resident.lua, which lib/apps runs at every
+-- Lua start (start_residents); it reads the line in its registry scan.
 function M.read_version(dir)
     local data = fileman.read(dir .. "/.version")
     if not data then return nil end
@@ -807,14 +809,20 @@ function M.run_install(root, opts)
                     -- can't silently make a locked app removable; target=
                     -- names the build the files are for (the App Library's
                     -- "adds this device's build" check); catalog= the
-                    -- catalog the files came from.
+                    -- catalog the files came from; resident=1 that the
+                    -- package has a resident.lua.
+                    local resident = false
+                    for i = 1, #files do
+                        if files[i] == "resident.lua" then resident = true end
+                    end
                     if not fileman.write(staging .. "/.version",
                         tostring(entry.version or "?") .. "\n" .. loc .. "\n"
                         .. tostring(entry.category or "")
                         .. (entry.locked and "\nlocked" or "")
                         .. "\nid=" .. tostring(entry.id)
                         .. "\ntarget=" .. M.target()
-                        .. "\ncatalog=" .. M.catalog()) then
+                        .. "\ncatalog=" .. M.catalog()
+                        .. (resident and "\nresident=1" or "")) then
                         t:delete()
                         close("Cannot write .version")
                         return

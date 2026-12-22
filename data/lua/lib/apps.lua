@@ -168,18 +168,20 @@ local function folder_key(item) return item.raw_name or item.name end
 -- Registry key for an app: the catalog id from its .version "id=" line
 -- (written at install; format owned by lib/downloader), else the folder
 -- name. The id key is what lets two categories each hold a same-named
--- folder (e.g. a per-protocol "Settings"). Recorded on the item as .id.
+-- folder (e.g. a per-protocol "Settings"). Recorded on the item as .id. The
+-- same read notes its "resident=1" line as .resident (start_residents).
 local function index_key(app)
     local data = fileman.read(app.dir .. "/.version")
     if data then
         for ln in data:gmatch("[^\r\n]+") do
             if ln:sub(1, 3) == "id=" and #ln > 3 then
                 app.id = ln:sub(4)
-                return app.id
+            elseif ln == "resident=1" then
+                app.resident = true
             end
         end
     end
-    return app.name
+    return app.id or app.name
 end
 
 -- (Re)build the registry cache. Call at boot and whenever apps are added/removed.
@@ -383,21 +385,18 @@ function M.start_background(key)
 end
 
 -- ── Resident apps ────────────────────────────────────────────────────────────
--- Apps whose plugin stays loaded through games (a resident plugin,
--- src/plugin/plugin_abi.h). Each one's folder holds resident.lua, which
--- start_residents runs at every Lua start (main.lua: at boot, and after each
--- game, which tears Lua down while the plugin keeps running) with the app's
--- folder: it gives a running plugin its background row back, and at boot
--- (_FIRST_START) starts a stopped one when the app's start-at-boot switch is
--- on.
-local RESIDENTS = { "Web_Remote" }
-
+-- An app that runs on beside the others can ship a resident.lua: the App
+-- Library notes it in the app's .version ("resident=1", lib/downloader), and
+-- start_residents runs it, with the app's folder, at every Lua start
+-- (main.lua: at boot, where _FIRST_START is true, and after each game, which
+-- tears Lua down). What it starts is the app's own choice. Web Remote's gives
+-- its plugin, which stays loaded through games (src/plugin/plugin_abi.h), its
+-- background row back.
 function M.start_residents()
-    for _, name in ipairs(RESIDENTS) do
-        local rec = M.get(name)
-        if rec and rec.dir and fileman.exists(rec.dir .. "/resident.lua") then
+    for _, rec in ipairs(M.all()) do
+        if rec.resident then
             local _, err = fileman.dofile(rec.dir .. "/resident.lua", rec.dir)
-            if err then print("[apps] " .. name .. " resident.lua: " .. tostring(err)) end
+            if err then print("[apps] " .. rec.name .. " resident.lua: " .. tostring(err)) end
         end
     end
 end
