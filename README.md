@@ -461,6 +461,7 @@ MIT
 - LilyGo for the T-Deck hardware
 - Heltec for the WiFi LoRa 32 V4 hardware and Expansion Kit
 - Seeed Studio for the Wio Tracker L2 hardware
+- MeshCore protocol via MeshCore by Scott Powell (rippleradios.com) https://github.com/meshcore-dev/MeshCore (MIT)
 - MTLite's Meshtastic-compatible wire protocol via meshtastic-lite by jstockdale (Off by One) https://github.com/jstockdale/meshtastic-lite (BSD-3-Clause)
 - Emojis from https://github.com/googlefonts/noto-emoji
 - Emoji converted to .bin with ImageMagick

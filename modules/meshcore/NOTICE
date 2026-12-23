@@ -1,0 +1,22 @@
+meshcore.loraproto.elf and meshcore_companion.bleproto.elf - Meshpunk's
+MeshCore module: the LoRa protocol, and the link to the MeshCore phone app
+
+Meshpunk's own files: every file in this folder but LICENSE-MeshCore.
+
+Third-party code compiled into the module:
+
+1. MeshCore 1.19.0 - https://github.com/meshcore-dev/MeshCore
+   Copyright (c) 2025 Scott Powell / rippleradios.com. MIT License
+   (LICENSE-MeshCore in this folder). The protocol itself: the files of its
+   src/ folder that build.ps1 lists, unchanged. punkmesh.* and
+   ble_companion.* follow its companion radio example.
+
+2. Crypto 0.4.0 - https://github.com/rweather/arduinolibs
+   Copyright (C) Southern Storm Software, Pty Ltd. (Rhys Weatherley). MIT
+   License, its text at the top of each of its files.
+
+3. base64 1.4.0 - https://github.com/Densaugeo/base64_arduino
+   Copyright (c) 2016 Densaugeo. MIT License.
+
+None of the three is in this folder: the Meshpunk firmware repository has
+them in lib/.
