@@ -1004,7 +1004,11 @@
 //                  has one; with a single button it opens at its top. In
 //                  every scope that scrolls, the keys bring what lies above
 //                  the topmost focusable child, and below the lowest, into
-//                  view.
+//                  view. A scope with another one pushed over it stays
+//                  where it is scrolled to, and `_nav_pop` gives the focus
+//                  back to the child that had it (on older firmware the
+//                  list under a box glides to its end, and the first child
+//                  in view gets the focus). `preserve` moves nothing.
 #define MESHPUNK_FW_API 17
 
 // BLE companion protocol identity (reported in the DEVICE_INFO frame — see

@@ -14,9 +14,14 @@
 --
 -- opts = { flags = nav.ROLLOVER (default), focus = <child>, preserve = <bool>,
 -- back = <fn> }. `preserve` keeps a scrolled list's position and focuses the
--- first on-screen row instead of snapping to the top. All calls are safe from
--- inside an event handler — the controller defers the unsafe gridnav bits to a
--- safe point.
+-- first row wholly on screen instead of snapping to the top. All calls are safe
+-- from inside an event handler — the controller defers the unsafe gridnav bits
+-- to a safe point.
+--
+-- A scope with another one over it resumes as it was left: where it is scrolled
+-- to, and with the focus on the same child while that is in view. After a list
+-- of nav.list, itself a child of the scope beneath, the first child in view has
+-- the focus.
 --
 -- A box given to nav.push (centred, h = lvgl.SIZE_CONTENT) never outgrows the
 -- screen: it gets a max_height of the screen less 4 px, unless it has one, and

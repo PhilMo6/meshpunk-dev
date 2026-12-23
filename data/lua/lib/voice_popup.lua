@@ -90,8 +90,8 @@ local function close(p)
     local g = lvgl.group.get_default()
     if g:get_focused() == p.box then
         nav.pop()
-        -- The scope beneath resumes on its first visible child; the text box
-        -- the text went into gets the focus back.
+        -- The scope beneath resumes on the child that had the focus, a button
+        -- when that opened the popup; the text box the text went into gets it.
         if p.target and alive(p.target) and p.target:get_parent() == g:get_focused() then
             nav.set_focused(p.target)
         end

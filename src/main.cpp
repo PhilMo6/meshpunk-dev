@@ -1430,12 +1430,16 @@ static int l_screen_hold(lua_State* L) {
 // releases it (nav_back_release); luaTearDown drops them all with the state.
 // `opening`: a box just pushed, whose content is made after the push
 // (nav_box_opened).
+// `focused`: the child that had the focus when another scope was pushed over
+// this one. It may be deleted meanwhile: compared with the container's children
+// (nav_focus_in_view), never followed.
 struct NavScope {
     lv_obj_t *cont;
     lv_gridnav_ctrl_t flags;
     bool armed;
     bool opening;
     int back_ref;
+    const lv_obj_t *focused;
 };
 #define NAV_STACK_MAX 6
 static NavScope nav_stack[NAV_STACK_MAX];
@@ -1501,19 +1505,45 @@ static void nav_keypad_release_reset() {
     }
 }
 
-static lv_obj_t *nav_find_visible_child(lv_obj_t *cont) {
-    int32_t scroll_top = lv_obj_get_scroll_top(cont);
-    int32_t cont_h = lv_obj_get_content_height(cont);
+// The child of a scope that has the focus: gridnav's, or after a touch (which
+// takes gridnav off) the one pressed last. NULL = none.
+static lv_obj_t *nav_focused_child(lv_obj_t *cont) {
+    uint32_t cnt = lv_obj_get_child_count(cont);
+    for (uint32_t i = 0; i < cnt; i++) {
+        lv_obj_t *child = lv_obj_get_child(cont, i);
+        if (lv_obj_has_state(child, LV_STATE_FOCUSED)) return child;
+    }
+    return NULL;
+}
+
+// Give the focus to a child of a gridnav container without moving the container:
+// to `last` when that is still in view, else to the first child in view that is
+// not cut at the top or bottom, else to the first one in view. None in view: none
+// gets it.
+static void nav_focus_in_view(lv_obj_t *cont, const lv_obj_t *last) {
+    lv_point_t at;                            // where a scroll under way will stop
+    lv_obj_get_scroll_end(cont, &at);
+    lv_area_t view;
+    lv_obj_get_content_coords(cont, &view);
+    lv_area_move(&view, at.x - lv_obj_get_scroll_x(cont), at.y - lv_obj_get_scroll_y(cont));
+
+    lv_obj_t *whole = NULL, *cut = NULL;
     uint32_t cnt = lv_obj_get_child_count(cont);
     for (uint32_t i = 0; i < cnt; i++) {
         lv_obj_t *child = lv_obj_get_child(cont, i);
         if (lv_obj_has_flag(child, LV_OBJ_FLAG_HIDDEN)) continue;
         if (!lv_obj_has_flag(child, LV_OBJ_FLAG_CLICKABLE)) continue;
-        int32_t cy = lv_obj_get_y(child);
-        int32_t ch = lv_obj_get_height(child);
-        if (cy + ch > scroll_top && cy < scroll_top + cont_h) return child;
+        lv_area_t a;
+        lv_obj_get_coords(child, &a);
+        if (a.x2 < view.x1 || a.x1 > view.x2 || a.y2 < view.y1 || a.y1 > view.y2) continue;
+        if (child == last) { whole = child; break; }
+        if (!whole && a.y1 >= view.y1 && a.y2 <= view.y2) whole = child;
+        if (!cut) cut = child;
     }
-    return NULL;
+    lv_obj_t *child = whole ? whole : cut;
+    if (!child) return;
+    lv_gridnav_set_focused(cont, child, LV_ANIM_OFF);   // scrolls a cut one into view
+    lv_obj_scroll_to(cont, at.x, at.y, LV_ANIM_OFF);
 }
 
 // A box (centred, as high as its content) can outgrow a small screen: it gets a
@@ -1547,18 +1577,26 @@ static void nav_box_opened(lv_obj_t *box) {
 // the exact, proven sequence the old _nav_setup used. preserve_scroll matters
 // when re-entering a scrolled list (resume / row-select): add to the group and
 // focus BEFORE lv_gridnav_add so the FOCUSED event doesn't snap to child 0, then
-// pin focus to the first on-screen child instead of scrolling back to the top.
+// focus a child in view instead of scrolling back to the top.
+//
+// No scope may leave the group while it has the focus: LVGL then focuses the
+// object before it in the group, and a button that gets the focus scrolls itself
+// into view (the last row of the list just covered, for one). So the scope that
+// goes is taken out after the one that comes has been installed (_nav_push,
+// _nav_pop), and one that is in the group already is not added again
+// (lv_group_add_obj takes it out first).
 static void nav_install(NavScope *s, bool preserve_scroll) {
     if (!s || !s->cont || !lv_obj_is_valid(s->cont)) return;
+    lv_group_t *group = lv_group_get_default();
+    bool in_group = lv_obj_get_group(s->cont) == group;
     if (preserve_scroll) {
-        lv_group_add_obj(lv_group_get_default(), s->cont);
+        if (!in_group) lv_group_add_obj(group, s->cont);
         lv_group_focus_obj(s->cont);
         lv_gridnav_add(s->cont, s->flags);
-        lv_obj_t *vis = nav_find_visible_child(s->cont);
-        if (vis) lv_gridnav_set_focused(s->cont, vis, LV_ANIM_OFF);
+        nav_focus_in_view(s->cont, s->focused);
     } else {
         lv_gridnav_add(s->cont, s->flags);
-        lv_group_add_obj(lv_group_get_default(), s->cont);
+        if (!in_group) lv_group_add_obj(group, s->cont);
         lv_group_focus_obj(s->cont);
     }
     s->armed = true;
@@ -1615,10 +1653,7 @@ void nav_rearm_on_trackball(void) {
     lv_group_focus_obj(kb_top->cont);
     lv_gridnav_add(kb_top->cont, kb_top->flags);
     kb_top->armed = true;
-    lv_obj_t *vis = nav_find_visible_child(kb_top->cont);
-    if (vis) {
-      lv_gridnav_set_focused(kb_top->cont, vis, LV_ANIM_OFF);
-    }
+    nav_focus_in_view(kb_top->cont, NULL);
   }
 }
 
@@ -6240,6 +6275,7 @@ void setupLuaVGL() {
     top->flags = (lv_gridnav_ctrl_t)flags;
     top->armed = false;
     top->opening = false;
+    top->focused = NULL;
     top->back_ref = back_ref;
     nav_install(top, preserve_scroll);
 
@@ -6267,11 +6303,13 @@ void setupLuaVGL() {
 
     nav_check_valid();
     NavScope *top = nav_top();
+    lv_obj_t *covered = NULL;
     if (top && top->cont && lv_obj_is_valid(top->cont)) {
       flush_pending_gridnav();
       if (top->armed) pending_gridnav_remove = top->cont;
-      lv_group_remove_obj(top->cont);
       top->armed = false;
+      covered = top->cont;
+      top->focused = nav_focused_child(covered);
     }
     if (nav_depth >= NAV_STACK_MAX) {                         // overflow guard
       nav_depth = NAV_STACK_MAX - 1;
@@ -6281,9 +6319,12 @@ void setupLuaVGL() {
     s->cont = lobj->obj;
     s->flags = (lv_gridnav_ctrl_t)flags;
     s->armed = false;
+    s->focused = NULL;
     s->back_ref = back_ref;
     s->opening = nav_fit_box(s->cont);
     nav_install(s, preserve_scroll);
+    // After nav_install, see there; its focus events run the apps' handlers.
+    if (covered && covered != s->cont && lv_obj_is_valid(covered)) lv_group_remove_obj(covered);
     if (fobj && fobj->obj && lv_obj_is_valid(fobj->obj))
       lv_gridnav_set_focused(s->cont, fobj->obj, LV_ANIM_OFF);
     return 0;
@@ -6297,12 +6338,13 @@ void setupLuaVGL() {
     nav_keypad_release_reset();
     nav_check_valid();
     NavScope *top = nav_top();
+    lv_obj_t *closing = NULL;
     if (top) {
-      if (top->armed && top->cont && lv_obj_is_valid(top->cont)) {
+      if (top->cont && lv_obj_is_valid(top->cont)) closing = top->cont;
+      if (top->armed && closing) {
         flush_pending_gridnav();
-        pending_gridnav_remove = top->cont;
+        pending_gridnav_remove = closing;
       }
-      if (top->cont && lv_obj_is_valid(top->cont)) lv_group_remove_obj(top->cont);
       top->cont = NULL;
       top->armed = false;
       nav_back_release(top);
@@ -6310,8 +6352,13 @@ void setupLuaVGL() {
     }
     NavScope *below = nav_top();
     if (below && below->cont && lv_obj_is_valid(below->cont)) {
-      nav_install(below, true);  // resume: preserve scroll, pick the visible child
+      // A list left from row-select is a child of the scope beneath, which goes
+      // on at its other controls.
+      if (below->focused == closing) below->focused = NULL;
+      nav_install(below, true);  // resume: the scroll position and the focused child stay
     }
+    // After nav_install, see there; its focus events run the apps' handlers.
+    if (closing && lv_obj_is_valid(closing)) lv_group_remove_obj(closing);
     return 0;
   });
 
