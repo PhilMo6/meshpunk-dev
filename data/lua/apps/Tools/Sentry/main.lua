@@ -4,8 +4,14 @@
   Each trigger has its own settings: whether it is watched, whether it
   sounds the alarm, whether it messages, and its message text. Messages go
   by DM to one contact, chosen from the active protocol's contact list
-  (MeshCore or MT-Lite, through the _lora_proto_* surface); settings live in
-  L:/sentry.cfg.
+  (MeshCore or MT-Lite, through the _lora_proto_* surface); with none chosen
+  nothing is sent and the rest works the same. Settings live in L:/sentry.cfg.
+
+  Log: L:/sentry_log.txt, one line per event (armed, each trigger with what it
+  did, each message sent or refused, disarmed, closed while armed, errors),
+  "2026-12-22 16:13:05 text", or "no clock text" before a time source set the
+  clock. Past LOG_MAX lines the oldest go, down to LOG_KEEP. The Log page shows
+  it, the newest first, and clears it.
 
   Arm starts the arming delay, then the watch. The app watches while its
   screen is shown (the backlight may time out); leaving the app disarms it.
@@ -28,9 +34,15 @@
   takes the start position, then one cycle per check interval; it fires past
   the distance (fixes with HDOP over 5 are skipped).
 
-  Power has no reading on this firmware: _get_battery_mv is the only power
-  binding, and no board reports whether it is plugged in. The trigger is
-  shown as not available.
+  Power: _get_battery_mv's third value, outside power, which follows a plug or
+  an unplug within POWER_LAG seconds (two readings, one every 10 s). The first
+  reading with it arms the trigger; the first one without it after that fires
+  it, and it waits to be plugged in again. The trigger looks from POWER_LAG
+  seconds after Arm was pressed: by then the reading shows every plug and
+  unplug from before. _device_caps().outside_power says how the board tells;
+  "learning" is a board that has not learned its battery reading with a cable
+  in yet (power_dev.h). Absent: the board or its firmware cannot tell, and the
+  trigger is shown as not available.
 
   MeshCore delivers a DM to the first contact whose name STARTS with the
   given name (searchContactsByPrefix, in contact list order); the picker
@@ -47,11 +59,15 @@ local nav   = require("lib/nav")
 local theme = require("lib/theme")
 local sound = require("lib/sound")
 local utils = require("lib/utils")
+local fileman = require("lib/fileman")
 local protopick = require("lib/protopick")
 
 local W, H      = lvgl.HOR_RES(), lvgl.VER_RES()
 local NAME      = "Sentry"                -- title, mic session owner
 local CFG       = "L:/sentry.cfg"
+local LOG       = "L:/sentry_log.txt"
+local LOG_MAX, LOG_KEEP = 250, 200        -- lines
+local LOG_PAGE  = 20                      -- events a page of the Log view shows
 local TICK_MS   = 100                     -- the app timer; every count below is in these ticks
 local TPS       = 1000 // TICK_MS         -- ticks per second
 local MAX_PEERS = 128                     -- _lora_proto_peers' upper bound
@@ -76,9 +92,9 @@ local TRIGGERS = {
     { key = "move",  title = "Movement", watch = "Watch the GPS position",
       text = "Sentry: the device has moved." },
     { key = "power", title = "Power",    watch = "Watch for unplugging",
-      text = "Sentry: the device was unplugged." },
+      text = "Sentry: the device was unplugged.", event = "unplugged" },
     { key = "touch", title = "Touch",    watch = "Watch the screen and keys",
-      text = "Sentry: someone touched the device." },
+      text = "Sentry: someone touched the device.", event = "touched" },
 }
 local TRIG = {}
 for _, t in ipairs(TRIGGERS) do TRIG[t.key] = t end
@@ -87,9 +103,11 @@ for _, t in ipairs(TRIGGERS) do TRIG[t.key] = t end
 local UNAVAILABLE = {
     noise = (not dev.mic or type(_mic_open) ~= "function") and "This device has no microphone." or nil,
     move  = type(_gps_sync_start) ~= "function" and "This firmware has no GPS bindings." or nil,
-    power = "This firmware cannot tell whether the device is plugged in.",
+    power = not dev.outside_power and "This device or its firmware cannot tell whether it is plugged in." or nil,
     touch = nil,
 }
+
+local POWER_LAG    = 21                            -- seconds until a plug or unplug is in the reading
 
 local LEVEL_MIN, LEVEL_MAX = 50, 32767             -- noise threshold bounds (peak level)
 local MOVE_M       = { 25, 50, 100, 250, 500, 1000 }
@@ -211,6 +229,8 @@ local st = {
     test    = false,      -- the noise level test runs (Noise settings view)
     mic     = { open = false, ignore_until = 0, hist = {}, peak = 0, err = nil, retry_at = 0 },
     gps     = nil,        -- { phase, ref, next_tick, seen_running, waited, dist, note }
+    power_from = 0,       -- tick the power trigger looks from (POWER_LAG after Arm)
+    power_seen = false,   -- outside power seen: the power trigger is armed
 }
 
 local function note(text)
@@ -218,6 +238,49 @@ local function note(text)
     local stamp = (now > CLOCK_SET) and (utils.clockHM(now) .. " ") or ""
     st.events[#st.events + 1] = stamp .. text
     if #st.events > 20 then table.remove(st.events, 1) end
+end
+
+-- ── Log ───────────────────────────────────────────────────────────────────────
+
+local function log_read()
+    local lines = {}
+    local f = io.open(LOG, "r")
+    if not f then return lines end
+    local txt = f:read("*a") or ""
+    f:close()
+    for line in txt:gmatch("[^\r\n]+") do lines[#lines + 1] = line end
+    return lines
+end
+
+local log_n = #log_read()                          -- lines in the file
+
+-- True when all of `text` is in the file: file:write returns the bytes written,
+-- fewer on a full drive.
+local function write_all(path, mode, text)
+    local f = io.open(path, mode)
+    if not f then return false end
+    local n = f:write(text)
+    f:close()
+    return n == #text
+end
+
+local function log_event(text)
+    local now = utils.now()
+    local stamp = "no clock"
+    if now > CLOCK_SET then
+        stamp = string.format("%04d-%02d-%02d %02d:%02d:%02d", utils.localTime(now))
+    end
+    if not write_all(LOG, "a", stamp .. " " .. text:gsub("[\r\n]+", " ") .. "\n") then
+        print("[SENTRY] the log could not be written: " .. text)
+        return
+    end
+    log_n = log_n + 1
+    if log_n <= LOG_MAX then return end
+    local lines = log_read()
+    local kept = table.concat(lines, "\n", math.max(1, #lines - LOG_KEEP + 1)) .. "\n"
+    if write_all(LOG .. ".tmp", "w", kept) and fileman.rename(LOG .. ".tmp", LOG) then
+        log_n = math.min(#lines, LOG_KEEP)
+    end
 end
 
 -- ── Hardware seams ────────────────────────────────────────────────────────────
@@ -307,8 +370,9 @@ end
 
 -- ── Messages ──────────────────────────────────────────────────────────────────
 
-local function queue_message(text)
-    st.outbox[#st.outbox + 1] = { text = cut(text, MSG_MAX), tries = 0, next_tick = st.ticks }
+-- `title`: what the log calls the message ("Power").
+local function queue_message(text, title)
+    st.outbox[#st.outbox + 1] = { text = cut(text, MSG_MAX), title = title, tries = 0, next_tick = st.ticks }
 end
 
 -- One send attempt per tick at most, oldest first. MT-Lite refuses a DM
@@ -323,9 +387,12 @@ local function service_outbox()
     if sent then
         table.remove(st.outbox, 1)
         note("Sent to " .. cfg.target_name)
+        log_event(item.title .. " message sent to " .. cfg.target_name)
     elseif item.tries >= SEND_TRIES then
         table.remove(st.outbox, 1)
         note("Not sent: the protocol refused it " .. SEND_TRIES .. " times")
+        log_event(item.title .. " message to " .. cfg.target_name .. " not sent: the protocol refused it " ..
+                  SEND_TRIES .. " times")
     else
         item.next_tick = st.ticks + SEND_RETRY_S * TPS
     end
@@ -350,13 +417,20 @@ local function fire(key, detail)
         return
     end
     st.fired[key] = st.ticks
-    local what = TRIG[key].title .. (detail and (": " .. detail) or "")
-    print("[SENTRY] fire " .. what .. " (alarm " .. onoff(cfg[key .. "_alarm"]) ..
-          ", message " .. onoff(cfg[key .. "_msg"]) .. ")")
+    local t = TRIG[key]
+    local what = t.title .. (detail and (": " .. detail) or "")
+    local alarm = cfg[key .. "_alarm"]
+    local msg   = cfg[key .. "_msg"] and cfg.target_name ~= ""
+    print("[SENTRY] fire " .. what .. " (alarm " .. onoff(alarm) .. ", message " .. onoff(msg) .. ")")
     note(what)
     pcall(_notify_post, NAME .. ": " .. what)
-    if cfg[key .. "_alarm"] then alarm_start(key) end
-    if cfg[key .. "_msg"] then queue_message(compose(key, detail)) end
+    if alarm then alarm_start(key) end
+    if msg then queue_message(compose(key, detail), t.title) end
+    local acts = {}
+    if alarm then acts[#acts + 1] = "alarm" end
+    if msg then acts[#acts + 1] = "message to " .. cfg.target_name end
+    if #acts == 0 then acts[1] = "no alarm, no message" end
+    log_event(t.title .. ": " .. (detail or t.event or "") .. " (" .. table.concat(acts, ", ") .. ")")
 end
 
 -- ── Watchers (run while armed) ────────────────────────────────────────────────
@@ -439,6 +513,18 @@ local function watch_move()
     if g.dist >= cfg.move_m then
         fire("move", string.format("moved %d m, now %.5f,%.5f", math.floor(g.dist + 0.5), lat, lng))
     end
+end
+
+local function plugged_in()
+    local _, _, ext = _get_battery_mv()
+    return ext == true
+end
+
+local function watch_power()
+    if not watching("power") or st.ticks < st.power_from then return end
+    local ext = plugged_in()
+    if st.power_seen and not ext then fire("power", nil) end
+    st.power_seen = ext
 end
 
 local open_code_prompt     -- defined with the views
@@ -622,7 +708,7 @@ local function close_prompt()
     end
 end
 
-local show_main, show_trigger, show_general, show_picker, show_armed
+local show_main, show_trigger, show_general, show_picker, show_armed, show_log
 
 local function disarm()
     st.phase = "idle"
@@ -635,6 +721,7 @@ local function disarm()
     close_prompt()
     note("Disarmed")
     print("[SENTRY] disarmed")
+    log_event("Disarmed")
     show_main()
 end
 
@@ -705,12 +792,7 @@ end
 local function can_arm()
     local any = false
     for _, t in ipairs(TRIGGERS) do
-        if watching(t.key) then
-            any = true
-            if cfg[t.key .. "_msg"] and cfg.target_name == "" then
-                return nil, "Choose who gets the messages (Send to) first."
-            end
-        end
+        if watching(t.key) then any = true end
     end
     if not any then return nil, "Turn on at least one trigger first." end
     return true
@@ -730,6 +812,7 @@ local function arm()
     st.arm_at = st.ticks + cfg.exit_delay * TPS
     st.fired = {}
     st.gps = { phase = "start", ref = nil, next_tick = 0, seen_running = false, waited = 0 }
+    st.power_from, st.power_seen = st.ticks + POWER_LAG * TPS, false
     -- The microphone hardware stays up while armed (_mic_hold): the session
     -- the alarm closes reopens on running hardware.
     if watching("noise") then _mic_hold(NAME, true) end
@@ -748,6 +831,12 @@ local function begin_watch()
     st.phase = "armed"
     if watching("touch") then capture_on() end
     print("[SENTRY] armed")
+    local on = {}
+    for _, t in ipairs(TRIGGERS) do
+        if watching(t.key) then on[#on + 1] = t.title end
+    end
+    log_event("Armed: " .. table.concat(on, ", ") .. "; " ..
+              (cfg.target_name ~= "" and ("messages to " .. cfg.target_name) or "nobody to message"))
     show_armed()
 end
 
@@ -765,7 +854,7 @@ show_main = function()
         for _, t in ipairs(TRIGGERS) do
             row(c, t.title, trigger_state(t.key), function() show_trigger(t.key) end)
         end
-        row(c, "Send to", cfg.target_name ~= "" and cfg.target_name or "(choose)",
+        row(c, "Send to", cfg.target_name ~= "" and cfg.target_name or "(nobody)",
             function() show_picker("") end)
         row(c, "Disarm code", cfg.code ~= "" and "Set" or "None", function(val)
             prompt("Disarm code (empty = none)", "", { max_length = 16, password = true }, function(text)
@@ -781,9 +870,10 @@ show_main = function()
                 show_main()
                 return
             end
-            queue_message(compose("test", nil))
+            queue_message(compose("test", nil), TRIG.test.title)
             note("Test message queued")
         end)
+        row(c, "Log", log_n > 0 and tostring(log_n) or "Empty", function() show_log(1) end)
         ui.event = c:Label { text = "", w = lvgl.PCT(100) }
         ui.refresh = function() set_text(ui.event, last_event()) end
         nav.set_focused(arm_btn)
@@ -883,6 +973,13 @@ show_trigger = function(key)
             end)
             c:Label { text = "Each check runs a GPS sync; the first one after arming takes the start position.",
                       w = lvgl.PCT(100) }
+        elseif key == "power" and not why then
+            c:Label { text = "It arms once the device is plugged in and fires within about 20 s after it is unplugged.",
+                      w = lvgl.PCT(100) }
+            if _device_caps().outside_power == "learning" then
+                c:Label { text = "This device still has to learn what plugged in looks like: leave it plugged into a computer for a minute, or into a charger when its battery is below about 70%.",
+                          text_color = "#ff8844", w = lvgl.PCT(100) }
+            end
         elseif key == "touch" then
             local hint
             local function hint_text()
@@ -1010,6 +1107,62 @@ show_picker = function(filter)
     end)
 end
 
+-- ── Log view ──────────────────────────────────────────────────────────────────
+
+-- "4:13:05 PM" or "16:13:05", as the clock preference says.
+local function clock_text(h, m, s)
+    h = tonumber(h)
+    local ok, fmt = pcall(_clock_fmt_get)
+    if ok and fmt == "12" then
+        return string.format("%d:%s:%s %s", (h + 11) % 12 + 1, m, s, h < 12 and "AM" or "PM")
+    end
+    return string.format("%02d:%s:%s", h, m, s)
+end
+
+-- Page 1 has the newest events; a heading for each day.
+show_log = function(page)
+    local lines = log_read()
+    local pages = math.max(1, (#lines + LOG_PAGE - 1) // LOG_PAGE)
+    page = math.min(page, pages)
+    swap_view(function(v)
+        local c = content_of(v)
+        c:Label { text = "Log", w = lvgl.PCT(70), h = 22 }
+        local back = button(c, "Back", lvgl.PCT(28), 22, function() show_main() end)
+        local head = "Nothing logged yet."
+        if #lines > 0 then
+            head = #lines .. (#lines == 1 and " event" or " events, the newest first")
+            if pages > 1 then head = head .. " (page " .. page .. " of " .. pages .. ")" end
+        end
+        c:Label { text = head, w = lvgl.PCT(100) }
+        local day
+        for i = #lines - (page - 1) * LOG_PAGE, math.max(1, #lines - page * LOG_PAGE + 1), -1 do
+            local d, h, m, s, text = lines[i]:match("^(%d+%-%d+%-%d+) (%d%d):(%d%d):(%d%d) (.*)$")
+            if not d then d, text = "No clock", lines[i]:gsub("^no clock ", "") end
+            if d ~= day then
+                day = d
+                c:Label { text = d, text_color = "#bbbbbb", w = lvgl.PCT(100) }
+            end
+            c:Label { text = (h and (clock_text(h, m, s) .. "  ") or "") .. text, w = lvgl.PCT(100) }
+        end
+        if page > 1 then
+            button(c, "Newer", lvgl.PCT(48), 26, function() show_log(page - 1) end)
+        end
+        if page < pages then
+            button(c, "Older", lvgl.PCT(48), 26, function() show_log(page + 1) end)
+        end
+        if #lines > 0 then
+            button(c, "Clear log", lvgl.PCT(100), 26, function()
+                confirm("Clear the log?", "This deletes all " .. #lines .. " events.", function()
+                    fileman.remove(LOG)
+                    log_n = 0
+                    show_log(1)
+                end)
+            end)
+        end
+        nav.set_focused(back)
+    end)
+end
+
 -- ── Armed screen ──────────────────────────────────────────────────────────────
 
 local function noise_line()
@@ -1033,10 +1186,32 @@ local function move_line()
     return s
 end
 
+local function power_line()
+    if not watching("power") then return nil end
+    if st.power_seen then return "Power: plugged in, watching" end
+    if plugged_in() then return "Power: plugged in, checking" end
+    return "Power: plug in to arm this trigger"
+end
+
 local function touch_line()
     if not watching("touch") then return nil end
     if st.entry then return "Touch: grace period running" end
     return "Touch: watching"
+end
+
+-- Nobody chosen under Send to, while a watched trigger would message.
+local function message_line()
+    if cfg.target_name ~= "" then return nil end
+    local msg, silent = false, {}
+    for _, t in ipairs(TRIGGERS) do
+        if watching(t.key) and cfg[t.key .. "_msg"] then
+            msg = true
+            if not cfg[t.key .. "_alarm"] then silent[#silent + 1] = t.title end
+        end
+    end
+    if not msg then return nil end
+    if #silent == 0 then return "Messages: nobody chosen, alarm only" end
+    return "Messages: nobody chosen; no alarm either, only logged: " .. table.concat(silent, ", ")
 end
 
 local function standby_line()
@@ -1095,11 +1270,10 @@ show_armed = function()
                 end
             end
             local lines = {}
-            for _, fn in ipairs({ noise_line, move_line, touch_line }) do
+            for _, fn in ipairs({ noise_line, move_line, power_line, touch_line, message_line }) do
                 local s = fn()
                 if s then lines[#lines + 1] = s end
             end
-            if watching("power") then lines[#lines + 1] = "Power: watching" end
             if #st.outbox > 0 then lines[#lines + 1] = "Message: sending (" .. #st.outbox .. " waiting)" end
             local sb = standby_line()
             if sb then lines[#lines + 1] = sb end
@@ -1123,6 +1297,7 @@ local function tick_body()
     elseif st.phase == "armed" then
         watch_noise()
         watch_move()
+        watch_power()
         watch_touch()
         watch_entry()
     end
@@ -1150,6 +1325,7 @@ apps.add_timer { period = TICK_MS, cb = function()
             last_err = err
             print("[SENTRY] " .. err)
             note("Error: " .. err)
+            pcall(log_event, (was_watching and "Stopped by an error: " or "Error: ") .. err)
         end
         main_note = "Stopped by an error: " .. err
         pcall(close_prompt)
@@ -1161,13 +1337,18 @@ end }
 -- with the touch trigger on (the home chord), the touch message goes out
 -- now: one send attempt, no retries once the app is gone.
 apps.set_on_close(function()
-    if st.phase == "armed" and watching("touch") then
-        local what = TRIG.touch.title .. ": the app was closed while armed"
-        pcall(_notify_post, NAME .. ": " .. what)
-        if cfg.touch_msg and cfg.target_name ~= "" then
-            pcall(_lora_proto_send_text, cfg.target_name,
-                  cut(compose("touch", "the app was closed while armed"), MSG_MAX))
+    if st.phase == "armed" then
+        local said = "Closed while armed"
+        if watching("touch") then
+            local what = TRIG.touch.title .. ": the app was closed while armed"
+            pcall(_notify_post, NAME .. ": " .. what)
+            if cfg.touch_msg and cfg.target_name ~= "" then
+                local ok, sent = pcall(_lora_proto_send_text, cfg.target_name,
+                                       cut(compose("touch", "the app was closed while armed"), MSG_MAX))
+                said = said .. "; Touch message to " .. cfg.target_name .. (ok and sent and " sent" or " not sent")
+            end
         end
+        pcall(log_event, said)
     end
     st.phase = "idle"
     capture_off()
