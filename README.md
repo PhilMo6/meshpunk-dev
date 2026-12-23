@@ -18,9 +18,10 @@ MeshPunk website and web flasher: https://philmo6.github.io/meshpunk/
 
 | Device | PlatformIO env | Inputs |
 | --- | --- | --- |
-| LilyGo T-Deck | `meshpunk` | Keyboard, trackball, touchscreen |
+| LilyGo T-Deck | `meshpunk_tdeck` | Keyboard, trackball, touchscreen |
 | Heltec V4 + Expansion Kit V2 | `meshpunk_heltec` | Touchscreen only |
 | Seeed Wio Tracker L2 | `meshpunk_wio_l2` | Touchscreen, WAKE button |
+| LilyGo T-Display P4 | `meshpunk_p4` | Touchscreen, BOOT button, optional keyboard |
 
 Device-specific code lives behind a per-subsystem backend (`src/input`,
 `src/display`, `src/audio`, `src/power`, `src/gps`), so the rest of the
@@ -49,6 +50,7 @@ your hardware.
 - Web browser! Installs from the App Library's Network category. Real pages over HTTP and verified HTTPS, rendered as clean readable text while they download — forms, section links, images, bookmarks, history and find-in-page, with small-web search engines built in. No JavaScript.
 - Web Remote (Tools, from the App Library): the device's screen in any web browser on the same network, games included, with the browser's keyboard, mouse, touch and wheel as the device's own input. A PIN guards it; it is plain HTTP, so use it on a network you trust.
 - Lua games! Comes with Flappy Bird, Snake, and Scorched Earth (all games are in progress of development)
+- LoRaGotchi DX (Games, from the App Library): a virtual pet fed by the messages, delivery receipts and adverts that reach your device. Pets can visit each other's tanks over the mesh. It needs MeshCore. Ported with permission from LoRaGotchi DX by Robert Rayner (M0YNW) and others, see [Credits](#credits).
 - Elf file loader
 - Doom! Now with music and sound effects! you must provide your own .wad files. PWADs require a valid IWAD. Place doom wads onto SD card.
 - Pico8 emulator, same as doom you must provide your own .p8 or .png pico8 carts. (thanks to https://github.com/mintylinux)
@@ -60,23 +62,24 @@ your hardware.
 - DOS emulator! A full 386 PC with VGA, Adlib, Sound Blaster and a PS/2 mouse, running real DOS from .img disk images — or point it at a folder of games on your SD card and it becomes a writable C: drive. No disks yet? The app's **Download DOS** button fetches ready-made FreeDOS boot disks straight to the device over WiFi. The trackball works as a mouse (with a DOS mouse driver loaded) or as arrow keys.
 - MP3 music player with a tag-based library, playlists, and auto-organizing by artist/album
 - Background apps — music keeps playing while you use the rest of the device
-- USB host support (Tools > USB Host): plug devices in — a USB-C audio adapter (routes all device audio), a gamepad (map it to controls for any game via the Games > Gamepad app), a mouse (moves focus, click selects), a keyboard, a thumb drive (browsable as the `U:` drive), a webcam (photos with the Camera app, QR codes with the QR Scanner app) or a microphone (for Recorder, Voice to Text and Sentry) — several at once through a USB hub. Gamepad, mouse, link-cable, webcam and microphone drivers are downloads from the App Library: an app that needs one brings it, and Tools > USB Host offers the driver of an accessory that has none. **Whether the device powers the accessory depends on the board — see [USB accessories](#usb-accessories).**
+- USB host support (Tools > USB Host): plug devices in — a USB-C audio adapter (routes all device audio), a gamepad (map it to controls for any game via the Games > Gamepad app), a mouse (moves an on-screen arrow, clicks and scrolls), a keyboard, a thumb drive (browsable as the `U:` drive), a webcam (photos with the Camera app, QR codes with the QR Scanner app) or a microphone (for Recorder, Voice to Text and Sentry) — several at once through a USB hub. Gamepad, mouse, link-cable, webcam and microphone drivers are downloads from the App Library: an app that needs one brings it, and Tools > USB Host offers the driver of an accessory that has none. **Whether the device powers the accessory depends on the board — see [USB accessories](#usb-accessories).**
 - Themes! make Meshpunk look the way you want. 15 themes are included!
 - File manager (Tools > Files) for both internal flash and SD
 - App Library — browse and install apps and themes straight from GitHub over WiFi, and update the ones you already have, no reflash needed
 - On-device firmware updates (Settings > Firmware) — install new releases over WiFi or from the SD card, no computer needed; see [Updating on the device](#updating-on-the-device)
 - Flasher app (Tools > Flasher) — flash ESP32 firmware onto another device over a USB cable, from the device itself: MeshPunk, MeshCore, Meshtastic or any image, with partition backup and restore
 - Display orientation (Settings > Device) — landscape or portrait, a quarter turn at a time; the apps follow
+- Battery limits (Settings > Power) — a warning at 15% and a safe power off at 5%, both adjustable. A 60 second countdown comes first, a running game is closed so it saves, and plugging in cancels it
 
 
 ## Installation 
 
-1. Download the release file you want to install from the release page. **Releases are built per device — the filenames carry the board name** (`meshpunk-tdeck-<version>-…` / `meshpunk-heltec_v4-<version>-…` / `meshpunk-wio_l2-<version>-…`); a build for the wrong board will not run correctly.
-- For a first-time install download the -merged.bin file
-- For updates you no longer need a computer: Settings > Firmware on the device checks GitHub over WiFi and installs the new release, or installs a -firmware.bin copied to the SD card (see "Updating on the device" below). Flashing the -firmware.bin here works too: it updates the firmware AND refreshes MeshPunk's bundled files automatically on the next boot (your settings and messages are kept)
-2. Go to https://meshcore.io/flasher scroll to bottom and click on Custom Firmware
-3. Select the firmware release you downloaded. If it is the merged firmware it will erase your filesystem to replace it with the Meshpunk one! The flasher will give you a warning about this.
-4. Flash the firmware and wait. The MeshPunk logo shows while the device starts up; the first start after an install also unpacks the bundled files, which takes about a minute, then restarts once before the home screen appears.
+1. Open the MeshPunk web flasher in Chrome or another compatible Chromium browser on a computer: https://philmo6.github.io/meshpunk/flash/
+2. Connect the device with a USB cable and pick your device, the build (Dev for this repo's builds, or Stable) and the install type. **Releases are built per device** — a build for the wrong board will not run correctly. Fresh install is for a first-time install: it erases the device and replaces its filesystem with the MeshPunk one! Update replaces the firmware and keeps your settings and messages.
+- For updates you no longer need a computer: Settings > Firmware on the device checks GitHub over WiFi and installs the new release, or installs a -firmware.bin copied to the SD card (see "Updating on the device" below).
+- The meshcore.io flasher works too on the T-Deck, Heltec V4 and Wio Tracker L2: download the release file for your device from the release page (the filenames carry the board name, `meshpunk-tdeck-<version>-…` / `meshpunk-heltec_v4-<version>-…` / `meshpunk-wio_l2-<version>-…`), go to https://meshcore.io/flasher, scroll to the bottom and click on Custom Firmware. The -merged.bin is for a first-time install and erases your filesystem to replace it with the MeshPunk one; the -firmware.bin updates the firmware AND refreshes MeshPunk's bundled files automatically on the next boot (your settings and messages are kept).
+3. Click the flash button, choose the device's port and wait for the flasher to finish.
+4. The MeshPunk logo shows while the device starts up; the first start after an install also unpacks the bundled files, which takes about a minute, then restarts once before the home screen appears.
 5. It is highly suggested to use a SD card to persist your mesh and firmware settings.
 6. Go to the radio settings and set them to your local default.
 7. Set your extra settings, RX boost, Contact Overwrite, and Message Repeat
@@ -141,8 +144,8 @@ Notes:
 The LoRa protocol is not baked into the firmware — it runs as an installable protocol package:
 
 - **MeshCore** comes preinstalled and is the default; everything works out of the box.
-- **MTLite**, a Meshtastic-compatible protocol, installs from the App Library's LoRa Protocols category over WiFi — installing it offers its Messenger, Radio, Notifications and Identity apps, which land in an MTLite launcher category. It speaks to standard Meshtastic networks: channels with PSKs, encrypted direct messages, node discovery, positions on the Map. Share or join a whole network the official way with a channel URL — the device generates the QR code for a phone to scan, or imports a pasted link.
-- Pick the boot protocol in **Settings > Lora**. The switch happens at the next reboot, and each protocol keeps its own messages and settings — nothing mixes.
+- **MTLite**, a Meshtastic-compatible protocol, installs from the App Library's Protocols category over WiFi — installing it offers its Messenger, Radio, Notifications and Identity apps, which land in an MTLite launcher category. It speaks to standard Meshtastic networks: channels with PSKs, encrypted direct messages, node discovery, positions on the Map. Share or join a whole network the official way with a channel URL — the device generates the QR code for a phone to scan, or imports a pasted link.
+- Pick the protocol in **Settings > Lora**. It switches at once, without a restart: open apps close and music stops, as when a game starts, and the page then says how the switch went. Your choice also runs at every start. Each protocol keeps its own messages and settings — nothing mixes.
 - "None" is a real choice: the device boots with the LoRa radio parked and everything else works.
 - If the selected protocol is not installed, the device boots with the radio off and says so with a notification — nothing is substituted silently.
 
@@ -242,7 +245,7 @@ The App Library (top-level app) installs apps and themes onto your device over W
 
 A dev firmware (this repo's builds) reads Dev by default, a release reads Stable; the button beside Refresh switches, and the title reads "App Library - Dev" while Dev is in use. An app installed from the other catalog in a newer version shows as installed, and its page offers this catalog's version ("Install v1.2.0 from Stable").
 
-Apps are grouped by category; when an installed app or theme is behind the catalog an **Updates** list appears at the top. Themes have their own pinned category next to LoRa Protocols, with Apply right in the detail menu (Settings > Theme stays the quick picker for switching). Every app and theme that ships with the firmware is tracked here too, so even preinstalled ones can be updated OTA. Contributions (your own apps and themes) are welcome via pull request — see that repo's README.
+Apps are grouped by category; when an installed app or theme is behind the catalog an **Updates** list appears at the top. Themes have their own pinned category next to Protocols, with Apply right in the detail menu (Settings > Theme stays the quick picker for switching). Every app and theme that ships with the firmware is tracked here too, so even preinstalled ones can be updated OTA. Contributions (your own apps and themes) are welcome via pull request — see that repo's README.
 
 System apps (App Library, Files, Map, Messenger, and the Settings pages) are non-removable, but can still be updated.
 
@@ -326,7 +329,7 @@ Which of these you have depends on the board:
 - **Touchscreen** — tap to interact with elements directly. Present on every supported board, and the primary input on a board without a keyboard or trackball
 - **Trackball** (T-Deck) — roll to move focus between elements, click to select
 - **WASD keys** (boards with a keyboard) — `W`/`A`/`S`/`D` mirror trackball directions (up/left/down/right). When a text input is focused, WASD type normally instead
-- **USB keyboard / mouse / gamepad** — attached through Tools → USB Host, these drive focus exactly as a trackball does, which is how a touch-only board gets key-driven navigation
+- **USB or Bluetooth keyboard, mouse or gamepad** — a keyboard's arrow keys and a gamepad move focus as the trackball does, which is how a touch-only board gets key-driven navigation; a mouse moves an on-screen arrow and clicks what it points at. USB ones attach through Tools → USB Host, Bluetooth ones through **Bluetooth Input** (see [Radio protocols](#radio-protocols))
 
 Trackball and WASD share a configurable sensitivity setting (Device Settings → Trackball) that controls the minimum time between accepted direction inputs (0–500ms). That setting only applies to boards that have them.
 
@@ -354,6 +357,7 @@ These require a built-in keyboard (a USB keyboard covers most of them too); on a
 - **Alt + Mic (while typing)** — emoji search: opens a popup over the whole emoji set (page through it, or jump by hex codepoint — e.g. `1F600` for smileys). Tapping an emoji inserts it into the text field you were typing in; the popup stays open for multiple inserts until Close (or `Alt`+`Mic` again). Use it for emojis you haven't assigned to a key.
 - **Sym (tap-to-latch)** — with the optional latch mode (Settings → Device → Keyboard), a clean tap of `Sym` latches the symbol layer until the next tap; holding `Sym` while typing stays momentary. WASD navigation pauses while latched (the keys resolve to symbols) — tap `Sym` again to resume.
 - **Alt + Backspace (hold ~1.5s)** — quit to home: closes the current app and returns to the launcher home page. The same chord quits a running native game (Doom, GameBoy, PICO-8, DOS) back to the launcher — each game launcher's `?` button shows it alongside the game's controls.
+- **Esc, or Shift + Backspace on the built-in keyboard** — Back: closes the on-screen keyboard, the popup or panel that is open, or the screen you are on, as its own Back, Close or Cancel button would. On an app's main screen it presses the app's own Home or Quit.
 - **`q`** — backs out of selection modes: message selection in a chat, row-select lists, and the Map app.
 - **Enter (in a chat)** — sends the message. Long-press the message input to open the clipboard menu (paste copied contact cards and text).
 
@@ -460,7 +464,7 @@ MIT
   - Cameron L — https://github.com/mueslimak3r
 - LuaVGL by XuNeo: https://github.com/XuNeo/luavgl
 - LVGL: https://lvgl.io/
-- LilyGo for the T-Deck hardware
+- LilyGo for the T-Deck and T-Display P4 hardware
 - Heltec for the WiFi LoRa 32 V4 hardware and Expansion Kit
 - Seeed Studio for the Wio Tracker L2 hardware
 - MeshCore protocol via MeshCore by Scott Powell (rippleradios.com) https://github.com/meshcore-dev/MeshCore (MIT)
@@ -493,6 +497,10 @@ MIT
 - Pyxel games via a C port of the Pyxel engine by Takashi Kitao https://github.com/kitao/pyxel (MIT)
    Python by MicroPython (MIT) (c) Damien P. George and contributors https://micropython.org
    PNG and ZIP support via LodePNG (zlib) by Lode Vandevenne
+- LoRaGotchi DX, the virtual pet, ported with permission https://github.com/DarkButterfly85/LoRagotchi-DX (MIT)
+   by Robert Rayner (M0YNW), DrToxic, DarkButterfly85, flackrat, pelgraine, Aries Thorne,
+   Todd Steinhauer and Wolf Reactive Systems / FEAR REACTIVE
+- USB display driver: its DisplayLink protocol handling follows Pico_USB_Disp by Hideto Kikuchi (PJラボ) https://github.com/htlabnet/Pico_USB_Disp (MIT)
 - LR2021 patch RAM (PRAM) by Semtech, from https://github.com/Lora-net/usp (The Clear BSD License, notice below)
 
 ### Semtech LR2021 patch RAM

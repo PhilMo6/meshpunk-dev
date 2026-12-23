@@ -8,7 +8,7 @@ local build = dev.name ~= "" and dev.name or "your device"
 local body = [[
 Releases are on the MeshPunk GitHub releases page. Builds are per device: the files for this device have ]] .. build .. [[ in their name, and another device's build will not run correctly on this one.
 
-- First install: download the -merged.bin and flash it at meshcore.io/flasher (bottom of the page, Custom Firmware). Note: it replaces the filesystem with MeshPunk's - the flasher warns about this.
+- First install: open philmo6.github.io/meshpunk/flash in Chrome or another compatible Chromium browser on a computer, connect this device by USB, then pick it, a build and Fresh install. Note: this erases the device and replaces the filesystem with MeshPunk's.
 
 - Updates: Settings > Firmware checks GitHub over WiFi and installs the new release from the device, or installs a -firmware.bin copied to the SD card; no computer needed. The firmware AND the bundled files are refreshed on the next boot; your settings and messages are kept. Flashing the -firmware.bin by USB does the same.
 
