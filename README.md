@@ -408,7 +408,7 @@ An accessory with its own power supply or battery works without any adapter. So 
 
 ### USB drive mode
 
-Tools → USB Drive shares the SD card with a PC: plug the device into the PC, press **Start sharing**, and it appears as a removable USB drive (~1 MB/s on the ESP32-S3 boards, whose USB is full-speed; the T-Display P4 shares over high-speed USB from its OTG USB-C port, not the serial one). While sharing, the PC owns the card exclusively: apps lose the SD drive and the mesh radio pauses. Eject the drive on the PC, then press **Stop** (or just leave the app) — the card remounts and the mesh resumes. Internal files can be shared by copying them to SD in Tools → Files first. On the ESP32-S3 boards, USB **host** mode (Tools → USB Host) needs a reboot after a drive session; on the T-Display P4 the two modes take turns — stop one before starting the other.
+Tools → USB Drive shares the SD card with a PC: plug the device into the PC, press **Start sharing**, and it appears as a removable USB drive (~0.25 MB/s on the ESP32-S3 boards, whose USB is full-speed; the T-Display P4 shares over high-speed USB from its OTG USB-C port, not the serial one). While sharing, the PC owns the card exclusively: apps lose the SD drive and the mesh radio pauses. Eject the drive on the PC, then press **Stop** (or just leave the app) — the card remounts and the mesh resumes. Internal files can be shared by copying them to SD in Tools → Files first. On the ESP32-S3 boards, USB **host** mode (Tools → USB Host) needs a reboot after a drive session; on the T-Display P4 the two modes take turns — stop one before starting the other.
 
 ### SD card wear protection
 

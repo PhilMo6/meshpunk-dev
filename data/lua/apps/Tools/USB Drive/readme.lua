@@ -4,7 +4,7 @@ local p4 = dev.name == "tdisplay_p4"
 local body = p4 and [[
 Shares the SD card with a PC. Plug the OTG USB-C port - not the serial one - into the PC, press Start sharing, and the card appears as a removable USB drive over high-speed USB.
 ]] or [[
-Shares the SD card with a PC. Plug the device into the PC, press Start sharing, and the card appears as a removable USB drive - about 1 MB/s, because the chip's USB is full-speed.
+Shares the SD card with a PC. Plug the device into the PC, press Start sharing, and the card appears as a removable USB drive, at about 0.25 MB/s.
 ]]
 
 body = body .. [[

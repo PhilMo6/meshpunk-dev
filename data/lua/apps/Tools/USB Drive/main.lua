@@ -14,9 +14,11 @@ local apps  = require("lib/apps")
 local nav   = require("lib/nav")
 local theme = require("lib/theme")
 
+local p4 = _device_caps().name == "tdisplay_p4"
+
 -- The T-Display P4's USB console is a separate UART bridge, so its serial
 -- link stays up while the OTG port is shared.
-local serial_note = (_device_caps().name == "tdisplay_p4") and "" or " USB serial off."
+local serial_note = p4 and "" or " USB serial off."
 
 local root = apps.new_root()
 root:set { w = lvgl.HOR_RES(), h = lvgl.VER_RES(), pad_all = 0, border_width = 0, bg_opa = 0 }
@@ -55,8 +57,11 @@ local function fmt_bytes(n)
     return string.format("%.0f KB", n / 1024)
 end
 
+-- The speed is the ESP32-S3 boards'; the T-Display P4 shares over high-speed
+-- USB.
 local status = content:Label {
-    text = "Shares the SD card with a PC as a\nUSB thumb drive (~1 MB/s).\nApps lose the card and the mesh\npauses while sharing.",
+    text = "Shares the SD card with a PC as a\nUSB thumb drive" .. (p4 and "" or " (~0.25 MB/s)") ..
+        ".\nApps lose the card and the mesh\npauses while sharing.",
     w = lvgl.PCT(100), h = 64,
 }
 local card_lbl = content:Label { text = "", w = lvgl.PCT(100), h = 16 }
