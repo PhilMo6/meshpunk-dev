@@ -105,6 +105,11 @@ if dev.usb_mic then
 ]]
 end
 
+if fw17 then
+    body = body .. [[- Monitor: a USB 2.0 display adapter with a DisplayLink DL-1x0 or DL-1x5 chip shows the device's screen on a monitor, apps and games alike. Its driver, USB display, is in the App Library.
+]]
+end
+
 if p4 and not fw17 then
     body = body .. [[
 
@@ -113,7 +118,7 @@ elseif fw17 then
     body = body .. [[
 
 DRIVERS
-The keyboard, audio adapter and thumb drive drivers are part of the firmware. The gamepad, mouse, link cable and webcam drivers]] ..
+The keyboard, audio adapter and thumb drive drivers are part of the firmware. The gamepad, mouse, link cable, webcam and display adapter drivers]] ..
         (dev.usb_mic and [[, and the USB microphone driver,]] or "") .. [[ are downloads from the App Library. An app that needs one installs it along with the app. When an accessory is plugged in whose driver is missing, an "Install driver" button appears under the device list (WiFi must be on): press it and pick where the driver goes, the internal drive (recommended: it loads without the SD card) or the SD card, and the accessory works without being plugged in again. Cancel installs nothing. When its driver is installed in an older version that no longer serves it, the button offers the update ("Update driver") instead. USB drivers lists the installed drivers and the ones in the App Library; a driver removed or disabled there stops serving at the next plug. A driver that has settings shows an Options button there: pick a choice and it is saved, and applied at once when the driver is running and can take it; otherwise it takes effect the next time the device is plugged in or host mode starts.]]
 else
     body = body .. [[

@@ -1,0 +1,22 @@
+udl.drv.elf - Meshpunk's USB driver module for DisplayLink DL-1x0 / DL-1x5
+USB display adapters
+
+Meshpunk's own files: main.cpp, usb_shim.h, build.ps1, match, options.
+
+main.cpp follows the DisplayLink protocol handling of
+
+  Pico_USB_Disp - https://github.com/htlabnet/Pico_USB_Disp
+  (src/usb_disp_prot_dl-1xx.cpp and its protocol notes)
+  Copyright (c) 2026 Hideto Kikuchi / PJラボ (@pcjpnet)
+  MIT License (LICENSE in this folder, as that project publishes it, with
+  its notice on Pico-PIO-USB: the driver uses nothing of that part).
+
+None of that project's files is in this folder. Rewritten from it for
+Meshpunk's driver ABI (src/usb/usb_driver_abi.h): the channel select with the
+standard key, the EDID read, the vendor descriptor's pixel limit, the mode
+set (its registers, their order and the shift-register coding of the timing
+counts) and the bulk commands (register write, run-length write, copy inside
+the adapter's memory, flush).
+
+Facts were also checked against the Linux kernel's udl driver
+(drivers/gpu/drm/udl, GPL-2.0). No code of it is used.

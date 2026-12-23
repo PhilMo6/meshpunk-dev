@@ -71,7 +71,7 @@ A full- or low-speed accessory behind a high-speed hub (a keyboard, mouse or gam
     else
         body = body .. [[
 
-This chip's USB has 8 channels and every device takes two or three, so a hub with two accessories fits; a third one may get no driver.
+This chip's USB has 8 channels. A hub takes two, a keyboard, a mouse or a display adapter two, most gamepads two or three, so a hub with two or three accessories fits. A device whose driver finds no free channel waits, and starts by itself when one is free. Some hubs bring devices of their own, such as a card reader or a network chip, and those take channels too: USB devices in Tools > USB Host switches them off and keeps them off.
 ]]
     end
 elseif p4 then
@@ -109,6 +109,10 @@ elseif p4 then
     body = body .. [[- Webcam: photos with Tools > Camera, from the App Library. It needs the MJPEG format, which nearly every webcam has.
 ]]
 end
+if fw17 then
+    body = body .. [[- Monitor: the device's screen, apps and games alike, on a monitor behind a USB 2.0 display adapter with a DisplayLink DL-1x0 or DL-1x5 chip (older USB to DVI and USB to VGA adapters; newer DisplayLink chips do not work). Its driver, USB display, is in the App Library. The monitor's own mode is used; Options in the USB drivers list of Tools > USB Host picks another.
+]]
+end
 if fw17 and not p4 then
     body = body .. [[
 
@@ -125,7 +129,7 @@ elseif fw17 then
     body = body .. [[
 
 DRIVERS
-The keyboard, audio adapter and thumb drive drivers are part of the firmware. The gamepad, mouse, link cable and webcam drivers are downloads from the App Library: an app that needs one installs it along with the app, and when an accessory is plugged in whose driver is missing, Tools > USB Host offers to install it (WiFi must be on), on the internal drive or the SD card as you pick; the accessory then works without being plugged in again. It offers the update the same way when the installed driver is an older version that no longer serves the accessory. USB drivers in that app lists the installed drivers and the ones in the App Library.
+The keyboard, audio adapter and thumb drive drivers are part of the firmware. The gamepad, mouse, link cable, webcam and display adapter drivers are downloads from the App Library: an app that needs one installs it along with the app, and when an accessory is plugged in whose driver is missing, Tools > USB Host offers to install it (WiFi must be on), on the internal drive or the SD card as you pick; the accessory then works without being plugged in again. It offers the update the same way when the installed driver is an older version that no longer serves the accessory. USB drivers in that app lists the installed drivers and the ones in the App Library.
 ]]
 else
     body = body .. [[

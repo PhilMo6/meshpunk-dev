@@ -17,8 +17,11 @@
 # float ABI (rv32imafc, ilp32f), -mno-relax, and no -lgcc (the toolchain's
 # libgcc.a is not position-independent: every builtin comes from
 # driver_exports[]).
-# Not published to the Dev catalog repo: the driver is tested from the
-# boards' drives until its catalog entry is made.
+#
+# Both builds are published to the Dev catalog repo (meshpunk-apps-dev beside
+# this repo): the driver's package, drivers/udl (the module, match and
+# options), and the module-src mirror, module-src/udl. No board preinstalls
+# this driver.
 param(
     [ValidateSet("s3idf5", "rv32")]
     [string]$Arch = "s3idf5"
@@ -103,3 +106,29 @@ if ($ops) {
 Write-Host ""
 Write-Host "Memory image (the driver pool holds 96 KB for every loaded driver):"
 & $READELF -W -l $OUT | Select-String "LOAD"
+
+$name = Split-Path -Leaf $OUT
+$apps = Join-Path $PSScriptRoot "..\..\..\meshpunk-apps-dev"
+if (Test-Path $apps) {
+    $pkg = Join-Path $apps "drivers\udl"
+    $src = Join-Path $apps "module-src\udl"
+    foreach ($d in @($pkg, $src)) {
+        if (-not (Test-Path $d)) { New-Item -ItemType Directory $d | Out-Null }
+    }
+    Copy-Item $OUT (Join-Path $pkg $name) -Force
+    foreach ($f in @("match", "options")) {
+        Copy-Item $f (Join-Path $pkg $f) -Force
+    }
+    foreach ($f in @("main.cpp", "usb_shim.h", "match", "options", "build.ps1", "NOTICE", "LICENSE")) {
+        Copy-Item $f (Join-Path $src $f) -Force
+    }
+    if ($Arch -eq "s3idf5") {
+        $idst = Join-Path $src "idf5"
+        if (-not (Test-Path $idst)) { New-Item -ItemType Directory $idst | Out-Null }
+        Copy-Item $OUT (Join-Path $idst $name) -Force
+    } else {
+        Copy-Item $OUT (Join-Path $src $name) -Force
+    }
+    Write-Host ""
+    Write-Host "Published $name to drivers\udl and module-src\udl"
+}
