@@ -21,12 +21,16 @@
 #include <Arduino.h>
 #include <driver/gpio.h>     // gpio_hold_en (standby pad holds)
 #include <driver/rtc_io.h>
+#include <driver/usb_serial_jtag.h>   // usb_serial_jtag_is_connected
 #include <esp_sleep.h>
 #include <esp_system.h>      // esp_reset_reason
+#include <stdlib.h>          // abs
+#include <string.h>          // memmove
 
 #include "power_dev.h"
 #include "../boards/punk_heltec_board.h"   // PunkHeltecBoard, board
 #include "../boards/board_pins.h"   // PIN_BOOT_BTN
+#include "../meshpunk_sync.h"   // SLog
 
 #define HELTEC_VEXT_CTRL   40   // P-FET gate: LOW = Vext rail ON
 #define HELTEC_VGNSS_CTRL  42   // P-FET gate: LOW = GNSS rail ON
@@ -57,9 +61,113 @@ uint16_t power_dev_battery_mv(void) {
   return board.getBattMilliVolts();
 }
 
-// No fuel gauge, and no charger or VBUS signal reaches the ESP32-S3.
-int  power_dev_battery_soc(void)     { return -1; }
-bool power_dev_external_power(void)  { return false; }
+// No fuel gauge.
+int power_dev_battery_soc(void) { return -1; }
+
+// No charger or VBUS signal reaches the ESP32-S3, but a cable holds the
+// battery reading at one level, whatever the load and the charge, above what
+// the cell gives without it: read on one board, 4067 to 4096 mV with a cable
+// and 4032 mV at most without. Each board's ADC puts that level a few percent
+// elsewhere, so the board learns its own (learn_cable_level) and main.cpp
+// keeps it in firmware_prefs.
+//
+// Outside power is two readings in a row at most CABLE_BELOW_MV under that
+// level, or a computer on the USB port.
+#define CABLE_BELOW_MV  40
+#define CABLE_RISE_MV   100    // a cable going in; a load change makes 69 mV at most
+#define CABLE_DROP_MV   25     // the known level moves down by at most this at a time
+#define CABLE_FLAT_MV   15     // readings this close together are one level
+#define CABLE_MIN_MV    3990   // the charger's 4200 mV, read 5 % low ...
+#define CABLE_MAX_MV    4410   // ... and 5 % high
+#define CABLE_SAVE_MV   10     // stored again once it moved this far
+#define CABLE_MINUTE    6      // readings in a minute (BATT_SAMPLE_MS)
+#define CABLE_HIST      8
+
+static uint16_t s_hist[CABLE_HIST];   // the last readings, the newest first
+static int      s_hist_n  = 0;
+static int      s_rise    = 0;        // readings left of the minute after a rise
+static int      s_certain = 0;        // readings in a row with a cable in for certain
+static bool     s_at      = false;    // the last reading was at the cable level
+static int      s_same    = 0;        // readings in a row on that side of it
+static uint16_t s_level   = 0;        // the cable level (0: not learned yet)
+static uint16_t s_stored  = 0;        // the one firmware_prefs has
+static bool     s_ext     = false;
+
+// The lowest and the highest of the readings `from` to `to` - 1.
+static void hist_range(int from, int to, uint16_t* lo, uint16_t* hi) {
+  *lo = s_hist[from];
+  *hi = s_hist[from];
+  for (int i = from + 1; i < to; i++) {
+    if (s_hist[i] < *lo) *lo = s_hist[i];
+    if (s_hist[i] > *hi) *hi = s_hist[i];
+  }
+}
+
+// A minute of readings on one level is the cable level: the first one, or one
+// at most CABLE_DROP_MV under the known one, only with a cable in for certain
+// (a computer, or a rise no load makes); a higher one whenever outside power
+// is seen, since the cell alone never reads above the cable level.
+static void learn_cable_level(void) {
+  if (s_hist_n < CABLE_MINUTE) return;
+  uint16_t lo, hi;
+  hist_range(0, CABLE_MINUTE, &lo, &hi);
+  if (hi - lo > CABLE_FLAT_MV || lo < CABLE_MIN_MV || hi > CABLE_MAX_MV) return;
+  const uint16_t mid = (uint16_t)((lo + hi) / 2);
+  const bool certain = s_certain >= CABLE_MINUTE && mid + CABLE_DROP_MV >= s_level;
+  const bool higher  = s_level && s_ext && s_at && s_same >= CABLE_MINUTE && mid > s_level;
+  if (certain || higher) s_level = mid;
+}
+
+bool power_dev_external_power(uint16_t mv) {
+  if (mv == 0) return s_ext;
+  memmove(&s_hist[1], &s_hist[0], (CABLE_HIST - 1) * sizeof(s_hist[0]));
+  s_hist[0] = mv;
+  if (s_hist_n < CABLE_HIST) s_hist_n++;
+
+  // A rise: the two newest readings CABLE_RISE_MV above every one of the
+  // minute before them. Its minute is certain, the first of the two included.
+  bool rise = false;
+  if (s_hist_n == CABLE_HIST) {
+    uint16_t lo, hi, before_lo, before_hi;
+    hist_range(0, 2, &lo, &hi);
+    hist_range(2, CABLE_HIST, &before_lo, &before_hi);
+    rise = lo >= before_hi + CABLE_RISE_MV;
+  }
+  if (rise) {
+    s_rise = CABLE_MINUTE - 1;
+    if (s_certain == 0) s_certain = 1;
+  }
+  const bool pc = usb_serial_jtag_is_connected();
+  s_certain = (pc || s_rise > 0) ? s_certain + 1 : 0;
+  if (s_rise > 0) s_rise--;
+
+  const bool at = s_level && mv + CABLE_BELOW_MV >= s_level;
+  s_same = at == s_at ? s_same + 1 : 1;
+  s_at = at;
+  if (pc)               s_ext = true;
+  else if (s_same >= 2) s_ext = at;
+
+  learn_cable_level();
+  return s_ext;
+}
+
+const char* power_dev_external_power_kind(void) { return s_level ? "voltage" : "learning"; }
+
+uint16_t power_dev_cable_level(void) { return s_level; }
+
+void power_dev_cable_level_set(uint16_t mv) {
+  if (mv < CABLE_MIN_MV || mv > CABLE_MAX_MV) return;
+  s_level = mv;
+  s_stored = mv;
+}
+
+bool power_dev_cable_level_unsaved(void) {
+  if (abs((int)s_level - (int)s_stored) < CABLE_SAVE_MV) return false;
+  SLog.printf("[PWR] battery reading with a cable in: %u mV (was %u)\n", (unsigned)s_level,
+              (unsigned)s_stored);
+  s_stored = s_level;
+  return true;
+}
 
 void power_dev_shutdown(void) {
   // FEM off: PA enables low, then the FEM LDO itself, held through sleep.

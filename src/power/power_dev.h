@@ -23,12 +23,34 @@ uint16_t power_dev_battery_mv(void);
 // curve). T-Display P4: the BQ27220's StateOfCharge. Same task as above.
 int power_dev_battery_soc(void);
 
-// True while the board sees outside power (a charger or a USB cable);
-// false on the cell alone and on boards that cannot tell (T-Deck, Heltec:
-// battery.cpp then has the voltage only). Wio L2: VBUS at the USB-C port
-// while the board is not sourcing it itself. T-Display P4: the gauge's
-// current is zero or positive. Same task as above.
-bool power_dev_external_power(void);
+// True while the board sees outside power (a charger or a USB cable), false
+// on the cell alone. `mv` is the reading power_dev_battery_mv() just gave:
+// battery.cpp's sampler calls this once per reading, on the same task as
+// above. The function below says how the board tells.
+bool power_dev_external_power(uint16_t mv);
+
+// How this board tells outside power (_device_caps().outside_power):
+//   "sensor"   a chip reports it. Wio L2: VBUS at the USB-C port while the
+//              board is not sourcing it itself. T-Display P4: the gauge's
+//              current is zero or positive.
+//   "voltage"  the battery reading's level: a cable holds it above what the
+//              cell gives without one. T-Deck: a fixed level. Heltec: a level
+//              the board learns.
+//   "learning" that level is not learned yet (Heltec): outside power is seen
+//              only while a computer is on the USB port. A minute on a
+//              computer teaches it, or a minute on a charger after a rise of
+//              100 mV (a plug in below about 70 %).
+// NULL when the board cannot tell (the chip did not answer at boot);
+// power_dev_external_power() is false then.
+const char* power_dev_external_power_kind(void);
+
+// The battery reading a cable holds, on a board that learns it (Heltec); 0
+// when it is not learned and on the other boards. main.cpp hands the stored
+// one over before the first reading and stores it again when _unsaved() says
+// it moved; _unsaved() is true once per move.
+uint16_t power_dev_cable_level(void);
+void     power_dev_cable_level_set(uint16_t mv);
+bool     power_dev_cable_level_unsaved(void);
 
 // Board tail of the power-off path: park board-specific peripherals/rails,
 // arm the wake button (GPIO0 on the S3 boards, active LOW), enter deep sleep.

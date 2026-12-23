@@ -385,7 +385,8 @@ int power_dev_battery_soc(void) { return -1; }
 
 // VBUS at the USB-C port while the board is not the one sourcing it (host
 // mode with a device attached): a charger or a computer.
-bool power_dev_external_power(void) {
+bool power_dev_external_power(uint16_t mv) {
+  (void)mv;
   if (!s_usbc_ok) return false;
   bool vbus = false;
   xSemaphoreTake(s_usb_mux, portMAX_DELAY);
@@ -394,6 +395,13 @@ bool power_dev_external_power(void) {
   xSemaphoreGive(s_usb_mux);
   return read && vbus;
 }
+
+const char* power_dev_external_power_kind(void) { return s_usbc_ok ? "sensor" : nullptr; }
+
+// The AW35615 tells: no level to learn or store.
+uint16_t power_dev_cable_level(void)            { return 0; }
+void     power_dev_cable_level_set(uint16_t mv) { (void)mv; }
+bool     power_dev_cable_level_unsaved(void)    { return false; }
 
 void power_dev_usb_host_tick(void) {
   if (!s_usbc_ok) return;

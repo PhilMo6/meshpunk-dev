@@ -974,8 +974,12 @@
 //                  `_get_battery_mv()` returns the firmware's last reading
 //                  plus the percent (a fuel gauge's, else a lithium cell's
 //                  discharge curve, averaged over a minute; nil without a
-//                  measurement) and outside power seen (Wio L2, T-Display
-//                  P4; false where a board cannot tell). `_battery_limits_
+//                  measurement) and outside power seen. `_device_caps().
+//                  outside_power` says how the board tells it: "sensor" (a
+//                  chip: Wio L2, T-Display P4), "voltage" (the reading's
+//                  level: T-Deck, Heltec), "learning" (Heltec, until it has
+//                  learned that level: only a computer on the USB port is
+//                  seen), absent when it cannot. `_battery_limits_
 //                  get()` -> warn %, power-off %; `_battery_limits_set(warn,
 //                  off)` -> true, or false + why (warn 5-50, power off 0-30
 //                  with 0 = never, warn at least 5 above). At the warn level

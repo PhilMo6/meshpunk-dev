@@ -34,6 +34,7 @@
 #define BQ27220_CMD_SOC       0x2C   // StateOfCharge(): %, 16-bit little-endian
 
 static i2c_master_dev_handle_t s_gauge = NULL;
+static bool s_gauge_ok = false;      // the gauge answered at boot
 
 static bool gauge_read_u16(uint8_t cmd, uint16_t* out) {
   uint8_t b[2];
@@ -60,7 +61,8 @@ void power_dev_init(void) {
     return;
   }
   uint16_t mv = 0;
-  if (gauge_read_u16(BQ27220_CMD_VOLTAGE, &mv)) {
+  s_gauge_ok = gauge_read_u16(BQ27220_CMD_VOLTAGE, &mv);
+  if (s_gauge_ok) {
     SLog.printf("[P4] BQ27220 gauge: %u mV\n", (unsigned)mv);
   } else {
     SLog.println("[P4] BQ27220 gauge at 0x55 not answering (no battery connected, or no gauge)");
@@ -213,7 +215,17 @@ int power_dev_battery_soc(void) {
 
 // A cable on either USB-C port: the gauge's current is zero or positive (as
 // power_dev_usb_port_power above).
-bool power_dev_external_power(void) { return power_dev_usb_port_power(); }
+bool power_dev_external_power(uint16_t mv) {
+  (void)mv;
+  return power_dev_usb_port_power();
+}
+
+const char* power_dev_external_power_kind(void) { return s_gauge_ok ? "sensor" : nullptr; }
+
+// The gauge tells: no level to learn or store.
+uint16_t power_dev_cable_level(void)            { return 0; }
+void     power_dev_cable_level_set(uint16_t mv) { (void)mv; }
+bool     power_dev_cable_level_unsaved(void)    { return false; }
 
 bool power_dev_usb_host_begin(void) { return power_dev_usb_port_power(); }
 void power_dev_usb_host_tick(void) {}

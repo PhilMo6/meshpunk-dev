@@ -55,7 +55,7 @@ static int pct_from_mv(uint16_t mv) {
 static void sample(void) {
   const uint16_t mv  = power_dev_battery_mv();
   const int      soc = power_dev_battery_soc();
-  s_ext = power_dev_external_power();
+  s_ext = power_dev_external_power(mv);
   s_mv  = mv;
   if (mv == 0 && soc < 0) { s_pct = -1; return; }
   s_win[s_win_i] = soc >= 0 ? soc : pct_from_mv(mv);

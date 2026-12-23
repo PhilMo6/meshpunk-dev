@@ -405,6 +405,9 @@ struct CountingPrint : public Print {
   size_t write(const uint8_t*, size_t len) override { n += len; return len; }
 };
 
+// This chip's number: the last four bytes of its MAC address.
+static uint32_t chip_number() { return (uint32_t)(ESP.getEfuseMac() >> 16); }
+
 // The settings file's text: one key=value line per setting.
 static void print_firmware_prefs(Print& f) {
   f.printf("use_sd=%d\n", use_sd_pref ? 1 : 0);
@@ -432,6 +435,11 @@ static void print_firmware_prefs(Print& f) {
     battery_limits(&warn, &off);
     f.printf("batt_limits=%d,%d\n", warn, off);
   }
+  // The battery reading a cable holds, on a board that learns it (power_dev.h),
+  // with the chip's number: a card moved to another board brings its copy of
+  // these settings along.
+  if (power_dev_cable_level())
+    f.printf("cable_mv=%u,%08X\n", (unsigned)power_dev_cable_level(), (unsigned)chip_number());
   f.printf("notify_kbd=%d\n", notify_kbd_enabled ? 1 : 0);
   f.printf("notify_sound=%d\n", notify_sound_enabled ? 1 : 0);
   // Each protocol slot's saved choice, under the slot's pref_key.
@@ -590,6 +598,12 @@ static void firmware_prefs_load() {
       const char* why = sscanf(val, "%d,%d", &warn, &off) == 2
                         ? battery_set_limits(warn, off) : "not two numbers";
       if (why) SLog.printf("[PREFS] batt_limits=%s ignored: %s\n", val, why);
+    } else if (strcmp(key, "cable_mv") == 0) {
+      unsigned mv = 0, chip = 0;
+      if (sscanf(val, "%u,%x", &mv, &chip) == 2 && chip == chip_number())
+        power_dev_cable_level_set((uint16_t)mv);
+      else
+        SLog.printf("[PREFS] cable_mv=%s ignored: another board's\n", val);
     } else if (strcmp(key, "notify_kbd") == 0) {
       notify_kbd_enabled = (atoi(val) == 1);
     } else if (strcmp(key, "notify_sound") == 0) {
@@ -4881,7 +4895,8 @@ void setupLuaVGL() {
 
   // The battery's last reading (power/battery.h): millivolts (0 = no
   // measurement), the percent the firmware works with (nil without a
-  // measurement), outside power seen (false where the board cannot tell).
+  // measurement), outside power seen (how the board tells it:
+  // _device_caps().outside_power; false where it cannot).
   lua_register(L, "_get_battery_mv", [](lua_State *L) -> int {
     lua_pushinteger(L, battery_mv());
     const int pct = battery_pct();
@@ -4933,6 +4948,10 @@ void setupLuaVGL() {
     }
     lua_setfield(L, -2, "audio");
     lua_pushboolean(L, battery_pct() >= 0);          lua_setfield(L, -2, "battery");
+    // absent = the board cannot tell outside power, else how it does:
+    // "sensor", "voltage" or "learning" (power/power_dev.h)
+    const char* ext_kind = power_dev_external_power_kind();
+    if (ext_kind) { lua_pushstring(L, ext_kind); lua_setfield(L, -2, "outside_power"); }
     lua_pushboolean(L, power_dev_usb_port_power()); lua_setfield(L, -2, "usb_power");
     lua_pushboolean(L, ethernet_available());      lua_setfield(L, -2, "eth");
     // absent = no microphone; "usb" = none on the board, and the build takes
@@ -8088,6 +8107,7 @@ static void dispatch_battery() {
   static uint32_t shown_s = 0;      // the countdown second on screen (0: none)
   static bool     waiting = false;  // the power off waits for a session
   battery_tick();
+  if (power_dev_cable_level_unsaved()) firmware_prefs_save();
   if (!L) return;
   const int pct = battery_pct();
   if (battery_take_warning()) {

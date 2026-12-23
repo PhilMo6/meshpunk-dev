@@ -62,9 +62,21 @@ uint16_t power_dev_battery_mv(void) {
   return (uint16_t)(2 * raw);   // 1:2 divider
 }
 
-// No fuel gauge, and no charger or VBUS signal reaches the ESP32-S3.
-int  power_dev_battery_soc(void)     { return -1; }
-bool power_dev_external_power(void)  { return false; }
+// No fuel gauge.
+int power_dev_battery_soc(void) { return -1; }
+
+// No charger or VBUS signal reaches the ESP32-S3, but a USB cable lifts the
+// battery divider's node: 4364 to 4618 mV read with a cable in, against the
+// 4200 mV a lithium cell gives at most.
+#define TDECK_USB_MV 4250
+
+bool power_dev_external_power(uint16_t mv)      { return mv >= TDECK_USB_MV; }
+const char* power_dev_external_power_kind(void) { return "voltage"; }
+
+// The level is fixed (TDECK_USB_MV): nothing to learn or store.
+uint16_t power_dev_cable_level(void)            { return 0; }
+void     power_dev_cable_level_set(uint16_t mv) { (void)mv; }
+bool     power_dev_cable_level_unsaved(void)    { return false; }
 
 void power_dev_shutdown(void) {
   // Kill the V3V rail deterministically: drive the latch input LOW and hold
