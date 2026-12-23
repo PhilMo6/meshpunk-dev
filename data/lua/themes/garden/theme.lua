@@ -26,6 +26,12 @@ return {
         math.random(); math.random()
 
         t.background.procedural(function(c, w, h)
+            -- Sizes are for a 240 px short side. across(n) is n things along a
+            -- 320 px width, more of them on a wider screen.
+            local s = math.min(w, h) / 240
+            local function size(v) return math.max(1, math.floor(v * s + 0.5)) end
+            local function across(n) return math.floor(n * math.max(1, w / (320 * s)) + 0.5) end
+
             local function circle(cx, cy, r, color, opa)
                 c:draw_rect({ x1 = cx - r, y1 = cy - r, x2 = cx + r, y2 = cy + r,
                               radius = r, bg_color = color, bg_opa = opa or 255 })
@@ -44,31 +50,37 @@ return {
             end
 
             -- Sun + rays (top-right), with a soft glow.
-            local sx, sy = w - 46, 40
-            circle(sx, sy, 30, "#fff2a0", 90)
+            local sx, sy = w - size(46), size(40)
+            circle(sx, sy, size(30), "#fff2a0", 90)
             for k = 0, 7 do
                 local a = k * math.pi / 4
-                c:draw_line({ p1 = { x = sx + math.cos(a) * 26, y = sy + math.sin(a) * 26 },
-                              p2 = { x = sx + math.cos(a) * 36, y = sy + math.sin(a) * 36 },
-                              color = "#ffd83a", width = 3, opa = 220 })
+                c:draw_line({ p1 = { x = sx + math.cos(a) * size(26), y = sy + math.sin(a) * size(26) },
+                              p2 = { x = sx + math.cos(a) * size(36), y = sy + math.sin(a) * size(36) },
+                              color = "#ffd83a", width = size(3), opa = 220 })
             end
-            circle(sx, sy, 20, "#ffd83a", 255)
+            circle(sx, sy, size(20), "#ffd83a", 255)
 
-            -- Clouds.
-            local function cloud(x, y, s)
-                circle(x, y, s, "#ffffff"); circle(x + s, y + 2, s * 0.8, "#ffffff")
-                circle(x - s, y + 2, s * 0.8, "#ffffff"); circle(x, y + s * 0.5, s * 1.1, "#ffffff")
+            -- Clouds, up to the sun.
+            local function cloud(x, y, r)
+                circle(x, y, r, "#ffffff"); circle(x + r, y + size(2), r * 0.8, "#ffffff")
+                circle(x - r, y + size(2), r * 0.8, "#ffffff"); circle(x, y + r * 0.5, r * 1.1, "#ffffff")
             end
-            cloud(72, 42, 13); cloud(176, 26, 10)
+            local CLOUDS = { { 72, 42, 13 }, { 176, 26, 10 }, { 282, 46, 11 }, { 378, 28, 14 } }
+            for _, k in ipairs(CLOUDS) do
+                if size(k[1]) < sx then cloud(size(k[1]), size(k[2]), size(k[3])) end
+            end
 
             -- Butterflies fluttering in the sky.
             local function butterfly(x, y, col)
-                circle(x - 3, y, 3, col); circle(x + 3, y, 3, col)
-                circle(x - 3, y + 4, 2, col); circle(x + 3, y + 4, 2, col)
-                c:draw_line({ p1 = { x = x, y = y - 3 }, p2 = { x = x, y = y + 5 },
-                              color = "#333333", width = 1, opa = 255 })
+                circle(x - size(3), y, size(3), col); circle(x + size(3), y, size(3), col)
+                circle(x - size(3), y + size(4), size(2), col); circle(x + size(3), y + size(4), size(2), col)
+                c:draw_line({ p1 = { x = x, y = y - size(3) }, p2 = { x = x, y = y + size(5) },
+                              color = "#333333", width = size(1), opa = 255 })
             end
-            butterfly(118, 74, "#ff8c3a"); butterfly(228, 96, "#b06bff")
+            local FLIERS = { { 118, 74, "#ff8c3a" }, { 228, 96, "#b06bff" }, { 330, 62, "#ff7fae" }, { 428, 72, "#ff8c3a" } }
+            for _, k in ipairs(FLIERS) do
+                if size(k[1]) < w then butterfly(size(k[1]), size(k[2]), k[3]) end
+            end
 
             -- Ground: green, darkening toward the bottom.
             local GB = 10
@@ -81,43 +93,43 @@ return {
             end
 
             -- White picket fence along the horizon (behind the flowers).
-            local fy, PN = groundY - 2, 7
-            c:draw_rect({ x1 = 10, y1 = fy - 14, x2 = w - 10, y2 = fy - 10,
+            local fy, PN = groundY - size(2), across(7)
+            c:draw_rect({ x1 = size(10), y1 = fy - size(14), x2 = w - size(10), y2 = fy - size(10),
                           bg_color = "#e8e8df", bg_opa = 255 })   -- rail
             for i = 0, PN - 1 do
-                local px = 16 + i * ((w - 32) / (PN - 1))
-                c:draw_rect({ x1 = px - 4, y1 = fy - 22, x2 = px + 4, y2 = fy + 6,
+                local px = size(16) + i * ((w - size(32)) / (PN - 1))
+                c:draw_rect({ x1 = px - size(4), y1 = fy - size(22), x2 = px + size(4), y2 = fy + size(6),
                               radius = 1, bg_color = "#f4f4ee", bg_opa = 255 })
-                c:draw_triangle({ p1 = { x = px - 4, y = fy - 22 }, p2 = { x = px + 4, y = fy - 22 },
-                                  p3 = { x = px, y = fy - 30 }, bg_color = "#f4f4ee", bg_opa = 255 })
+                c:draw_triangle({ p1 = { x = px - size(4), y = fy - size(22) }, p2 = { x = px + size(4), y = fy - size(22) },
+                                  p3 = { x = px, y = fy - size(30) }, bg_color = "#f4f4ee", bg_opa = 255 })
             end
 
             -- Grass tufts.
             local GRASS = { "#3f9a3a", "#4fb04a", "#2f8a2f", "#5fbf52" }
-            for _ = 1, 40 do
+            for _ = 1, across(40) do
                 local gx = math.random(0, w - 1)
-                local gh = math.random(6, 16)
-                c:draw_line({ p1 = { x = gx, y = groundY + 4 },
-                              p2 = { x = gx + math.random(-3, 3), y = groundY + 4 - gh },
-                              color = GRASS[math.random(1, #GRASS)], width = 2, opa = 255 })
+                local gh = size(math.random(6, 16))
+                c:draw_line({ p1 = { x = gx, y = groundY + size(4) },
+                              p2 = { x = gx + math.random(-size(3), size(3)), y = groundY + size(4) - gh },
+                              color = GRASS[math.random(1, #GRASS)], width = size(2), opa = 255 })
             end
 
             -- Flowers: stem, two leaves, a petaled bloom with a yellow center.
             local PETAL = { "#e23b6b", "#ffd23a", "#ff7fae", "#b06bff", "#ff8c3a", "#ffffff", "#e2493b" }
-            local FN = 6
+            local FN = across(6)
             for i = 0, FN - 1 do
-                local fx = 26 + i * ((w - 52) / (FN - 1)) + math.random(-8, 8)
-                local bloomY = groundY - math.random(34, 70)
-                local stemTop = bloomY + 6
-                c:draw_line({ p1 = { x = fx, y = groundY + 2 }, p2 = { x = fx, y = stemTop },
-                              color = "#2f8a2f", width = 3, opa = 255 })
+                local fx = size(26) + i * ((w - size(52)) / (FN - 1)) + math.random(-size(8), size(8))
+                local bloomY = groundY - size(math.random(34, 70))
+                local stemTop = bloomY + size(6)
+                c:draw_line({ p1 = { x = fx, y = groundY + size(2) }, p2 = { x = fx, y = stemTop },
+                              color = "#2f8a2f", width = size(3), opa = 255 })
                 local ly = (groundY + stemTop) / 2
-                c:draw_triangle({ p1 = { x = fx, y = ly }, p2 = { x = fx + 14, y = ly - 3 },
-                                  p3 = { x = fx + 2, y = ly - 11 }, bg_color = "#3aa83a", bg_opa = 255 })
-                c:draw_triangle({ p1 = { x = fx, y = ly + 8 }, p2 = { x = fx - 14, y = ly + 5 },
-                                  p3 = { x = fx - 2, y = ly - 3 }, bg_color = "#3aa83a", bg_opa = 255 })
+                c:draw_triangle({ p1 = { x = fx, y = ly }, p2 = { x = fx + size(14), y = ly - size(3) },
+                                  p3 = { x = fx + size(2), y = ly - size(11) }, bg_color = "#3aa83a", bg_opa = 255 })
+                c:draw_triangle({ p1 = { x = fx, y = ly + size(8) }, p2 = { x = fx - size(14), y = ly + size(5) },
+                                  p3 = { x = fx - size(2), y = ly - size(3) }, bg_color = "#3aa83a", bg_opa = 255 })
                 local pc = PETAL[math.random(1, #PETAL)]
-                local pr = math.random(7, 10)
+                local pr = size(math.random(7, 10))
                 for k = 0, 5 do
                     local a = k * math.pi / 3 + math.random() * 0.15
                     circle(fx + math.cos(a) * pr, bloomY + math.sin(a) * pr, math.floor(pr * 0.7), pc)

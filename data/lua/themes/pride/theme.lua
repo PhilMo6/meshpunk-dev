@@ -5,8 +5,8 @@
 --
 -- The bands are perpendicular to a randomly-chosen direction (one of the four
 -- diagonals ± jitter, so it always reads diagonal but never the same twice).
--- Each band is filled with two triangles (a rotated quad) — reliable for an
--- arbitrary angle, unlike an axis-aligned rect.
+-- Each band is a triangle far larger than the screen, with one side along the
+-- band's edge — reliable for an arbitrary angle, unlike an axis-aligned rect.
 return {
     name = "Pride",
     apply = function(t)
@@ -39,8 +39,6 @@ return {
         local FLAG = { "#E40303", "#FF8C00", "#FFED00", "#008026", "#004DFF", "#750787" }
 
         t.background.procedural(function(c, w, h)
-            c:fill_bg("#000000", 255)
-
             local cx, cy = w / 2, h / 2
             local px, py = -dy, dx                 -- along-stripe (perpendicular)
             local L = w + h                        -- overshoot so stripes span fully
@@ -58,16 +56,14 @@ return {
                 }
             end
 
-            for k = 0, N - 1 do
-                local lo = -ext + k * bw - 1        -- ±1 overlap kills seams
-                local hi = -ext + (k + 1) * bw + 1
-                local a = corner(lo,  1)
-                local b = corner(lo, -1)
-                local d = corner(hi, -1)
-                local e = corner(hi,  1)
-                local col = FLAG[k + 1]
-                c:draw_triangle({ p1 = a, p2 = b, p3 = d, bg_color = col, bg_opa = 255 })
-                c:draw_triangle({ p1 = a, p2 = d, p3 = e, bg_color = col, bg_opa = 255 })
+            -- Triangle edges are smoothed, so shapes that only touch let what is
+            -- behind them through. Here each band covers everything from its edge
+            -- on, and the next one is painted over it.
+            c:fill_bg(FLAG[1], 255)
+            for k = 1, N - 1 do
+                local edge = -ext + k * bw
+                c:draw_triangle({ p1 = corner(edge, 1), p2 = corner(edge, -1), p3 = corner(edge + 3 * L, 0),
+                                  bg_color = FLAG[k + 1], bg_opa = 255 })
             end
         end)
     end,

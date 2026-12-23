@@ -2,8 +2,33 @@
 return {
     name = "Fractal",
     apply = function(t)
-        
+
+    local palette = {
+        "#7df9ff",
+        "#74cfff",
+        "#a593ff",
+        "#d17cff",
+        "#ff72ce"
+    }
+
+    t.set_palette {
+            scr      = "#0f1e28",
+            card     = "#161020",
+            text     = "#e6e9ff",
+            grey     = "#225255",
+            accent   = palette[1],   -- (buttons / highlight)
+            btn_text = "#000000",
+            highlight   = palette[5],   -- hot pink (strong emphasized text)
+            accent_text = palette[4],   -- violet (secondary emphasized text)
+            dark     = true,
+        }
+
 t.background.procedural(function(c, w, h)
+
+    -- Sizes are for a 240 px short side, counts for a 320x240 screen.
+    local s = math.min(w, h) / 240
+    local function size(v) return math.max(1, math.floor(v * s + 0.5)) end
+    local function count(n) return math.floor(n * w * h / (76800 * s * s) + 0.5) end
 
     local function circle(x, y, r, col, opa)
         c:draw_rect({
@@ -45,8 +70,8 @@ t.background.procedural(function(c, w, h)
     -- Nebula haze
     ---------------------------------------------------------
 
-    for i = 1, 40 do
-        local r = math.random(18, 60)
+    for i = 1, count(40) do
+        local r = size(math.random(18, 60))
 
         circle(
             math.random(0, w),
@@ -65,17 +90,17 @@ t.background.procedural(function(c, w, h)
     -- Stars
     ---------------------------------------------------------
 
-    for i = 1, 180 do
+    for i = 1, count(180) do
 
         local x = math.random(0, w)
         local y = math.random(0, h)
 
         local b = math.random(140,255)
 
-        circle(x,y,1,"#ffffff",b)
+        circle(x,y,size(1),"#ffffff",b)
 
         if math.random() < .12 then
-            circle(x,y,2,"#88ffff",40)
+            circle(x,y,size(2),"#88ffff",40)
         end
     end
 
@@ -83,34 +108,14 @@ t.background.procedural(function(c, w, h)
     -- Recursive Fractal
     ---------------------------------------------------------
 
-    local palette = {
-        "#7df9ff",
-        "#74cfff",
-        "#a593ff",
-        "#d17cff",
-        "#ff72ce"
-    }
-
-    t.set_palette {
-            scr      = "#0f1e28",  
-            card     = "#161020",
-            text     = "#e6e9ff",
-            grey     = "#225255",
-            accent   = palette[1],   -- (buttons / highlight)
-            btn_text = "#000000",
-            highlight   = palette[5],   -- hot pink (strong emphasized text)
-            accent_text = palette[4],   -- violet (secondary emphasized text)
-            dark     = true,
-        }
-
     local function branch(x,y,len,ang,depth)
 
-        if depth <= 0 or len < 4 then
+        if depth <= 0 or len < 4 * s then
 
             circle(
                 x,
                 y,
-                3,
+                size(3),
                 palette[math.random(#palette)],
                 210
             )
@@ -118,7 +123,7 @@ t.background.procedural(function(c, w, h)
             circle(
                 x,
                 y,
-                8,
+                size(8),
                 palette[math.random(#palette)],
                 24
             )
@@ -140,7 +145,7 @@ t.background.procedural(function(c, w, h)
             p1={x=x,y=y},
             p2={x=nx,y=ny},
             color=col,
-            width=math.max(1,depth),
+            width=size(math.max(1,depth)),
             opa=210
         })
 
@@ -154,7 +159,7 @@ t.background.procedural(function(c, w, h)
                 p1={x=x,y=y},
                 p2={x=nx,y=ny},
                 color=col,
-                width=depth*2,
+                width=size(depth*2),
                 opa=18
             })
 
@@ -230,18 +235,21 @@ t.background.procedural(function(c, w, h)
     -- Secondary fractals
     ---------------------------------------------------------
 
-    for i=1,4 do
+    for i=1,count(4) do
 
-        local px =
-            math.random(w*0.15,w*0.85)
+        local px, py
 
-        local py =
-            math.random(h*0.15,h*0.85)
+        -- math.random takes whole numbers only
+        repeat
+            px = math.random(math.floor(w*0.15),math.floor(w*0.85))
+            py = math.random(math.floor(h*0.15),math.floor(h*0.85))
+        -- past the first four, clear of the main crystal
+        until i<=4 or math.sqrt((px-cx)^2+(py-cy)^2) > math.min(w,h)*0.6
 
         branch(
             px,
             py,
-            math.random(24,42),
+            size(math.random(24,42)),
             math.rad(math.random(0,359)),
             4
         )
@@ -257,20 +265,20 @@ t.background.procedural(function(c, w, h)
         circle(
             cx,
             cy,
-            r,
+            size(r),
             "#88cfff",
             4
         )
 
     end
 
-    circle(cx,cy,7,"#ffffff",210)
+    circle(cx,cy,size(7),"#ffffff",210)
 
     ---------------------------------------------------------
     -- Floating particles
     ---------------------------------------------------------
 
-    for i=1,60 do
+    for i=1,count(60) do
 
         local x=math.random(0,w)
         local y=math.random(0,h)
@@ -285,7 +293,7 @@ t.background.procedural(function(c, w, h)
             circle(
                 x,
                 y,
-                1,
+                size(1),
                 palette[math.random(#palette)],
                 math.random(80,180)
             )
@@ -298,7 +306,7 @@ t.background.procedural(function(c, w, h)
     -- Vignette
     ---------------------------------------------------------
 
-    local edge = 18
+    local edge = size(18)
 
     c:draw_rect({
         x1=0,

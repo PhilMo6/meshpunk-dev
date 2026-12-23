@@ -1,4 +1,5 @@
--- Terminal Green — phosphor CRT: black background, green scanlines + text.
+-- Circut — a green circuit board: chips, resistors, capacitors, drilled vias and
+-- cyan traces. The layout is re-rolled each time the wallpaper draws.
 return {
     name = "Circut",
     apply = function(t)
@@ -16,6 +17,11 @@ t.set_palette {
         
         
     t.background.procedural(function(c, w, h)
+
+    -- Sizes are for a 240 px short side, counts for a 320x240 screen.
+    local s = math.min(w, h) / 240
+    local function size(v) return math.max(1, math.floor(v * s + 0.5)) end
+    local function count(n) return math.floor(n * w * h / (76800 * s * s) + 0.5) end
 
     local function circle(x,y,r,col,opa)
         c:draw_rect({
@@ -53,7 +59,7 @@ t.set_palette {
     -- GRID (manufacturing / routing grid feel)
     -------------------------------------------------------
 
-    local grid = 24
+    local grid = 24 * s
 
     for x=0,w,grid do
         c:draw_line({
@@ -81,14 +87,14 @@ t.set_palette {
 
     local vias = {}
 
-    for i=1,60 do
+    for i=1,count(60) do
         local x = math.random(0,w)
         local y = math.random(0,h)
 
         vias[i] = {x=x,y=y}
 
-        circle(x,y,2,"#c9d4c7",200)
-        circle(x,y,5,"#0b1f0c",60) -- drill shadow
+        circle(x,y,size(2),"#c9d4c7",200)
+        circle(x,y,size(5),"#0b1f0c",60) -- drill shadow
     end
 
     -------------------------------------------------------
@@ -97,12 +103,13 @@ t.set_palette {
 
     local chips = {}
 
-    for i=1,6 do
-        local x = math.random(w*0.15,w*0.85)
-        local y = math.random(h*0.15,h*0.85)
+    for i=1,count(6) do
+        -- math.random takes whole numbers only
+        local x = math.random(math.floor(w*0.15),math.floor(w*0.85))
+        local y = math.random(math.floor(h*0.15),math.floor(h*0.85))
 
-        local cw = math.random(60,120)
-        local ch = math.random(40,80)
+        local cw = size(math.random(60,120))
+        local ch = size(math.random(40,80))
 
         chips[i] = {x=x,y=y,w=cw,h=ch}
 
@@ -112,7 +119,7 @@ t.set_palette {
             y1=y-ch/2,
             x2=x+cw/2,
             y2=y+ch/2,
-            radius=4,
+            radius=size(4),
             bg_color="#081a0c",
             bg_opa=255
         })
@@ -123,7 +130,7 @@ t.set_palette {
             y1=y-ch/2,
             x2=x+cw/2,
             y2=y+ch/2,
-            radius=4,
+            radius=size(4),
             bg_color="#39ff14",
             bg_opa=10
         })
@@ -135,17 +142,17 @@ t.set_palette {
 
             c:draw_line({
                 p1={x=x-cw/2,y=py},
-                p2={x=x-cw/2-10,y=py},
+                p2={x=x-cw/2-size(10),y=py},
                 color="#9adf9a",
-                width=2,
+                width=size(2),
                 opa=160
             })
 
             c:draw_line({
                 p1={x=x+cw/2,y=py},
-                p2={x=x+cw/2+10,y=py},
+                p2={x=x+cw/2+size(10),y=py},
                 color="#9adf9a",
-                width=2,
+                width=size(2),
                 opa=160
             })
         end
@@ -155,27 +162,27 @@ t.set_palette {
     -- RESISTORS (small striped components)
     -------------------------------------------------------
 
-    for i=1,35 do
+    for i=1,count(35) do
         local x = math.random(0,w)
         local y = math.random(0,h)
 
-        local len = 14
+        local len = size(14)
 
         c:draw_line({
             p1={x=x-len,y=y},
             p2={x=x+len,y=y},
             color="#d9c27a",
-            width=3,
+            width=size(3),
             opa=200
         })
 
         -- resistor bands
         for b=-2,2 do
             c:draw_line({
-                p1={x=x+b*3,y=y-4},
-                p2={x=x+b*3,y=y+4},
+                p1={x=x+b*size(3),y=y-size(4)},
+                p2={x=x+b*size(3),y=y+size(4)},
                 color="#5a3d1a",
-                width=2,
+                width=size(2),
                 opa=180
             })
         end
@@ -185,33 +192,33 @@ t.set_palette {
     -- CAPACITORS (vertical cylinders)
     -------------------------------------------------------
 
-    for i=1,25 do
+    for i=1,count(25) do
         local x = math.random(0,w)
         local y = math.random(0,h)
 
         c:draw_rect({
-            x1=x-3,
-            y1=y-10,
-            x2=x+3,
-            y2=y+10,
-            radius=2,
+            x1=x-size(3),
+            y1=y-size(10),
+            x2=x+size(3),
+            y2=y+size(10),
+            radius=size(2),
             bg_color="#2b4d2b",
             bg_opa=220
         })
 
         c:draw_line({
-            p1={x=x,y=y-10},
-            p2={x=x,y=y-16},
+            p1={x=x,y=y-size(10)},
+            p2={x=x,y=y-size(16)},
             color="#b7d6b7",
-            width=2,
+            width=size(2),
             opa=180
         })
 
         c:draw_line({
-            p1={x=x,y=y+10},
-            p2={x=x,y=y+16},
+            p1={x=x,y=y+size(10)},
+            p2={x=x,y=y+size(16)},
             color="#b7d6b7",
-            width=2,
+            width=size(2),
             opa=180
         })
     end
@@ -233,7 +240,7 @@ t.set_palette {
                 p1={x=a.x,y=a.y},
                 p2={x=mx,y=a.y},
                 color="#2de2e6",
-                width=2,
+                width=size(2),
                 opa=120
             })
 
@@ -241,7 +248,7 @@ t.set_palette {
                 p1={x=mx,y=a.y},
                 p2={x=mx,y=target.y},
                 color="#2de2e6",
-                width=2,
+                width=size(2),
                 opa=120
             })
 
@@ -249,7 +256,7 @@ t.set_palette {
                 p1={x=mx,y=target.y},
                 p2={x=target.x,y=target.y},
                 color="#2de2e6",
-                width=2,
+                width=size(2),
                 opa=120
             })
         end
@@ -259,7 +266,7 @@ t.set_palette {
     -- SIGNAL PULSES (data flow visualization)
     -------------------------------------------------------
 
-    for i=1,40 do
+    for i=1,count(40) do
         local a = vias[math.random(#vias)]
         local b = vias[math.random(#vias)]
 
@@ -268,7 +275,7 @@ t.set_palette {
         circle(
             a.x + (b.x-a.x)*t,
             a.y + (b.y-a.y)*t,
-            2,
+            size(2),
             "#ffffff",
             160
         )
@@ -278,7 +285,7 @@ t.set_palette {
     -- EDGE DARKENING (board shadow)
     -------------------------------------------------------
 
-    local e = 18
+    local e = size(18)
 
     c:draw_rect({x1=0,y1=0,x2=w,y2=e,bg_color="#000000",bg_opa=70})
     c:draw_rect({x1=0,y1=h-e,x2=w,y2=h,bg_color="#000000",bg_opa=70})

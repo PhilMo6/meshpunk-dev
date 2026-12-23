@@ -26,6 +26,11 @@ return {
         math.random(); math.random()
 
         t.background.procedural(function(c, w, h)
+            -- Sizes are for a 240 px short side, counts for a 320x240 screen.
+            local s = math.min(w, h) / 240
+            local function size(v) return math.max(1, math.floor(v * s + 0.5)) end
+            local function count(n) return math.floor(n * w * h / (76800 * s * s) + 0.5) end
+
             -- A pine: a few overlapping triangle tiers (widest at the base),
             -- optionally over a trunk. `withTrunk` for the foreground layer.
             local function pine(cx, baseY, height, color, withTrunk)
@@ -59,10 +64,10 @@ return {
             end
 
             -- Far layer: small, pale, bluish-green, bases high up, densely packed.
-            for _ = 1, 20 do
-                local cx = math.random(-10, w + 10)
-                local baseY = math.floor(h * 0.40) + math.random(-10, 10)
-                pine(cx, baseY, math.random(20, 38), t.hsv(158, 0.26, 0.52), false)
+            for _ = 1, count(20) do
+                local cx = math.random(-size(10), w + size(10))
+                local baseY = math.floor(h * 0.40) + math.random(-size(10), size(10))
+                pine(cx, baseY, size(math.random(20, 38)), t.hsv(158, 0.26, 0.52), false)
             end
 
             -- Haze band pushes the far layer back (atmospheric depth).
@@ -70,27 +75,27 @@ return {
                           bg_color = "#c4d8cf", bg_opa = 55 })
 
             -- Mid layer: medium, mid-green, a bit lower.
-            for _ = 1, 13 do
-                local cx = math.random(-10, w + 10)
-                local baseY = math.floor(h * 0.60) + math.random(-10, 10)
-                pine(cx, baseY, math.random(50, 80), t.hsv(142, 0.48, 0.32), false)
+            for _ = 1, count(13) do
+                local cx = math.random(-size(10), w + size(10))
+                local baseY = math.floor(h * 0.60) + math.random(-size(10), size(10))
+                pine(cx, baseY, size(math.random(50, 80)), t.hsv(142, 0.48, 0.32), false)
             end
 
             -- Faint god-rays slanting down through the canopy (in front of the
             -- distance, behind the foreground trees).
             for k = 1, 3 do
-                local bx = w * (0.18 + 0.30 * k) + math.random(-22, 22)
+                local bx = w * (0.18 + 0.30 * k) + math.random(-size(22), size(22))
                 c:draw_triangle({ p1 = { x = bx, y = 0 },
-                                  p2 = { x = bx - 18, y = math.floor(h * 0.72) },
-                                  p3 = { x = bx + 28, y = math.floor(h * 0.72) },
+                                  p2 = { x = bx - size(18), y = math.floor(h * 0.72) },
+                                  p3 = { x = bx + size(28), y = math.floor(h * 0.72) },
                                   bg_color = "#fff3c8", bg_opa = 20 })
             end
 
             -- Near layer: large, dark, saturated, bases at the bottom, with trunks.
-            for _ = 1, 6 do
-                local cx = math.random(-10, w + 10)
-                local baseY = h + math.random(0, 8)
-                pine(cx, baseY, math.random(95, 150), t.hsv(126, 0.62, 0.16), true)
+            for _ = 1, count(6) do
+                local cx = math.random(-size(10), w + size(10))
+                local baseY = h + math.random(0, size(8))
+                pine(cx, baseY, size(math.random(95, 150)), t.hsv(126, 0.62, 0.16), true)
             end
         end)
     end,

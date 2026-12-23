@@ -31,6 +31,11 @@ return {
         math.random(); math.random()
 
         t.background.procedural(function(c, w, h)
+            -- Sizes are for a 240 px short side, counts for a 320x240 screen.
+            local s = math.min(w, h) / 240
+            local function size(v) return math.max(1, math.floor(v * s + 0.5)) end
+            local function count(n) return math.floor(n * w * h / (76800 * s * s) + 0.5) end
+
             local function circle(cx, cy, r, color, opa)
                 c:draw_rect({ x1 = cx - r, y1 = cy - r, x2 = cx + r, y2 = cy + r,
                               radius = r, bg_color = color, bg_opa = opa or 255 })
@@ -56,7 +61,8 @@ return {
             -- features can't stack alpha unevenly. Over the gradient, under the
             -- flames. Dim ember eyes are added afterwards (brighter than the faded
             -- skull) as the focal menace.
-            do
+            -- ox, oy, w, h: the 4:3 frame the skull is drawn in.
+            local function skull(ox, oy, w, h)
                 local yoff = h * 0.10   -- shift the whole skull down toward mid-screen
                 local ok, sk = pcall(function()
                     return lvgl.Canvas { w = w, h = h, cf = lvgl.COLOR_FORMAT.ARGB8888 }
@@ -142,7 +148,7 @@ return {
                         local hw = step * (0.42 + 0.14 * sizef)
                         local front = math.abs(i - mid) < 1            -- the two centre fangs
                         -- upper tooth (front two are the big fangs, jittered for unevenness)
-                        local cxu = mL + (i + 0.5) * step + (math.random() - 0.5) * 2
+                        local cxu = mL + (i + 0.5) * step + (math.random() - 0.5) * (h / 120)
                         local uh  = ((front and 0.075 or 0.028 + 0.038 * sizef) + 0.012 * math.random()) * h
                         -- root the base UP into the bone above the gap so the tooth stays fused to the jaw
                         tri(cxu - hw, mouthTop - h * 0.013, cxu + hw, mouthTop - h * 0.013,
@@ -150,7 +156,7 @@ return {
                         -- lower tooth (offset half a step, smaller, also shrinking back)
                         if i < nT - 1 then
                             local sl  = 1 - (math.abs(i + 0.5 - mid) / mid) * 0.55
-                            local cxl = mL + (i + 1) * step + (math.random() - 0.5) * 2
+                            local cxl = mL + (i + 1) * step + (math.random() - 0.5) * (h / 120)
                             local lh  = (0.024 + 0.032 * sl + 0.01 * math.random()) * h
                             -- root the base DOWN into the chin bone below the gap
                             tri(cxl - hw * 0.85, mouthBot + h * 0.013, cxl + hw * 0.85, mouthBot + h * 0.013,
@@ -160,23 +166,28 @@ return {
 
                     local img = sk:get_image()
                     if img then
-                        c:draw_image({ src = img, x1 = 0, y1 = 0, x2 = w - 1, y2 = h - 1, opa = 90 })
+                        c:draw_image({ src = img, x1 = ox, y1 = oy, x2 = ox + w - 1, y2 = oy + h - 1, opa = 90 })
                     end
                     sk:delete()
                 end
                 -- Glowing ember eyes set into the sockets.
-                circle(w * 0.5 - w * 0.072, h * 0.405 + h * 0.10, 4, "#ff5a1a", 150)
-                circle(w * 0.5 + w * 0.072, h * 0.405 + h * 0.10, 4, "#ff5a1a", 150)
+                local eye = math.floor(h / 60 + 0.5)
+                circle(ox + w * 0.5 - w * 0.072, oy + h * 0.405 + h * 0.10, eye, "#ff5a1a", 150)
+                circle(ox + w * 0.5 + w * 0.072, oy + h * 0.405 + h * 0.10, eye, "#ff5a1a", 150)
             end
+            -- The largest frame that fits, centered.
+            local sw = math.floor(math.min(w, h * 4 / 3))
+            local sh = math.floor(math.min(h, w * 3 / 4))
+            skull(math.floor((w - sw) / 2), math.floor((h - sh) / 2), sw, sh)
 
             -- Flames: dozens of translucent tapered "licks". Because they're
             -- semi-transparent and overlap, they pile into a soft, glowing, edge-
             -- free fire — dense and bright at the base (many overlap) and wispy at
             -- the tips (few) — rather than reading as hard triangles.
-            for _ = 1, 46 do
-                local fx   = math.random(-6, w + 6)
+            for _ = 1, count(46) do
+                local fx   = math.random(-size(6), w + size(6))
                 local fh   = (0.10 + 0.40 * math.random() ^ 1.5) * h   -- mostly short, a few tall
-                local bw   = 3 + math.random(0, 7)
+                local bw   = size(3 + math.random(0, 7))
                 local lean = (math.random() - 0.5) * bw * 2.2
                 c:draw_triangle({ p1 = { x = fx - bw, y = h }, p2 = { x = fx + bw, y = h },
                                   p3 = { x = fx + lean, y = h - fh },
@@ -184,10 +195,10 @@ return {
                                   bg_opa = 64 })
             end
             -- Bright hot cores near the base for intensity.
-            for _ = 1, 12 do
+            for _ = 1, count(12) do
                 local fx = math.random(0, w)
                 local fh = (0.05 + 0.10 * math.random()) * h
-                local bw = 2 + math.random(0, 3)
+                local bw = size(2 + math.random(0, 3))
                 c:draw_triangle({ p1 = { x = fx - bw, y = h }, p2 = { x = fx + bw, y = h },
                                   p3 = { x = fx + (math.random() - 0.5) * bw, y = h - fh },
                                   bg_color = t.hsv(44 + 10 * math.random(), 0.45, 1.0), bg_opa = 210 })
@@ -196,21 +207,21 @@ return {
 
             -- Smoke drifting up ABOVE the flames (dark, translucent, more diffuse
             -- the higher it goes).
-            local smokeBase = flameTop - 4
-            for _ = 1, 10 do
+            local smokeBase = flameTop - size(4)
+            for _ = 1, count(10) do
                 local sy = math.random(math.floor(h * 0.08), math.floor(smokeBase))
                 local f  = 1 - (sy - h * 0.08) / (smokeBase - h * 0.08)
-                circle(math.random(0, w), sy, math.random(10, 16) + math.floor(f * 12),
+                circle(math.random(0, w), sy, size(math.random(10, 16) + math.floor(f * 12)),
                        "#3a342c", math.random(12, 30))
             end
 
             -- Sparks / embers ONLY above the flames, denser just above the tips.
-            for _ = 1, 22 do
+            for _ = 1, count(22) do
                 local px = math.random(0, w)
                 local py = flameTop - (math.random() ^ 1.5) * (flameTop - h * 0.12)
                 local col = t.hsv(22 + 30 * math.random(), 0.9, 1.0)
-                if math.random() < 0.35 then circle(px, py, 2, col, 55) end  -- glow
-                circle(px, py, 1, col, 255)                                  -- ember
+                if math.random() < 0.35 then circle(px, py, size(2), col, 55) end  -- glow
+                circle(px, py, size(1), col, 255)                                  -- ember
             end
         end)
     end,

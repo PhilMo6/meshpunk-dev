@@ -17,6 +17,13 @@ return {
 
         t.background.procedural(function(c, w, h)
 
+        -- Sizes are for a 240 px short side, counts for a 320x240 screen.
+        local s = math.min(w, h) / 240
+        local function size(v) return math.max(1, math.floor(v * s + 0.5)) end
+        local function count(n) return math.floor(n * w * h / (76800 * s * s) + 0.5) end
+        -- Stretches the rings, spokes and dust to the corners of a longer screen.
+        local far = math.max(1, math.sqrt(w * w + h * h) / (400 * s))
+
         local function circle(x,y,r,col,opa)
             c:draw_rect({
                 x1=x-r,y1=y-r,
@@ -42,7 +49,7 @@ return {
                     p1 = pts[i],
                     p2 = pts[(i % 3) + 1],
                     color = col,
-                    width = 2,
+                    width = size(2),
                     opa = opa or 180
                 })
             end
@@ -67,7 +74,7 @@ return {
                     p1=p1,
                     p2=p2,
                     color=col,
-                    width=2,
+                    width=size(2),
                     opa=opa or 140
                 })
             end
@@ -94,10 +101,10 @@ return {
         -- Star field
         -------------------------------------------------------
 
-        for i=1,160 do
+        for i=1,count(160) do
             local x = math.random(0,w)
             local y = math.random(0,h)
-            circle(x,y,1,"#ffffff",math.random(60,170))
+            circle(x,y,size(1),"#ffffff",math.random(60,170))
         end
 
         -------------------------------------------------------
@@ -108,15 +115,15 @@ return {
 
         -- soft bloom
         for r=140,20,-14 do
-            circle(cx,cy,r,"#6fd6ff",5)
+            circle(cx,cy,size(r),"#6fd6ff",5)
         end
 
         -------------------------------------------------------
         -- Outer sacred rings (non-symbolic geometry)
         -------------------------------------------------------
 
-        for r=60,220,26 do
-            circle(cx,cy,r,"#8fdcff",18)
+        for i=0,6 do
+            circle(cx,cy,size(60 + i*26*far),"#8fdcff",18)
         end
 
         -------------------------------------------------------
@@ -127,15 +134,15 @@ return {
             local a = i * math.pi / 24
             c:draw_line({
                 p1 = {
-                    x = cx + math.cos(a)*18,
-                    y = cy + math.sin(a)*18
+                    x = cx + math.cos(a)*size(18),
+                    y = cy + math.sin(a)*size(18)
                 },
                 p2 = {
-                    x = cx + math.cos(a)*260,
-                    y = cy + math.sin(a)*260
+                    x = cx + math.cos(a)*size(260*far),
+                    y = cy + math.sin(a)*size(260*far)
                 },
                 color = "#7fbfff",
-                width = 1,
+                width = size(1),
                 opa = 45
             })
         end
@@ -145,7 +152,7 @@ return {
         -- 5 overlapping triangles at different rotations + scales
         -------------------------------------------------------
 
-        local tri_r = 92
+        local tri_r = size(92)
 
         local tri_set = {
             {0.00, 1.00, 210},
@@ -182,7 +189,7 @@ return {
             polygon(
                 cx,
                 cy,
-                120 + i*14,
+                size(120 + i*14),
                 8,
                 math.rad(i*12),
                 "#c0f0ff",
@@ -195,15 +202,15 @@ return {
         -------------------------------------------------------
 
         for ring=1,3 do
-            local rr = 140 + ring*60
+            local rr = size(140 + ring*60)
 
             for i=0,11 do
                 local a = i * math.pi/6 + ring*0.25
                 local x = cx + math.cos(a)*rr
                 local y = cy + math.sin(a)*rr
 
-                circle(x,y,3,"#ffffff",160)
-                circle(x,y,8,"#6fd6ff",18)
+                circle(x,y,size(3),"#ffffff",160)
+                circle(x,y,size(8),"#6fd6ff",18)
             end
         end
 
@@ -211,21 +218,21 @@ return {
         -- Floating geometric noise
         -------------------------------------------------------
 
-        for i=1,110 do
+        for i=1,count(110) do
             local a = math.random()*math.pi*2
-            local d = math.random()*260
+            local d = math.random()*size(260*far)
 
             local x = cx + math.cos(a)*d
             local y = cy + math.sin(a)*d
 
-            circle(x,y,1,"#ffffff",math.random(70,160))
+            circle(x,y,size(1),"#ffffff",math.random(70,160))
         end
 
         -------------------------------------------------------
         -- Subtle vignette
         -------------------------------------------------------
 
-        local edge = 20
+        local edge = size(20)
 
         c:draw_rect({x1=0,y1=0,x2=w,y2=edge,bg_color="#000000",bg_opa=80})
         c:draw_rect({x1=0,y1=h-edge,x2=w,y2=h,bg_color="#000000",bg_opa=80})

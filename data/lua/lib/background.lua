@@ -80,6 +80,10 @@ function M.fill(color)
     send_to_back()
 end
 
+-- M.image and M.procedural let their errors, and a theme's own, go up to
+-- lib/theme, which logs them with the theme's id. The layer is at the back
+-- before anything can fail, so a half-drawn one stays behind the UI.
+
 -- Image wallpaper from a path, e.g. "S:/themes/midnight/wall.png" or a .bin.
 --
 -- PNG: decoded ONCE and CONTAIN-fitted (bilinear, aspect kept, never
@@ -94,29 +98,21 @@ end
 -- by design — drawn as-is through the LVGL cache, evicted in free().
 function M.image(src)
     local base = new_base(false)
-    if src:sub(-4):lower() == ".png" then
-        local buf, fw, fh = _bg_load_scaled(src, W(), H())
-        if buf then
-            local ok = pcall(function()
-                local img = base:Image({ w = fw, h = fh, align = lvgl.ALIGN.CENTER })
-                img:set_src(buf)
-                img:clear_flag(lvgl.FLAG.CLICKABLE)
-                img:clear_flag(lvgl.FLAG.SCROLLABLE)
-                _snapshot_attach_free(img, buf)
-            end)
-            if not ok then pcall(_snapshot_free, buf) end
-        else
-            print("[background] wallpaper load failed; skipped: " .. tostring(src))
-        end
-    else
-        local ok = pcall(function()
-            local img = base:Image({ src = src, x = 0, y = 0, w = W(), h = H() })
-            img:clear_flag(lvgl.FLAG.CLICKABLE)
-            img:clear_flag(lvgl.FLAG.SCROLLABLE)
-        end)
-        last_image_src = ok and src or nil
-    end
     send_to_back()
+    local img
+    if src:sub(-4):lower() == ".png" then
+        img = base:Image({ align = lvgl.ALIGN.CENTER })
+        local buf, fw, fh = _bg_load_scaled(src, W(), H())
+        if not buf then error("wallpaper load failed: " .. src, 0) end
+        _snapshot_attach_free(img, buf)
+        img:set({ w = fw, h = fh })
+        img:set_src(buf)
+    else
+        last_image_src = src
+        img = base:Image({ src = src, x = 0, y = 0, w = W(), h = H() })
+    end
+    img:clear_flag(lvgl.FLAG.CLICKABLE)
+    img:clear_flag(lvgl.FLAG.SCROLLABLE)
 end
 
 -- Procedural background. Hands draw_fn(canvas, w, h) a fresh, opaque canvas.
@@ -124,18 +120,12 @@ end
 -- bottom wallpaper needs. draw_fn does a single pass; do NOT start a timer.
 function M.procedural(draw_fn)
     local base = new_base(false)
-    local ok, cv = pcall(function()
-        return base:Canvas({ w = W(), h = H(), x = 0, y = 0 })
-    end)
-    if ok and cv then
-        cv:clear_flag(lvgl.FLAG.CLICKABLE)
-        cv:clear_flag(lvgl.FLAG.SCROLLABLE)
-        cv:fill_bg("#000000", 255)
-        pcall(draw_fn, cv, W(), H())
-    else
-        print("[background] canvas alloc failed; wallpaper skipped")
-    end
     send_to_back()
+    local cv = base:Canvas({ w = W(), h = H(), x = 0, y = 0 })
+    cv:clear_flag(lvgl.FLAG.CLICKABLE)
+    cv:clear_flag(lvgl.FLAG.SCROLLABLE)
+    cv:fill_bg("#000000", 255)
+    draw_fn(cv, W(), H())
 end
 
 return M
