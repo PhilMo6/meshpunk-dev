@@ -2234,19 +2234,21 @@ void PunkMesh::onContactPathUpdated(const ContactInfo &contact)
 }
 
 // Arm the retry ladder for a device-UI send. Called from the Lua send
-// binding right after a successful sendAndPersistDM — this is also what
-// restores expected_ack_crc/last_msg_sent for UI sends (the CLI 'send'
-// path was the only thing setting them since the sendAndPersistDM refactor,
-// which had silently killed delivered/failed feedback and path stats).
-// Tracked sends don't arm the base class's txt_send_timeout — the deadline
-// here drives the ladder from loop() (pendingSendLadderStep).
-void PunkMesh::armPendingSend(const ContactInfo& recipient, uint32_t orig_ack,
-                              uint32_t timestamp, const char* text, bool sent_direct,
-                              uint32_t est_timeout_ms)
+// binding right after a successful sendAndPersistDM. The ladder holds one DM:
+// one that is still on it gets no more retries, but it waits for the ACK of
+// its current try to the end (endAckWait). Tracked sends don't arm the base
+// class's txt_send_timeout — the deadline here drives the ladder from loop()
+// (pendingSendLadderStep).
+void PunkMesh::armPendingSend(const ContactInfo& recipient, const SendResult& sent,
+                              uint32_t timestamp, const char* text)
 {
-    if (_pending_send.active) failPendingSend();   // abandoned send = failed
+    bool     sent_direct = sent.code == MSG_SEND_SENT_DIRECT;
+    uint32_t orig_ack    = sent.expected_ack;
 
     memcpy(_pending_send.recipient_pub, recipient.id.pub_key, PUB_KEY_SIZE);
+    strncpy(_pending_send.peer, recipient.name, sizeof(_pending_send.peer) - 1);
+    _pending_send.peer[sizeof(_pending_send.peer) - 1] = '\0';
+    memcpy(_pending_send.msg_hash, sent.tx_hash, MAX_HASH_SIZE);
     _pending_send.orig_ack    = orig_ack;
     _pending_send.timestamp   = timestamp;
     strncpy(_pending_send.text, text, sizeof(_pending_send.text) - 1);
@@ -2257,7 +2259,7 @@ void PunkMesh::armPendingSend(const ContactInfo& recipient, uint32_t orig_ack,
     _pending_send.total_attempts = 1 + _pending_send.direct_left + _pending_send.flood_left;
     _pending_send.acks[0]     = orig_ack;
     _pending_send.ack_count   = 1;
-    _pending_send.deadline    = futureMillis(est_timeout_ms);
+    _pending_send.deadline    = futureMillis(sent.est_timeout);
     _pending_send.active      = true;
 
     expected_ack_crc = orig_ack;
@@ -2265,53 +2267,60 @@ void PunkMesh::armPendingSend(const ContactInfo& recipient, uint32_t orig_ack,
     curr_recipient   = lookupContactByPubKey(recipient.id.pub_key, PUB_KEY_SIZE);
 }
 
-// Declare the tracked send failed: tell the UI (keyed by the ORIGINAL ack,
-// the one messages.lua indexed) and clear the slot.
+bool PunkMesh::onSendLadder(const uint8_t* msg_hash) const
+{
+    return _pending_send.active &&
+           memcmp(_pending_send.msg_hash, msg_hash, MAX_HASH_SIZE) == 0;
+}
+
+// Tell the UI how a DM ended, keyed by the ORIGINAL ack, the one messages.lua
+// indexed.
+void PunkMesh::queueAckEvent(uint32_t ui_ack, int32_t rtt)
+{
+    if (!rx_event_queue) return;
+    RxEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = RxEvent::ACK;
+    ev.ack  = ui_ack;
+    ev.rtt  = rtt;
+    xQueueSend(rx_event_queue, &ev, 0);
+}
+
+// Declare the tracked send failed: note it, tell the UI and clear the slot.
 void PunkMesh::failPendingSend()
 {
     if (!_pending_send.active) return;
     _pending_send.active = false;
     expected_ack_crc = 0;
-    if (rx_event_queue) {
-        RxEvent ev;
-        memset(&ev, 0, sizeof(ev));
-        ev.kind = RxEvent::ACK;
-        ev.ack  = _pending_send.orig_ack;
-        ev.rtt  = -1;
-        xQueueSend(rx_event_queue, &ev, 0);
-    }
+    setMsgOutcome(_pending_send.msg_hash, MSG_OUTCOME_FAILED);
+    queueAckEvent(_pending_send.orig_ack, -1);
 }
 
 ContactInfo* PunkMesh::processAck(const uint8_t *data)
 {
+    uint32_t ack;
+    memcpy(&ack, data, 4);
+
 #if BLE_COMPANION_ENABLED
     // BLE-companion sends track their own expected-ack table; let it check
     // every ack (it self-filters and computes rtt from its own send times).
-    // Previously this only ran inside the single-slot match below, which UI
-    // sends never armed — phone delivery confirmations were dead too.
-    if (ble_companion) {
-        uint32_t raw_ack;
-        memcpy(&raw_ack, data, 4);
-        ble_companion->pushSendConfirmed(raw_ack);
-    }
+    if (ble_companion) ble_companion->pushSendConfirmed(ack);
 #endif
 
     // An app send's ACK (sendAppDM) goes to the app inbox. Each app send has
     // its own slot, so it never touches the chat's tracked send below.
-    uint32_t app_ack;
-    memcpy(&app_ack, data, 4);
     for (int i = 0; i < APP_ACK_COUNT; i++) {
         AppAck& a = _app_acks[i];
-        if (!a.waiting || a.ack != app_ack) continue;
+        if (!a.waiting || a.ack != ack) continue;
         a.waiting = false;
         AppInboxEntry& e = appInboxAdd();
         e.is_ack = 1;
-        e.ack    = app_ack;
+        e.ack    = ack;
         e.rtt_ms = _ms->getMillis() - a.sent_ms;
         memcpy(e.key, a.key, PUB_KEY_SIZE);
         _stat_acks_rx++;
         SLog.printf("[MESH RX] ACK for app message %08lx (%lu ms)\n",
-                    (unsigned long)app_ack, (unsigned long)e.rtt_ms);
+                    (unsigned long)ack, (unsigned long)e.rtt_ms);
         return lookupContactByPubKey(a.key, PUB_KEY_SIZE);
     }
 
@@ -2341,6 +2350,7 @@ ContactInfo* PunkMesh::processAck(const uint8_t *data)
             // Whatever attempt landed, the UI indexed the original ack.
             ui_ack = _pending_send.orig_ack;
             _pending_send.active = false;
+            setMsgOutcome(_pending_send.msg_hash, MSG_OUTCOME_DELIVERED);
             curr_recipient = lookupContactByPubKey(_pending_send.recipient_pub, PUB_KEY_SIZE);
         }
         if (curr_recipient) {
@@ -2348,16 +2358,21 @@ ContactInfo* PunkMesh::processAck(const uint8_t *data)
         }
 
         // Notify the Lua UI so it can mark the sent DM delivered.
-        if (rx_event_queue) {
-            RxEvent ev;
-            memset(&ev, 0, sizeof(ev));
-            ev.kind = RxEvent::ACK;
-            ev.ack  = ui_ack;
-            ev.rtt  = (int32_t)rtt;
-            xQueueSend(rx_event_queue, &ev, 0);
-        }
+        queueAckEvent(ui_ack, (int32_t)rtt);
         return curr_recipient;
     }
+
+    // A DM that is not on the ladder: one it gave up or let go of for a newer
+    // DM, or one sent from the phone or by a program.
+    for (int i = 0; i < _msg_path_count; i++) {
+        const MsgPathEntry& e = _msg_paths[i];
+        if (e.ack == 0 || e.ack != ack) continue;
+        if (setMsgOutcome(e.msg_hash, MSG_OUTCOME_DELIVERED)) {
+            queueAckEvent(e.ui_ack, (int32_t)(_ms->getMillis() - e.sent_ms));
+        }
+        break;
+    }
+
     // Not our pending DM ack — maybe a keep-alive ack from a logged-in
     // room/repeater (matches MyMesh.cpp:425 upstream behavior).
     return checkConnectionsAck(data);
@@ -2413,14 +2428,7 @@ void PunkMesh::onMessageRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_
     recordPath(from.id.pub_key, pkt->path_len, pkt->path,
                last_rx_snr, last_rx_rssi, PATH_SRC_MSG_RX, pkt->isRouteDirect());
 
-    MsgPathEntry* mpe = findMsgPaths(_last_pkt_hash);
-    if (mpe) {
-        mpe->is_message   = true;
-        mpe->is_dm        = true;
-        mpe->channel_idx  = -1;
-        strncpy(mpe->peer, from.name, sizeof(mpe->peer) - 1);
-        mpe->peer[sizeof(mpe->peer) - 1] = '\0';
-    }
+    markMsgStored(true, from.name);
 
     // Hand off to the UI core via rx_event_queue. The UI loop on Core 0
     // picks this up in drain_rx_events() and calls into Lua there —
@@ -2611,14 +2619,7 @@ void PunkMesh::onSignedMessageRecv(const ContactInfo &from, mesh::Packet *pkt, u
     recordPath(from.id.pub_key, pkt->path_len, pkt->path,
                last_rx_snr, last_rx_rssi, PATH_SRC_MSG_RX, pkt->isRouteDirect());
 
-    MsgPathEntry* mpe = findMsgPaths(_last_pkt_hash);
-    if (mpe) {
-        mpe->is_message   = true;
-        mpe->is_dm        = true;
-        mpe->channel_idx  = -1;
-        strncpy(mpe->peer, from.name, sizeof(mpe->peer) - 1);
-        mpe->peer[sizeof(mpe->peer) - 1] = '\0';
-    }
+    markMsgStored(true, from.name);
 
     // Hand off to the UI core (see onMessageRecv for the why).
     if (rx_event_queue) {
@@ -2691,13 +2692,8 @@ void PunkMesh::onChannelMessageRecv(const mesh::GroupChannel &channel, mesh::Pac
                          pkt->isRouteDirect(), pkt->path_len, pkt->path,
                          _last_pkt_hash, /*sender_ts=*/timestamp);
 
-    MsgPathEntry* mpe = findMsgPaths(_last_pkt_hash);
-    if (mpe) {
-        mpe->is_message   = true;
-        mpe->is_dm        = false;
-        mpe->channel_idx  = (int8_t)channel_idx;
-        mpe->peer[0]      = '\0';
-    }
+    // An unknown channel has no log.
+    markMsgStored(false, channel_idx < 0 ? "" : channel_name_for_idx(*this, channel_idx).c_str());
 
     // Hand off to UI core. See onMessageRecv for the why.
     if (rx_event_queue) {
@@ -2904,8 +2900,9 @@ uint32_t PunkMesh::calcFloodTimeoutMillisFor(uint32_t pkt_airtime_millis) const
 }
 uint32_t PunkMesh::calcDirectTimeoutMillisFor(uint32_t pkt_airtime_millis, uint8_t path_len) const
 {
+    uint8_t hops = path_len & 63;   // the top two bits hold the ID size
     return SEND_TIMEOUT_BASE_MILLIS +
-           ((pkt_airtime_millis * DIRECT_SEND_PERHOP_FACTOR + DIRECT_SEND_PERHOP_EXTRA_MILLIS) * (path_len + 1));
+           ((pkt_airtime_millis * DIRECT_SEND_PERHOP_FACTOR + DIRECT_SEND_PERHOP_EXTRA_MILLIS) * (hops + 1));
 }
 
 // Retry ladder for device-UI sends: up to 3 tries via the stored path, then
@@ -2958,6 +2955,9 @@ void PunkMesh::pendingSendLadderStep()
             if (_pending_send.ack_count < 5) {
                 _pending_send.acks[_pending_send.ack_count++] = new_ack;
             }
+            // A try is a packet of its own: its repeats count for the message.
+            trackSentMessage(_last_tx_hash, _pending_send.msg_hash, true, _pending_send.peer,
+                             new_ack, _pending_send.orig_ack, est_timeout);
             SLog.printf("   no ACK — retry %u/%u via %s\n",
                         (unsigned)_pending_send.attempt + 1,
                         (unsigned)_pending_send.total_attempts,
@@ -2991,14 +2991,7 @@ void PunkMesh::onSendTimeout()
     // Tell the Lua UI the send failed (only if there is still a pending ack —
     // a successful processAck clears expected_ack_crc, so this won't fire a
     // false failure after a delivery).
-    if (rx_event_queue && expected_ack_crc != 0 && !_pending_send.active) {
-        RxEvent ev;
-        memset(&ev, 0, sizeof(ev));
-        ev.kind = RxEvent::ACK;
-        ev.ack  = expected_ack_crc;
-        ev.rtt  = -1;
-        xQueueSend(rx_event_queue, &ev, 0);
-    }
+    if (expected_ack_crc != 0 && !_pending_send.active) queueAckEvent(expected_ack_crc, -1);
 }
 
 // ── Path history tracker ──────────────────────────────────────────
@@ -3157,17 +3150,48 @@ MsgPathEntry* PunkMesh::findMsgPaths(const uint8_t* hash) {
     return nullptr;
 }
 
+// Whether an entry must not be given to another packet yet.
+bool PunkMesh::msgPathHeld(const MsgPathEntry& e) const {
+    if (!e.own) return false;
+    if (e.wait_echo || e.wait_ack) return true;
+    return e.is_message && _ms->getMillis() - e.sent_ms < OWN_MSG_PATH_KEEP_MS;
+}
+
+// An empty entry for a packet that is not in the list. The entries are given
+// out in turn, passing over held ones. With MAX_OWN_MSG_PATHS held, a packet we
+// send takes the one of ours that went out longest ago instead.
+MsgPathEntry* PunkMesh::newMsgPaths(const uint8_t* hash, bool own) {
+    MsgPathEntry* entry = nullptr;
+    if (own) {
+        int held = 0;
+        for (int i = 0; i < _msg_path_count; i++) {
+            MsgPathEntry& e = _msg_paths[i];
+            if (!msgPathHeld(e)) continue;
+            held++;
+            if (!entry || (long)(e.sent_ms - entry->sent_ms) < 0) entry = &e;
+        }
+        if (held < MAX_OWN_MSG_PATHS) entry = nullptr;
+    }
+    for (int n = 0; !entry; n++) {
+        MsgPathEntry& e = _msg_paths[_msg_path_next];
+        _msg_path_next = (_msg_path_next + 1) % MAX_MSG_PATH_ENTRIES;
+        if (_msg_path_count < MAX_MSG_PATH_ENTRIES) _msg_path_count++;
+        if (!msgPathHeld(e) || n == MAX_MSG_PATH_ENTRIES) entry = &e;
+    }
+
+    PendingRepeat* pr = findPendingRepeat(*entry);
+    if (pr) pr->entry = nullptr;
+    memset(entry, 0, sizeof(*entry));
+    memcpy(entry->pkt_hash, hash, MAX_HASH_SIZE);
+    memcpy(entry->msg_hash, hash, MAX_HASH_SIZE);
+    return entry;
+}
+
 MsgPathEntry* PunkMesh::recordMsgPath(const uint8_t* hash, uint16_t path_len,
                                        const uint8_t* path, float snr,
                                        float rssi, bool is_direct) {
     MsgPathEntry* entry = findMsgPaths(hash);
-    if (!entry) {
-        entry = &_msg_paths[_msg_path_next];
-        memset(entry, 0, sizeof(*entry));
-        memcpy(entry->pkt_hash, hash, MAX_HASH_SIZE);
-        _msg_path_next = (_msg_path_next + 1) % MAX_MSG_PATH_ENTRIES;
-        if (_msg_path_count < MAX_MSG_PATH_ENTRIES) _msg_path_count++;
-    }
+    if (!entry) entry = newMsgPaths(hash, false);
 
     for (int i = 0; i < entry->path_count; i++) {
         if (paths_equal(entry->paths[i].path_len, entry->paths[i].path,
@@ -3193,51 +3217,208 @@ MsgPathEntry* PunkMesh::recordMsgPath(const uint8_t* hash, uint16_t path_len,
     return entry;
 }
 
-void PunkMesh::persistExtraPath(const uint8_t* hash, const ObservedPath& op) {
-    if (!_storage) return;
-    MsgPathEntry* entry = findMsgPaths(hash);
-    if (!entry || !entry->is_message) return;
-
-    // MC-PKG divergence: paths cross the boundary as char* (mcs_ bridges).
-    char fpath[128];
-    fpath[0] = '\0';
-    if (entry->is_dm) {
-        if (entry->peer[0] == '\0') return;            // no peer — no DM log to attach to
-        mcs_dm_msg_path(entry->peer, fpath, sizeof(fpath));
-    } else {
-        if (entry->channel_idx < 0) return;            // unknown channel — no log exists
-        String ch_name = channel_name_for_idx(*this, entry->channel_idx);
-        mcs_channel_msg_path(ch_name.c_str(), fpath, sizeof(fpath));
-    }
-    if (!fpath[0]) return;
-
-    // O(1) append to the per-conversation .paths sidecar, joined back to this
-    // message by hash on read. Replaces the old whole-file read+rewrite, which
-    // malloc'd the entire (growing) message log per repeat heard — the source of
-    // the PSRAM fragmentation that starved large allocations over uptime.
-    mcs_append_extra_path(fpath, hash, &op);
+void PunkMesh::markMsgStored(bool is_dm, const char* chat) {
+    MsgPathEntry* entry = findMsgPaths(_last_pkt_hash);
+    if (!entry) return;
+    entry->is_message = true;
+    entry->is_dm      = is_dm;
+    strncpy(entry->chat, chat, sizeof(entry->chat) - 1);
+    entry->chat[sizeof(entry->chat) - 1] = '\0';
 }
 
-void PunkMesh::preRegisterSentHash(const uint8_t* hash, bool is_dm,
-                                    int8_t channel_idx, const char* peer) {
-    MsgPathEntry* entry = findMsgPaths(hash);
-    if (!entry) {
-        entry = &_msg_paths[_msg_path_next];
-        memset(entry, 0, sizeof(*entry));
-        memcpy(entry->pkt_hash, hash, MAX_HASH_SIZE);
-        _msg_path_next = (_msg_path_next + 1) % MAX_MSG_PATH_ENTRIES;
-        if (_msg_path_count < MAX_MSG_PATH_ENTRIES) _msg_path_count++;
+// The log of the chat an entry's message is stored in. False when it is in none.
+bool PunkMesh::msgLogPath(const MsgPathEntry& e, char* out, int out_sz) {
+    out[0] = '\0';
+    if (!_storage || !e.is_message || e.chat[0] == '\0') return false;
+    // MC-PKG divergence: paths cross the boundary as char* (mcs_ bridges).
+    if (e.is_dm) mcs_dm_msg_path(e.chat, out, out_sz);
+    else         mcs_channel_msg_path(e.chat, out, out_sz);
+    return out[0] != '\0';
+}
+
+// O(1) append to the per-conversation .paths sidecar, joined back to the
+// message by hash on read.
+void PunkMesh::persistExtraPath(const MsgPathEntry& e, const ObservedPath& op) {
+    char fpath[128];
+    if (msgLogPath(e, fpath, sizeof(fpath))) mcs_append_extra_path(fpath, e.msg_hash, &op);
+}
+
+bool PunkMesh::getMsgRoute(const uint8_t* msg_hash, int k, ObservedPath& out) {
+    for (int i = 0; i < _msg_path_count; i++) {
+        const MsgPathEntry& e = _msg_paths[i];
+        if (!e.is_message || memcmp(e.msg_hash, msg_hash, MAX_HASH_SIZE) != 0) continue;
+        if (k < e.path_count) {
+            out = e.paths[k];
+            return true;
+        }
+        k -= e.path_count;
     }
-    entry->is_message  = true;
-    entry->is_dm       = is_dm;
-    entry->channel_idx = channel_idx;
-    entry->path_count  = 0;
-    if (peer) {
-        strncpy(entry->peer, peer, sizeof(entry->peer) - 1);
-        entry->peer[sizeof(entry->peer) - 1] = '\0';
+    return false;
+}
+
+// ── What becomes of a message we sent ────────────────────────────
+
+// A packet of ours is queued, for the first time or again: it waits for a
+// repeat. sentPacketDone sets the time that wait really takes.
+MsgPathEntry* PunkMesh::trackSentPacket(const uint8_t* hash) {
+    MsgPathEntry* e = findMsgPaths(hash);
+    if (!e) e = newMsgPaths(hash, true);
+    e->own        = true;
+    e->airing     = true;
+    e->wait_echo  = true;
+    e->sent_ms    = _ms->getMillis();
+    e->echo_until = futureMillis(echoWaitMs() + SEND_REPORT_WAIT_MS);
+    return e;
+}
+
+void PunkMesh::trackSentMessage(const uint8_t* hash, const uint8_t* msg_hash, bool is_dm,
+                                const char* chat, uint32_t ack, uint32_t ui_ack,
+                                uint32_t ack_wait_ms) {
+    // A retry: the wait for the ACK moves on to it.
+    for (int i = 0; i < _msg_path_count; i++) {
+        if (memcmp(_msg_paths[i].msg_hash, msg_hash, MAX_HASH_SIZE) == 0)
+            _msg_paths[i].wait_ack = false;
+    }
+
+    MsgPathEntry* e = trackSentPacket(hash);
+    memcpy(e->msg_hash, msg_hash, MAX_HASH_SIZE);
+    e->is_message = true;
+    e->is_dm      = is_dm;
+    strncpy(e->chat, chat, sizeof(e->chat) - 1);
+    e->chat[sizeof(e->chat) - 1] = '\0';
+    e->ack        = ack;
+    e->ui_ack     = ui_ack;
+    e->wait_ack   = ack != 0;
+    e->ack_until  = futureMillis(ack_wait_ms);
+}
+
+// The radio is done with a packet. For one of ours the wait for a repeat runs
+// from now on, or is over when the packet did not get out.
+void PunkMesh::sentPacketDone(const mesh::Packet* pkt, bool aired) {
+    bool any = false;
+    for (int i = 0; i < _msg_path_count; i++) any |= _msg_paths[i].airing;
+    if (!any) return;
+
+    uint8_t hash[MAX_HASH_SIZE];
+    pkt->calculatePacketHash(hash);
+    MsgPathEntry* e = findMsgPaths(hash);
+    if (!e || !e->airing) return;
+    e->airing = false;
+    if (aired) {
+        e->aired      = true;
+        e->sent_ms    = _ms->getMillis();
+        e->echo_until = futureMillis(echoWaitMs());
     } else {
-        entry->peer[0] = '\0';
+        e->echo_until = _ms->getMillis();
     }
+}
+
+// What became of a message we sent: noted in the entries of its packets and
+// saved with its chat. False when the message is not in the list or this was
+// known already.
+bool PunkMesh::setMsgOutcome(const uint8_t* msg_hash, uint8_t outcome) {
+    static const char* const WORD[] = { "", "not_heard", "delivered", "failed" };
+    const MsgPathEntry* changed = nullptr;
+    for (int i = 0; i < _msg_path_count; i++) {
+        MsgPathEntry& e = _msg_paths[i];
+        if (!e.own || !e.is_message || memcmp(e.msg_hash, msg_hash, MAX_HASH_SIZE) != 0) continue;
+        if (e.outcome != outcome) changed = &e;
+        e.outcome  = outcome;
+        e.wait_ack = false;
+        if (outcome == MSG_OUTCOME_DELIVERED) {
+            // It got there: Message Repeat has nothing left to do.
+            e.wait_echo = false;
+            e.airing    = false;
+            PendingRepeat* pr = findPendingRepeat(e);
+            if (pr) pr->entry = nullptr;
+        }
+    }
+    if (!changed) return false;
+
+    char fpath[128];
+    if (msgLogPath(*changed, fpath, sizeof(fpath)))
+        mcs_append_msg_outcome(fpath, msg_hash, WORD[outcome]);
+    return true;
+}
+
+void PunkMesh::stepSentPackets() {
+    for (int i = 0; i < _msg_path_count; i++) {
+        MsgPathEntry& e = _msg_paths[i];
+        if (e.wait_echo && (e.path_count > 0 || millisHasNowPassed(e.echo_until))) endEchoWait(e);
+        if (e.wait_ack && millisHasNowPassed(e.ack_until)) endAckWait(e);
+    }
+}
+
+// A repeat was heard, or the time for one is over.
+void PunkMesh::endEchoWait(MsgPathEntry& e) {
+    PendingRepeat* pr = findPendingRepeat(e);
+    if (pr) {
+        if (e.path_count > 0) {
+            SLog.println("[MSG REPEAT] echo heard, confirmed");
+        } else if (_prefs.msg_repeat_enabled && pr->attempts_remaining > 0) {
+            resendPacket(*pr);
+            return;
+        } else {
+            SLog.println("[MSG REPEAT] exhausted, no echo heard");
+        }
+        pr->entry = nullptr;
+    }
+    e.wait_echo = false;
+    e.airing    = false;
+
+    // A direct message is not judged by its repeats: its ACK decides, and for a
+    // command the reply does.
+    if (e.path_count > 0 || !e.is_message || e.ack != 0) return;
+    if (!e.aired)      setMsgOutcome(e.msg_hash, MSG_OUTCOME_FAILED);
+    else if (!e.is_dm) setMsgOutcome(e.msg_hash, MSG_OUTCOME_NOT_HEARD);
+}
+
+// The time for the ACK is over. For the DM on the retry ladder that decides
+// nothing yet: pendingSendLadderStep does.
+void PunkMesh::endAckWait(MsgPathEntry& e) {
+    e.wait_ack = false;
+    if (onSendLadder(e.msg_hash)) return;
+    if (setMsgOutcome(e.msg_hash, MSG_OUTCOME_FAILED)) queueAckEvent(e.ui_ack, -1);
+}
+
+void PunkMesh::getSentStatus(const uint8_t* msg_hash, SentStatus& st) {
+    memset(&st, 0, sizeof(st));
+    bool    on_ladder = onSendLadder(msg_hash);
+    bool    wait_echo = false, wait_ack = on_ladder;
+    uint8_t outcome   = MSG_OUTCOME_NONE;
+    int     packets   = 0;
+    const PendingRepeat* pr = nullptr;
+    for (int i = 0; i < _msg_path_count; i++) {
+        const MsgPathEntry& e = _msg_paths[i];
+        if (!e.own || memcmp(e.msg_hash, msg_hash, MAX_HASH_SIZE) != 0) continue;
+        packets++;
+        st.count  += e.path_count;
+        outcome    = e.outcome;
+        wait_echo |= e.wait_echo;
+        wait_ack  |= e.wait_ack;
+        st.open   |= msgPathHeld(e);
+        if (memcmp(e.pkt_hash, msg_hash, MAX_HASH_SIZE) == 0) pr = findPendingRepeat(e);
+    }
+    st.open |= on_ladder;
+
+    if (st.count > 0) {
+        st.status = 2;
+    } else if (pr && _prefs.msg_repeat_enabled) {
+        st.status    = 1;
+        st.remaining = pr->attempts_remaining;
+        st.total     = pr->attempts;
+    } else if (wait_echo) {
+        st.status = 4;
+    } else if (packets > 0) {
+        st.status = 3;
+    }
+
+    if (outcome == MSG_OUTCOME_DELIVERED)   st.delivery = "delivered";
+    else if (outcome == MSG_OUTCOME_FAILED) st.delivery = "failed";
+    else if (wait_ack)                      st.delivery = "waiting";
+
+    st.try_no = on_ladder ? _pending_send.attempt + 1 : packets;
+    st.tries  = on_ladder ? _pending_send.total_attempts : packets;
 }
 
 void PunkMesh::setDefaultScope(const char* name) {
@@ -3256,14 +3437,14 @@ void PunkMesh::setDefaultScope(const char* name) {
     savePrefs();
 }
 
-void PunkMesh::sendFloodWithScope(mesh::Packet* pkt, uint32_t delay_millis,
-                                  const uint8_t* key_override) {
+uint16_t PunkMesh::sendFloodWithScope(mesh::Packet* pkt, uint32_t delay_millis,
+                                      const uint8_t* key_override) {
     // Precedence: per-channel override > phone-set runtime setting (un-scoped,
     // or its scope key) > default.
     const uint8_t* key = key_override;
     if (!key && _ble_send_unscoped) {
         sendFlood(pkt, delay_millis, pathHashSize());
-        return;
+        return 0;
     }
     if (!key) {
         key = _prefs.default_scope_key;
@@ -3275,12 +3456,13 @@ void PunkMesh::sendFloodWithScope(mesh::Packet* pkt, uint32_t delay_millis,
     memcpy(scope.key, key, sizeof(scope.key));
     if (scope.isNull()) {
         sendFlood(pkt, delay_millis, pathHashSize());
-    } else {
-        uint16_t codes[2];
-        codes[0] = scope.calcTransportCode(pkt);
-        codes[1] = 0;  // single scope; second code reserved (region/return)
-        sendFlood(pkt, codes, delay_millis, pathHashSize());
+        return 0;
     }
+    uint16_t codes[2];
+    codes[0] = scope.calcTransportCode(pkt);   // never 0
+    codes[1] = 0;  // single scope; second code reserved (region/return)
+    sendFlood(pkt, codes, delay_millis, pathHashSize());
+    return codes[0];
 }
 
 void PunkMesh::sendFloodScoped(const ContactInfo& recipient, mesh::Packet* pkt, uint32_t delay_millis) {
@@ -3296,10 +3478,10 @@ void PunkMesh::sendFloodScoped(const ContactInfo& recipient, mesh::Packet* pkt, 
     // Base sendFloodScoped ignores the recipient and floods unscoped with a
     // 1-byte path hash; route through sendFloodWithScope so the multi-byte path
     // size AND the configured default transport scope (region) are applied.
-    sendFloodWithScope(pkt, delay_millis);
+    uint16_t region_code = sendFloodWithScope(pkt, delay_millis);
 
     if (_prefs.msg_repeat_enabled) {
-        registerPendingRepeat(_last_tx_hash, saved_header, saved_payload, saved_len);
+        registerPendingRepeat(_last_tx_hash, saved_header, saved_payload, saved_len, region_code);
     }
 }
 
@@ -3339,10 +3521,10 @@ void PunkMesh::sendFloodScoped(const mesh::GroupChannel& channel, mesh::Packet* 
     // Base sendFloodScoped ignores the channel and floods unscoped with a
     // 1-byte path hash; route through sendFloodWithScope so the multi-byte path
     // size AND the transport scope (per-channel or default region) are applied.
-    sendFloodWithScope(pkt, delay_millis, key_override);
+    uint16_t region_code = sendFloodWithScope(pkt, delay_millis, key_override);
 
     if (_prefs.msg_repeat_enabled) {
-        registerPendingRepeat(_last_tx_hash, saved_header, saved_payload, saved_len);
+        registerPendingRepeat(_last_tx_hash, saved_header, saved_payload, saved_len, region_code);
     }
 }
 
@@ -3377,7 +3559,7 @@ void PunkMesh::sendDirectTracked(const ContactInfo& recipient, mesh::Packet* pkt
     sendDirect(pkt, recipient.out_path, recipient.out_path_len);
 
     if (want_repeat) {
-        registerPendingRepeat(_last_tx_hash, saved_header, saved_payload, saved_len,
+        registerPendingRepeat(_last_tx_hash, saved_header, saved_payload, saved_len, 0,
                               saved_path, saved_path_len);
     }
 }
@@ -3545,109 +3727,73 @@ int PunkMesh::sendAppDM(const ContactInfo& recipient, const char* text, uint8_t 
 
 // ── Message repeat ───────────────────────────────────────────────
 
+PendingRepeat* PunkMesh::findPendingRepeat(const MsgPathEntry& e) {
+    for (int i = 0; i < MAX_PENDING_REPEATS; i++) {
+        if (_pending_repeats[i].entry == &e) return &_pending_repeats[i];
+    }
+    return nullptr;
+}
+
 void PunkMesh::registerPendingRepeat(const uint8_t* hash, uint8_t header,
                                      const uint8_t* payload, uint16_t payload_len,
+                                     uint16_t region_code,
                                      const uint8_t* path, uint8_t path_len) {
-    int slot = -1;
-    for (int i = 0; i < MAX_PENDING_REPEATS; i++) {
-        if (!_pending_repeats[i].active) { slot = i; break; }
+    MsgPathEntry* entry = trackSentPacket(hash);
+    PendingRepeat* slot = findPendingRepeat(*entry);   // the same packet once more
+    for (int i = 0; !slot && i < MAX_PENDING_REPEATS; i++) {
+        if (!_pending_repeats[i].entry) slot = &_pending_repeats[i];
     }
-    if (slot < 0) {
-        slot = 0;
+    if (!slot) {
+        // All taken: the packet that went out longest ago is not sent again.
+        slot = &_pending_repeats[0];
         for (int i = 1; i < MAX_PENDING_REPEATS; i++) {
-            if (_pending_repeats[i].next_retry_time < _pending_repeats[slot].next_retry_time)
-                slot = i;
+            PendingRepeat& p = _pending_repeats[i];
+            if ((long)(p.entry->sent_ms - slot->entry->sent_ms) < 0) slot = &p;
         }
     }
 
-    PendingRepeat& pr = _pending_repeats[slot];
+    PendingRepeat& pr = *slot;
+    pr.entry = entry;
     pr.header = header;
     memcpy(pr.payload, payload, payload_len);
     pr.payload_len = payload_len;
-    memcpy(pr.pkt_hash, hash, MAX_HASH_SIZE);
-    pr.attempts_remaining = _prefs.msg_repeat_max;
-    pr.next_retry_time = millis() + (unsigned long)_prefs.msg_repeat_interval_secs * 1000UL;
+    pr.region_code = region_code;
+    pr.attempts = _prefs.msg_repeat_max;
+    pr.attempts_remaining = pr.attempts;
     // Direct packets re-air on their saved route (the payload doesn't carry it).
     pr.direct = (path != nullptr);
     pr.path_len = path_len;
     memset(pr.path, 0, sizeof(pr.path));
     if (path) memcpy(pr.path, path, MAX_PATH_SIZE);
-    pr.active = true;
 
     SLog.printf("[MSG REPEAT] registered (%s), %d retries, interval %ds\n",
                   pr.direct ? "direct" : "flood",
                   pr.attempts_remaining, _prefs.msg_repeat_interval_secs);
 }
 
-void PunkMesh::checkPendingRepeats() {
-    unsigned long now = millis();
-    for (int i = 0; i < MAX_PENDING_REPEATS; i++) {
-        PendingRepeat& pr = _pending_repeats[i];
-        if (!pr.active) continue;
+// The packet goes out once more, the way it went out the first time. With no
+// packet free nothing happens and the next step tries again.
+void PunkMesh::resendPacket(PendingRepeat& pr) {
+    auto pkt = obtainNewPacket();
+    if (!pkt) return;
 
-        MsgPathEntry* mpe = findMsgPaths(pr.pkt_hash);
-        if (mpe && mpe->path_count > 0) {
-            pr.active = false;
-            RepeatOutcome& ro = _repeat_history[_repeat_history_next];
-            memcpy(ro.pkt_hash, pr.pkt_hash, MAX_HASH_SIZE);
-            ro.status = 2;
-            _repeat_history_next = (_repeat_history_next + 1) % MAX_REPEAT_HISTORY;
-            SLog.println("[MSG REPEAT] echo heard, confirmed");
-            continue;
-        }
-
-        if (now < pr.next_retry_time) continue;
-
-        if (pr.attempts_remaining == 0) {
-            pr.active = false;
-            RepeatOutcome& ro = _repeat_history[_repeat_history_next];
-            memcpy(ro.pkt_hash, pr.pkt_hash, MAX_HASH_SIZE);
-            ro.status = 3;
-            _repeat_history_next = (_repeat_history_next + 1) % MAX_REPEAT_HISTORY;
-            SLog.println("[MSG REPEAT] exhausted, no echo heard");
-            continue;
-        }
-
-        auto pkt = obtainNewPacket();
-        if (!pkt) continue;
-
-        pkt->header = pr.header;
-        memcpy(pkt->payload, pr.payload, pr.payload_len);
-        pkt->payload_len = pr.payload_len;
-        if (pr.direct) {
-            sendDirect(pkt, pr.path, pr.path_len);
-        } else {
-            sendFlood(pkt, (uint32_t)0, pathHashSize());
-        }
-
-        pr.attempts_remaining--;
-        pr.next_retry_time = now + (unsigned long)_prefs.msg_repeat_interval_secs * 1000UL;
-
-        SLog.printf("[MSG REPEAT] retransmit (%s), %d remaining\n",
-                    pr.direct ? "direct" : "flood", pr.attempts_remaining);
+    pkt->header = pr.header;
+    memcpy(pkt->payload, pr.payload, pr.payload_len);
+    pkt->payload_len = pr.payload_len;
+    if (pr.direct) {
+        sendDirect(pkt, pr.path, pr.path_len);
+    } else if (pr.region_code) {
+        // The code depends on the region key and the payload only.
+        uint16_t codes[2] = { pr.region_code, 0 };
+        sendFlood(pkt, codes, 0, pathHashSize());
+    } else {
+        sendFlood(pkt, (uint32_t)0, pathHashSize());
     }
-}
+    trackSentPacket(pr.entry->pkt_hash);
+    pr.attempts_remaining--;
 
-int PunkMesh::getRepeatStatus(const uint8_t* hash, int* remaining, int* total) {
-    if (remaining) *remaining = 0;
-    if (total)     *total     = 0;
-    for (int i = 0; i < MAX_PENDING_REPEATS; i++) {
-        if (_pending_repeats[i].active &&
-            memcmp(_pending_repeats[i].pkt_hash, hash, MAX_HASH_SIZE) == 0) {
-            if (remaining) *remaining = _pending_repeats[i].attempts_remaining;
-            if (total)     *total     = _prefs.msg_repeat_max;
-            return 1;
-        }
-    }
-    for (int i = 0; i < MAX_REPEAT_HISTORY; i++) {
-        if (memcmp(_repeat_history[i].pkt_hash, hash, MAX_HASH_SIZE) == 0 &&
-            _repeat_history[i].status != 0) {
-            return _repeat_history[i].status;
-        }
-    }
-    MsgPathEntry* mpe = findMsgPaths(hash);
-    if (mpe && mpe->path_count > 0) return 2;
-    return 0;
+    SLog.printf("[MSG REPEAT] retransmit (%s), %d remaining\n",
+                pr.direct ? "direct" : "flood", pr.attempts_remaining);
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -3677,13 +3823,13 @@ PunkMesh::PunkMesh(mesh::Radio &radio, StdRNG &rng, mesh::RTCClock &rtc, SimpleM
     _prefs.archive_contacts = 1;  // default on (preserves prior always-archive)
     _prefs.contact_overwrite = 1; // default on: overwrite oldest non-fav when full
 
-    memset(_pending_repeats, 0, sizeof(_pending_repeats));
-    memset(_repeat_history, 0, sizeof(_repeat_history));
     // The PunkMesh object lives on the heap, so members are NOT zeroed:
     // without this, garbage `active` flags made loop() expire phantom
     // connections at boot, printing their uninitialized (unterminated)
     // name buffers as gibberish and queueing bogus CONN_LOST events.
     memset(_conn_watch, 0, sizeof(_conn_watch));
+    memset(_pending_repeats, 0, sizeof(_pending_repeats));
+    memset(_msg_paths, 0, sizeof(_msg_paths));
 
     command[0] = 0;
     curr_recipient = NULL;
@@ -3700,6 +3846,7 @@ uint8_t PunkMesh::getCodingRatePref() const { return _prefs.coding_rate; }
 void PunkMesh::begin()
 {
     BaseChatMesh::begin();
+    _sent_step_at = futureMillis(0);
 
     // Tells an app reading the inbox that it is a new one (ids restart).
     getRNG()->random((uint8_t*)&_app_start_id, sizeof(_app_start_id));
@@ -3898,6 +4045,7 @@ void PunkMesh::logRxRaw(float snr, float rssi, const uint8_t raw[], int len) {
 }
 
 void PunkMesh::logTx(mesh::Packet* pkt, int len) {
+    sentPacketDone(pkt, true);
     PktCapture* e = rcap::push(PKT_CAP_DIR_TX);
     if (!e) return;
     e->parsed = 1;
@@ -3906,6 +4054,7 @@ void PunkMesh::logTx(mesh::Packet* pkt, int len) {
 }
 
 void PunkMesh::logTxFail(mesh::Packet* pkt, int len) {
+    sentPacketDone(pkt, false);
     PktCapture* e = rcap::push(PKT_CAP_DIR_TX_FAIL);
     if (!e) return;
     e->parsed = 1;
@@ -3921,13 +4070,10 @@ void PunkMesh::logRx(mesh::Packet* pkt, int len, float score) {
     MsgPathEntry* entry = findMsgPaths(_last_pkt_hash);
     uint8_t old_count = entry ? entry->path_count : 0;
 
-    recordMsgPath(_last_pkt_hash, pkt->path_len, pkt->path,
-                  last_rx_snr, last_rx_rssi, pkt->isRouteDirect());
-
-    entry = findMsgPaths(_last_pkt_hash);
-    if (entry && entry->is_message && entry->path_count > old_count) {
-        persistExtraPath(_last_pkt_hash,
-                         entry->paths[entry->path_count - 1]);
+    entry = recordMsgPath(_last_pkt_hash, pkt->path_len, pkt->path,
+                          last_rx_snr, last_rx_rssi, pkt->isRouteDirect());
+    if (entry->path_count > old_count) {
+        persistExtraPath(*entry, entry->paths[entry->path_count - 1]);
     }
 
     // One atomic line — separate prints could interleave / be partially dropped.
@@ -4057,7 +4203,8 @@ PunkMesh::SendResult PunkMesh::sendAndPersistDM(ContactInfo& recipient,
                    timestamp, 0.0f, 0.0f, 0,
                    r.code == MSG_SEND_SENT_DIRECT,
                    0, nullptr, r.tx_hash);
-    preRegisterSentHash(r.tx_hash, true, -1, recipient.name);
+    trackSentMessage(r.tx_hash, r.tx_hash, true, recipient.name,
+                     r.expected_ack, r.expected_ack, r.est_timeout);
     return r;
 }
 
@@ -4075,7 +4222,7 @@ bool PunkMesh::sendAndPersistChannelMsg(int channel_idx, uint32_t timestamp,
     memcpy(local_hash, _last_tx_hash, MAX_HASH_SIZE);
     appendChannelMessage(channel_idx, _prefs.node_name, text, timestamp,
                         0.0f, 0.0f, 0, false, 0, nullptr, local_hash);
-    preRegisterSentHash(local_hash, false, (int8_t)channel_idx, nullptr);
+    trackSentMessage(local_hash, local_hash, false, cd.name);
     if (out_hash) memcpy(out_hash, local_hash, MAX_HASH_SIZE);
     return true;
 }
@@ -4383,7 +4530,10 @@ void PunkMesh::handleCommand(const char *command)
 void PunkMesh::loop()
 {
     BaseChatMesh::loop();
-    if (_prefs.msg_repeat_enabled) checkPendingRepeats();
+    if (millisHasNowPassed(_sent_step_at)) {
+        _sent_step_at = futureMillis(500);
+        stepSentPackets();
+    }
 
     // Retry-ladder ack timeout for the tracked send (tracked sends don't arm
     // the base class's private txt_send_timeout — this deadline replaces it).

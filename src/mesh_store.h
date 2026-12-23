@@ -32,6 +32,7 @@ typedef struct lua_State lua_State;
 #define MSTORE_PATH_MAX      64   // == MeshCore MAX_PATH_SIZE at lift time
 #define MSTORE_MAX_CHANNELS  20   // == MAX_GROUP_CHANNELS (platformio.ini -D)
 #define MSTORE_RPATHS_MAX    8    // == MAX_PATHS_PER_MSG at lift time
+#define MSTORE_OUTCOME_MAX   11   // longest word append_msg_outcome takes
 
 struct ObservedPath {
   uint16_t path_len;
@@ -140,6 +141,11 @@ void append_dm_message(const char* peer, const char* from, const char* text,
 // O(1) append of one observed extra path to the conversation's .paths sidecar.
 void append_extra_path(const String& msg_log_path, const uint8_t* hash,
                        const ObservedPath& op);
+// O(1) append of what became of a message we sent, to the same file: one word
+// of 1 to MSTORE_OUTCOME_MAX characters, a-z and '_' ("delivered"). Another
+// word is logged and not saved. The last word saved for a message counts.
+void append_msg_outcome(const String& msg_log_path, const uint8_t* hash,
+                        const char* word);
 
 // ── SD card wear protection (the write queue) ─────────────────────────────
 // While it runs, message, route and path records wait in one PSRAM block and
@@ -186,8 +192,16 @@ int push_chat_page_channel(lua_State* L, const char* ch_name, int mode,
                            uint32_t cursor, int count);
 int push_chat_page_dm(lua_State* L, const char* peer, int mode,
                       uint32_t cursor, int count);
+// The same page (name = the channel's or the peer's) for a view that shows
+// what became of our own messages: each message this device sent as `me` (our
+// node name) and stored with a hash gets `repeats`, the repeats heard, and
+// `outcome`, the last word append_msg_outcome saved for it (absent without
+// one). me null = neither.
+int push_chat_page(lua_State* L, bool channel, const char* name, int mode,
+                   uint32_t cursor, int count, const char* me);
 // Observed routes for one stored message; ch_name selects a channel log,
-// else peer selects a DM log.
+// else peer selects a DM log. The empty first route in the record of a message
+// we sent is left out.
 int lookup_persisted_paths(lua_State* L, const char* hash_hex,
                            const char* ch_name, const char* peer);
 // Routing store queries (Map/meshprint). sender empty/null = all;

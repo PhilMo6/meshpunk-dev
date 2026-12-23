@@ -162,27 +162,71 @@ end
 -- single SCROLL_END (used here for windowed paging).
 local scroll_aware_list = nav.scroll_aware
 
--- Delivery word shown after the time on our own DM bubbles. `msg` is only
--- needed for the retry-ladder progress ("retry 2/5").
-local function dm_status_text(status, msg)
-    if status == "delivered" then return "delivered"
-    elseif status == "failed" then return "failed"
-    elseif status == "retrying" then
-        if msg and msg.retry_n then
-            return string.format("retry %d/%d", msg.retry_n, msg.retry_total or 0)
+-- ── What became of a message we sent ────────────────────────────
+-- The saved word (`outcome` of a chat page's message) as the bubble shows it.
+local OUTCOME_WORDS = { delivered = "delivered", failed = "failed", not_heard = "not heard" }
+
+-- The words an own message's bubble shows after the time (nil = not known), and
+-- whether they can still change. Two sources: what is saved with the chat
+-- (`repeats` and `outcome`, from the chat page), and for the last minutes the
+-- MeshCore package's answer for the packet. The package forgets a packet, so
+-- its answer is kept in the message.
+-- Repeats decide for a channel message (kind "channel"), the ACK for a DM or a
+-- room post ("dm", "room"). For a repeater's console ("repeater") the reply is
+-- the answer: a command is never "not heard".
+-- live: messages.lua's table for a message sent while this chat is open.
+local function own_status(msg, kind, live)
+    local ok, st, left, total, count, open, delivery, try, tries =
+        pcall(_mesh_get_repeat_status, msg.hash or "")
+    if not ok then st = 0 end
+    if not ok or count == nil then
+        -- An older MeshCore package returns the first three only. A DM's state
+        -- is in messages.lua then, and a channel message sent here is asked
+        -- about 30 times (a minute).
+        count = 0
+        open = st == 1
+        if live then
+            live.asked = (live.asked or 0) + 1
+            delivery = live.status
+            if delivery == "sent" then
+                delivery, try = "waiting", 1
+            elseif delivery == "retrying" then
+                delivery, try, tries = "waiting", live.retry_n, live.retry_total
+            end
+            open = open or delivery == "waiting" or (delivery == nil and live.asked < 30)
         end
-        return "retrying"
-    -- Channel repeat-until-heard (no end-to-end ack on a flood): a counted
-    -- "repeating N/M" while re-airing, then heard/not-heard. Set by the repeat
-    -- poll (see run_repeat_poll); DMs never use these states.
-    elseif status == "repeating" then
-        if msg and msg.repeat_n and msg.repeat_total then
-            return string.format("repeating %d/%d", msg.repeat_n, msg.repeat_total)
+    end
+
+    msg.repeats = math.max(msg.repeats or 0, count)
+    if delivery == "delivered" or delivery == "failed" then
+        msg.outcome = delivery
+    elseif st == 3 and kind == "channel" then
+        msg.outcome = "not_heard"
+    end
+
+    local heard = nil
+    if msg.repeats >= 8 then heard = "repeated x8+"       -- the package keeps 8 a packet
+    elseif msg.repeats > 0 then heard = "repeated x" .. msg.repeats
+    elseif st == 2 then heard = "repeated" end            -- an older package: no number
+
+    local words = OUTCOME_WORDS[msg.outcome]
+    if kind == "dm" or kind == "room" then
+        if delivery == "waiting" then
+            words = try > 1 and string.format("retry %d/%d", try, tries) or "sent"
         end
-        return "repeating"
-    elseif status == "repeated" then return "repeated"
-    elseif status == "not_heard" then return "not heard"
-    else return "sent" end
+        if words and heard then words = words .. ", " .. heard end
+        return words or heard, open
+    end
+    if heard then
+        words = heard
+    elseif st == 1 and total > left then
+        words = string.format("repeating %d/%d", total - left, total)
+    elseif st == 1 or st == 4 then
+        words = "sent"
+    elseif st == 3 and not words then
+        words = "sent"                                    -- a console command, no repeat heard
+    end
+    return words, open
 end
 
 -- Shared inter-app clipboard: Copy on a message stores text, Paste in the Add
@@ -1128,22 +1172,14 @@ local function build_chat(target)
     local in_msg_select = false
     local textArea
     local context_menu_open = false
-    -- Live delivery status for own DM/room bubbles (M2). Baked bubbles are images,
-    -- so a status change can't edit a label — it RE-BAKES the one bubble (delete the
-    -- old image + bake a new one in place; old buffer frees via its delete cb).
-    -- status_entries maps the msg table -> its window entry (so an ack finds the
-    -- baked bubble); rebake_dirty is the pending set, coalesced through run_rebake.
-    -- run_rebake is forward-declared here because the 'q' select-exit handler below
-    -- flushes deferred re-bakes through it.
-    local status_entries, rebake_dirty, rebake_scheduled = {}, {}, false
-    local run_rebake
-    -- Channel repeat-until-heard (channels only): own channel sends have no
-    -- end-to-end ack, so their "repeating N/M → repeated / not heard" status is
-    -- POLLED (`_mesh_get_repeat_status(hash)`) rather than pushed. repeat_track
-    -- maps the live-send msg -> its entry; a lazy poll timer (start_repeat_poll)
-    -- runs while any are pending and re-bakes each through the M2 path on change.
-    local repeat_track, repeat_timer_on = {}, false
-    local start_repeat_poll
+    -- The words on our own bubbles (own_status). A baked bubble is an image, so
+    -- new words mean baking that one bubble again. refresh_status does it for
+    -- every bubble in the window whose words have changed; watch_status runs it
+    -- every 2 s while any of them can still change. Both are set further down.
+    -- sent_here: [hash] = messages.lua's table for a message sent in this view.
+    local refresh_status, watch_status
+    local sent_here = {}
+    local catch_up             -- draws what came during a selection; set further down
 
     -- Scroll-aware taps (same fix as the inbox/contacts lists): a touch DRAG
     -- scrolls the chat instead of arming selection or opening a bubble menu.
@@ -1161,12 +1197,8 @@ local function build_chat(target)
         in_msg_select = false
         pcall(_gridnav_edge_lock, false)
         nav.pop()
-        -- Selection suppressed any status re-bakes (never mutate the window mid-
-        -- select); it's safe now, so run whatever queued up.
-        if run_rebake and next(rebake_dirty) and not rebake_scheduled then
-            rebake_scheduled = true
-            apps.add_timer { period = 1, cb = function(t) t:delete(); run_rebake() end }
-        end
+        refresh_status()   -- it waits while a message is selected
+        catch_up()
     end
 
     bind_msg(msg_list, function()
@@ -1188,10 +1220,9 @@ local function build_chat(target)
 
     -- Build the live bubble (Object + header + body labels) in `parent`, at
     -- its full width. Pure content — no interaction flags/handlers; bake_msg
-    -- wires those onto the final object. The delivery status is baked into the
-    -- header here; a later status change re-bakes the whole bubble (see
-    -- run_rebake / onAck).
-    local function build_bubble(parent, msg)
+    -- wires those onto the final object. `words` (own_status) go into the
+    -- header; new words re-bake the whole bubble (rebake_one).
+    local function build_bubble(parent, msg, words)
         local is_me = (msg.from == me)
         local bubble = parent:Object {
             w = lvgl.PCT(100), h = lvgl.SIZE_CONTENT,
@@ -1205,13 +1236,8 @@ local function build_chat(target)
         bubble:clear_flag(lvgl.FLAG.SCROLLABLE)
 
         local hdr = is_me and "You" or utils.emojiText(msg.from or "?")
-        local meta = utils.chatStamp(msg.timestamp)
-        -- Show a status word on any own message that has one: DMs/rooms carry an
-        -- ack status ("sent"→"delivered"/…); channels get a repeat-until-heard
-        -- status only once the poll sets it (nil until then → no word).
-        local track_status = is_me and msg.status ~= nil
-        local head_text = hdr .. "  " .. meta
-        if track_status then head_text = head_text .. "  " .. dm_status_text(msg.status, msg) end
+        local head_text = hdr .. "  " .. utils.chatStamp(msg.timestamp)
+        if words then head_text = head_text .. "  " .. words end
         bubble:Label {
             text = head_text, w = lvgl.PCT(100),
             text_color = is_me and COL_META or name_color(msg.from),
@@ -1245,14 +1271,14 @@ local function build_chat(target)
     -- OOM) prints, puts a note on screen and returns nil so the failure is
     -- loud, never papered over with a live bubble. Returns the image and its
     -- bytes.
-    local function bake_msg(msg, make_room)
+    local function bake_msg(msg, words, make_room)
         local plate = msg_list:Object {
             w = lvgl.PCT(92), h = lvgl.SIZE_CONTENT,
             bg_color = COL_SCR, bg_opa = 255, radius = 0,
             border_width = 0, pad_all = 0,
         }
         plate:clear_flag(lvgl.FLAG.SCROLLABLE)
-        build_bubble(plate, msg)
+        build_bubble(plate, msg, words)
         plate:update_layout()
         local bc = plate:get_coords()
         local bw, bh = bc.x2 - bc.x1 + 1, bc.y2 - bc.y1 + 1
@@ -1314,11 +1340,13 @@ local function build_chat(target)
     -- record; file_size is the known EOF. Backing reads: the universal
     -- _store_chat_page_channel / _store_chat_page_dm (name-keyed, mstore).
     -- Keeps the LVGL object count flat so a huge thread can't lag the UI.
-    local bubbles = {}                 -- { {obj, msg, off0, off1, bytes}, ... } oldest→newest
+    -- Oldest→newest: { obj, msg, off0, off1, bytes, words, open }, the last two
+    -- own_status's for our own messages.
+    local bubbles = {}
     local win_bytes = 0                -- the bytes of the window's bubble images
     local top_off, bot_off, file_size = 0, 0, 0
     local empty_lbl = nil              -- the "no messages" placeholder, if shown
-    local page_scheduled, live_scheduled, own_echo = false, false, nil
+    local page_scheduled, live_scheduled, own_sent = false, false, false
     -- PAGE = records fetched per cycle (and initially); EDGE = px-from-edge that
     -- triggers a page. The window has two limits: WIN_MAX bubbles (the LVGL
     -- object count, and so redraw cost) and WIN_BYTES of bubble images, which is
@@ -1331,69 +1359,47 @@ local function build_chat(target)
         if empty_lbl then pcall(function() empty_lbl:delete() end); empty_lbl = nil end
     end
 
-    local function fetch(mode, cursor)   -- mode 0 tail / 1 older / 2 newer
+    -- mode 0 tail / 1 older / 2 newer. With our name (`name`) the store adds
+    -- what became of our own messages: for a page with one in it, it reads the
+    -- chat's whole .paths file.
+    local function fetch(mode, cursor, name)
         local ok, r
         if target.type == "channel" then
-            ok, r = pcall(_store_chat_page_channel, target.name, mode, cursor or 0, PAGE)
+            ok, r = pcall(_store_chat_page_channel, target.name, mode, cursor or 0, PAGE, name)
         else
-            ok, r = pcall(_store_chat_page_dm, target.name, mode, cursor or 0, PAGE)
+            ok, r = pcall(_store_chat_page_dm, target.name, mode, cursor or 0, PAGE, name)
         end
         if ok and type(r) == "table" and type(r.list) == "table" then return r end
         return { list = {}, size = file_size or 0 }
     end
 
-    -- Own DM/room bubbles carry a live delivery status; remember the entry so an
-    -- ack can re-bake that exact bubble. Disk-loaded records have status=nil and
-    -- are skipped (status isn't persisted — only in-session sends get the live
-    -- word, same as before baking). Own CHANNEL sends have no ack, so instead we
-    -- register the just-sent one (`m._live_send`, set in on_live) for repeat-until-
-    -- heard polling — disk-loaded channel records lack the flag and stay quiet.
-    local function remember_status(entry)
-        local m = entry.msg
-        if m.from ~= me then return end
-        if (target.type == "dm" or target.type == "room") and m.status ~= nil then
-            status_entries[m] = entry
-        elseif target.type == "channel" and m._live_send
-               and m.hash and m.hash ~= "" then
-            status_entries[m] = entry     -- so run_rebake can find it on a status change
-            repeat_track[m] = entry
-            if start_repeat_poll then start_repeat_poll() end
-        end
+    -- The words for an own message, and whether they can still change.
+    local function ask_status(msg)
+        return own_status(msg, target.type, sent_here[msg.hash])
     end
 
     -- Bake rec onto the bottom (or the top) of the window; make_room as in
     -- bake_msg. Returns the image, or nil when nothing was added (make_room
     -- said no, or the bake failed: printed, no fallback).
-    local function add_bottom_off(rec, o0, o1, make_room)
+    local function add(rec, make_room, at_top)
         clear_empty()
-        local img, bytes = bake_msg(rec, make_room)
+        local words, open
+        if rec.from == me then words, open = ask_status(rec) end
+        local img, bytes = bake_msg(rec, words, make_room)
         if not img then return nil end
-        local entry = { obj = img, msg = rec, off0 = o0, off1 = o1, bytes = bytes }
-        bubbles[#bubbles + 1] = entry
+        local entry = { obj = img, msg = rec, off0 = rec.off0, off1 = rec.off1,
+                        bytes = bytes, words = words, open = open }
+        if at_top then img:move_to_index(0) end
+        table.insert(bubbles, at_top and 1 or #bubbles + 1, entry)
         win_bytes = win_bytes + bytes
-        remember_status(entry)
+        if open then watch_status() end
         return img
     end
-    local function add_bottom(rec, make_room)
-        return add_bottom_off(rec, rec.off0, rec.off1, make_room)
-    end
-    local function add_top(rec, make_room)
-        clear_empty()
-        local img, bytes = bake_msg(rec, make_room)
-        if not img then return nil end
-        img:move_to_index(0)
-        local entry = { obj = img, msg = rec, off0 = rec.off0, off1 = rec.off1, bytes = bytes }
-        table.insert(bubbles, 1, entry)
-        win_bytes = win_bytes + bytes
-        remember_status(entry)
-        return img
-    end
+    local function add_bottom(rec, make_room) return add(rec, make_room, false) end
+    local function add_top(rec, make_room) return add(rec, make_room, true) end
 
     local function drop(entry)
         if not entry then return end
-        status_entries[entry.msg] = nil      -- stop tracking a pruned bubble's status
-        rebake_dirty[entry.msg] = nil
-        repeat_track[entry.msg] = nil        -- stop polling a pruned channel send
         win_bytes = win_bytes - entry.bytes
         pcall(function() entry.obj:delete() end)   -- DELETE handler frees the baked buffer
     end
@@ -1446,20 +1452,14 @@ local function build_chat(target)
     -- Tear the whole window down (freeing every bubble + its msg table), used when
     -- a send jumps back to the newest from a scrolled-up position.
     local function clear_all()
-        for _, e in ipairs(bubbles) do
-            status_entries[e.msg] = nil
-            rebake_dirty[e.msg] = nil
-            repeat_track[e.msg] = nil
-            pcall(function() e.obj:delete() end)   -- DELETE handler frees the baked buffer
-        end
+        for _, e in ipairs(bubbles) do drop(e) end
         bubbles = {}
-        win_bytes = 0
     end
     -- (Re)load the newest page at the tail; `scroll` snaps the view to the bottom.
     -- Baked newest first, each onto the top: a page that does not fit the window
     -- keeps its newest records (the newest one always goes in).
     local function load_tail(scroll)
-        local r = fetch(0, 0)
+        local r = fetch(0, 0, me)
         file_size = r.size or 0
         for i = #r.list, 1, -1 do
             local img = add_top(r.list[i], function(bytes)
@@ -1510,7 +1510,7 @@ local function build_chat(target)
         -- Room comes off the bottom, below the bubble keep_below names. `a`
         -- (current top) is above it, so it stays a valid anchor.
         local stop = keep_below()
-        local r = fetch(1, top_off)
+        local r = fetch(1, top_off, me)
         file_size = r.size or file_size
         if #r.list == 0 then top_off = 0; return end   -- nothing older on disk
         -- Newest first, each onto the top. The page ends at the first record
@@ -1531,11 +1531,20 @@ local function build_chat(target)
     -- The records below the window, baked onto its bottom. Room comes off the
     -- top, above the bubble keep_above names; `a` (current bottom) is below
     -- it. The page ends as page_older's does.
-    local function extend_bottom()
+    -- just_sent: right after an own send. Nothing is saved about that message
+    -- yet, so the store is asked with our name only when another own one is
+    -- there too (sent from the phone).
+    local function extend_bottom(just_sent)
         local a = bubbles[#bubbles].obj
         local yb, st0 = anchor_y(a), msg_list:get_scroll_top()
         local stop = keep_above()
-        local r = fetch(2, bot_off)
+        local r = fetch(2, bot_off, not just_sent and me or nil)
+        for _, m in ipairs(just_sent and r.list or {}) do
+            if m.from == me and not sent_here[m.hash] then
+                r = fetch(2, bot_off, me)
+                break
+            end
+        end
         file_size = r.size or file_size
         if #r.list == 0 then return end
         local added = 0
@@ -1615,10 +1624,11 @@ local function build_chat(target)
 
     -- Deferred live-traffic handler. Received messages NEVER move the viewport (the
     -- old scroll_to_view yank is gone); your OWN sends jump to the bottom. Runs off
-    -- an event handler (own sends fire it from a button/key press).
+    -- an event handler (own sends fire it from a button/key press). Both kinds are
+    -- read back from the log, which holds a message before the app hears of it.
     local function run_live()
         live_scheduled = false
-        local echo = own_echo; own_echo = nil
+        local own = own_sent; own_sent = false
         if not alive() then return end
         if in_msg_select then
             -- Don't mutate the window while trackball-navigating bubbles (a prune/add
@@ -1626,23 +1636,13 @@ local function build_chat(target)
             if bot_off >= file_size then file_size = bot_off + 1 end
             return
         end
-        if echo then
-            -- Own send: jump to the newest (a deliberate action, not a yank).
-            if following() then
-                -- At the tail: append the echo itself so its live delivery status
-                -- keeps updating (remember_status registers it; onAck re-bakes
-                -- it); advance edges. Its room comes off the top.
-                local r = fetch(2, bot_off)
-                file_size = r.size or file_size
-                add_bottom_off(echo, bot_off, math.max(file_size, bot_off), function(bytes)
-                    room_from_top(bytes, nil)
-                    return true
-                end)
-                set_edges()
-                bot_off = file_size
-            else
-                -- Scrolled up: rebuild at the tail so it stays a contiguous run
-                -- (the sent message shows without live status).
+        if own then
+            -- Own send: jump to the newest (a deliberate action, not a yank). At
+            -- the tail the window goes on; from anywhere else, or when the page
+            -- did not reach the newest, it is rebuilt there, so it stays a
+            -- contiguous run.
+            if #bubbles > 0 and following() then extend_bottom(true) end
+            if #bubbles == 0 or not following() then
                 clear_all()
                 load_tail(false)
             end
@@ -1653,20 +1653,103 @@ local function build_chat(target)
             -- even then WITHOUT scrolling (the new bubble rests below the fold; the
             -- notify melody + unread badge announce it). Otherwise leave the view
             -- untouched and mark that there's more below so a scroll-down pages it in.
-            if #bubbles == 0 then return end
-            if following() and msg_list:get_scroll_bottom() <= EDGE then
+            -- An empty chat has no view to hold: it loads as it does when opened.
+            if #bubbles == 0 then
+                load_tail(true)
+            elseif msg_list:get_scroll_bottom() <= EDGE then
                 extend_bottom()
-            elseif bot_off >= file_size then
+            elseif following() then
                 file_size = bot_off + 1            -- there's more below now; unblock page_newer
             end
         end
     end
-    -- Callback entry: capture an own-send echo, then schedule (coalesced).
-    local function on_live(msg)
-        if msg.from == me then own_echo = msg; msg._live_send = true end  -- flag for channel repeat tracking
+    local function schedule_live()
         if live_scheduled then return end
         live_scheduled = true
         apps.add_timer { period = 1, cb = function(t) t:delete(); run_live() end }
+    end
+    -- Callback entry: note an own send, then schedule (coalesced).
+    local function on_live(msg)
+        if msg.from == me then
+            own_sent = true
+            if msg.hash then sent_here[msg.hash] = msg end
+        end
+        schedule_live()
+    end
+    -- A selection has ended. While it was on, run_live only marked what came.
+    catch_up = function()
+        if not following() then schedule_live() end
+    end
+
+    -- New words on a bubble: bake a fresh image, swap it in at the same list
+    -- index, then delete the old one (its delete cb frees the old buffer). The
+    -- words can wrap onto a line more or less. Then the view holds: a list at its
+    -- bottom stays there, else the first bubble with its top edge in view (the
+    -- newest when there is none) keeps its place.
+    local function rebake_one(pos, words)
+        local e = bubbles[pos]
+        msg_list:update_layout()   -- the swap before this one may not be laid out yet
+        local at_bottom = msg_list:get_scroll_bottom() <= 4
+        local st0, top = msg_list:get_scroll_top(), anchor_y(msg_list)
+        local hold = bubbles[#bubbles]
+        for _, b in ipairs(bubbles) do
+            if anchor_y(b.obj) >= top then hold = b; break end
+        end
+        local yb = anchor_y(hold.obj)
+
+        local new, bytes = bake_msg(e.msg, words)   -- appended at the list tail
+        if not new then return end                  -- bake failed (printed); keep the old bubble
+        new:move_to_index(pos - 1)                  -- drop it into the old slot
+        pcall(function() e.obj:delete() end)
+        local same_height = bytes == e.bytes
+        win_bytes = win_bytes - e.bytes + bytes
+        e.obj, e.bytes, e.words = new, bytes, words
+        if same_height then return end
+        if at_bottom then
+            msg_list:update_layout()
+            msg_list:scroll_to({ y = msg_list:get_scroll_top() + msg_list:get_scroll_bottom(),
+                                 anim = false })
+        else
+            reanchor(hold.obj, yb, st0)
+        end
+    end
+
+    -- Ask about every own bubble whose words can still change and draw those with
+    -- new ones. Not while a message is selected (exit_msg_select runs it), and not
+    -- under a finger, as run_page.
+    local refresh_scheduled = false
+    local function run_refresh()
+        refresh_scheduled = false
+        if not alive() or in_msg_select then return end
+        local ok_tp, pressed = pcall(_touch_pressed)
+        if ok_tp and pressed then return refresh_status(30) end
+        for i, e in ipairs(bubbles) do
+            if e.open then
+                local words, open = ask_status(e.msg)
+                if words ~= e.words then rebake_one(i, words) end
+                e.open = open
+            end
+        end
+    end
+    -- From a one-shot timer (coalesced), so callable from any callback.
+    refresh_status = function(ms)
+        if refresh_scheduled then return end
+        refresh_scheduled = true
+        apps.add_timer { period = ms or 1, cb = function(t) t:delete(); run_refresh() end }
+    end
+    -- Set before the first page loads: add() calls it.
+    local watching = false
+    watch_status = function()
+        if watching then return end
+        watching = true
+        apps.add_timer { period = 2000, cb = function(t)
+            local any = false
+            if alive() then
+                for _, e in ipairs(bubbles) do any = any or e.open end
+            end
+            if any then refresh_status()
+            else t:delete(); watching = false end
+        end }
     end
 
     -- Initial window: the newest page, opened at the bottom.
@@ -1712,85 +1795,10 @@ local function build_chat(target)
         end)
     end
 
-    -- M2 live delivery status. Baked bubbles are images, so a status change (ack /
-    -- timeout / retry) can't edit a label — re-bake the one bubble: bake a fresh
-    -- image with the new status and swap it in at the same list index, then delete
-    -- the old image (its delete cb frees the old buffer). Status is a single header
-    -- line so the bubble height is unchanged → no reanchor. Never mutates the window
-    -- while in_msg_select (same rule as run_page/run_live); those defer to the 'q' exit.
-    local function rebake_one(m, entry)
-        local pos
-        for k = 1, #bubbles do if bubbles[k] == entry then pos = k; break end end
-        if not pos then return end               -- pruned out of the window already
-        local old = entry.obj
-        local new, bytes = bake_msg(m)           -- appended at the list tail
-        if not new then return end               -- bake failed (printed); keep the old bubble
-        pcall(function() new:move_to_index(pos - 1) end)   -- drop it into the old slot
-        win_bytes = win_bytes - entry.bytes + bytes
-        entry.obj, entry.bytes = new, bytes
-        pcall(function() old:delete() end)       -- delete cb frees the old buffer
-    end
-    run_rebake = function()
-        rebake_scheduled = false
-        if not alive() then rebake_dirty = {}; return end
-        if in_msg_select then return end         -- deferred; the 'q' select-exit re-schedules
-        local dirty = rebake_dirty; rebake_dirty = {}
-        for m in pairs(dirty) do
-            local entry = status_entries[m]
-            if entry and entry.obj then rebake_one(m, entry) end
-        end
-    end
-
-    -- Channel repeat-until-heard poll (channels only). Runs while ≥1 own channel
-    -- send is unresolved: polls each hash, maps the firmware status 1/2/3 →
-    -- repeating (with the N/M count) / repeated / not-heard, and marks changed
-    -- bubbles dirty so run_rebake re-bakes them. Self-deletes when the set empties
-    -- or the chat closes; re-armed by remember_status when a new send is tracked.
-    start_repeat_poll = function()
-        if repeat_timer_on then return end
-        repeat_timer_on = true
-        apps.add_timer { period = 2000, cb = function(t)
-            if not alive() or not next(repeat_track) then
-                t:delete(); repeat_timer_on = false; return
-            end
-            local dirty = false
-            for m, entry in pairs(repeat_track) do
-                local ok, st, remaining, total = pcall(_mesh_get_repeat_status, m.hash)
-                if not ok then st = 0 end
-                local ns, rn, rt                 -- new status / count / total
-                if st == 1 then
-                    ns = "repeating"
-                    if total and total > 0 then
-                        rt = total
-                        rn = total - (remaining or 0) + 1
-                        if rn < 1 then rn = 1 elseif rn > total then rn = total end
-                    end
-                elseif st == 2 then ns = "repeated"
-                elseif st == 3 then ns = "not_heard"
-                end                              -- st == 0 (untracked): ns stays nil → no word
-                if ns ~= m.status or rn ~= m.repeat_n then
-                    m.status, m.repeat_n, m.repeat_total = ns, rn, rt
-                    rebake_dirty[m] = true
-                    dirty = true
-                end
-                if st ~= 1 then repeat_track[m] = nil end   -- terminal / untracked: stop polling it
-            end
-            if dirty and not rebake_scheduled then
-                rebake_scheduled = true            -- run_rebake bails if in_msg_select; 'q' re-flushes
-                apps.add_timer { period = 1, cb = function(tt) tt:delete(); run_rebake() end }
-            end
-        end }
-    end
-    -- Registered for every chat (replacing any prior handler); a no-op unless the
-    -- acked message has a tracked bubble in this view. Deferred + coalesced through
-    -- a one-shot timer — never mutate the window from inside a callback.
-    messages:onAck(function(m)
-        if current_mode ~= "chat" then return end
-        if not status_entries[m] then return end
-        rebake_dirty[m] = true
-        if rebake_scheduled then return end
-        rebake_scheduled = true
-        apps.add_timer { period = 1, cb = function(t) t:delete(); run_rebake() end }
+    -- An ACK, a retry or the end of the wait for an ACK: registered for every
+    -- chat, replacing any prior handler.
+    messages:onAck(function()
+        if current_mode == "chat" then refresh_status() end
     end)
 
     -- Input row. Wire payload caps at 160 chars. Channel messages are sent as
@@ -1814,23 +1822,35 @@ local function build_chat(target)
         textArea:set { text_font = text_font }
     end
 
+    -- A refused send keeps the text in the field and says why. (The library of
+    -- older firmware gives no reason.)
     local function do_send()
         local text = textArea.text
         if not text or #text == 0 then return end
+        local sent, info
         if target.type == "channel" then
-            if target.idx == 0 then messages:broadcast(text)
-            else messages:sendToChannel(target.idx, text) end
+            if target.idx == 0 then sent, info = messages:broadcast(text)
+            else sent, info = messages:sendToChannel(target.idx, text) end
         elseif target.type == "dm" or target.type == "room" then
-            messages:sendDirect(target.name, text)
+            sent, info = messages:sendDirect(target.name, text)
         elseif target.type == "repeater" then
             -- The repeater chat is a CLI console: sends go out as commands
             -- (needs a logged-in session or the repeater ignores them). The
             -- command echo doesn't hit a registered listener, so show it via the
-            -- own-message path (renders + jumps to bottom, keeps the window edges).
-            local okc, m = messages:sendCommand(target.name, text)
-            if okc and m then on_live(m) end
+            -- own-message path (jumps to the bottom).
+            sent, info = messages:sendCommand(target.name, text)
+            if sent then on_live(info) end
+        end
+        if not sent then
+            pcall(utils.createNotification, root,
+                  "Not sent" .. (info and ":\n" .. info or ""), 4000)
+            return
         end
         textArea.text = ""
+        if in_msg_select then
+            exit_msg_select()
+            nav.set_focused(textArea)
+        end
     end
 
     -- Composed sequence emojis (PUA form, 3 bytes each in the textarea) expand
@@ -3069,7 +3089,7 @@ end
 -- chord. go_home runs it before the manager tears the UI down. Registered
 -- after apps.new_root, which clears an earlier callback.
 apps.set_on_close(function()
-    -- The chat's deferred work (run_live, run_page, run_rebake) returns at its
+    -- The chat's deferred work (run_live, run_page, run_refresh) returns at its
     -- alive() check unless current_mode is "chat"; "closed" matches no view.
     current_mode = "closed"
     -- Every listener slot this app sets. Each handler is a closure over

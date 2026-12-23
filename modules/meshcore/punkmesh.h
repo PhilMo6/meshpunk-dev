@@ -77,18 +77,65 @@ struct MeshMessage {
 // ── Per-message multi-path tracking ─────────────────────────────
 #define MAX_MSG_PATH_ENTRIES 32
 #define MAX_PATHS_PER_MSG    8
+// A message we sent keeps its entry this long after it last went out, so that
+// a late repeat or ACK still finds it. At most MAX_OWN_MSG_PATHS entries are
+// held for packets we sent; the rest always serve the packets we hear.
+#define OWN_MSG_PATH_KEEP_MS (10UL * 60UL * 1000UL)
+#define MAX_OWN_MSG_PATHS    16
+// How long a packet we sent waits for a repeat while Message Repeat is off
+// (while it is on: its interval).
+#define ECHO_WAIT_MS         30000UL
+// The radio never reports on a packet dropped from a full send queue. Without
+// a report the wait for a repeat ends this much later.
+#define SEND_REPORT_WAIT_MS  60000UL
 
-// ObservedPath and StoredMsg moved to mesh_store.h (sized by the frozen
+// What became of a message we sent.
+enum MsgOutcome : uint8_t {
+  MSG_OUTCOME_NONE,        // not known
+  MSG_OUTCOME_NOT_HEARD,   // channel message: nobody repeated it
+  MSG_OUTCOME_DELIVERED,   // direct message: its ACK came
+  MSG_OUTCOME_FAILED,      // direct message: no ACK came; any: it never left the radio
+};
+
+// A packet heard or sent and the routes it was heard by.
+// (ObservedPath and StoredMsg live in mesh_store.h, sized by the frozen
 // MSTORE_* constants; static_asserts in punkmesh.cpp pin them to the
-// MeshCore values).
+// MeshCore values.)
 struct MsgPathEntry {
   uint8_t       pkt_hash[MAX_HASH_SIZE];
-  uint8_t       path_count;
-  bool          is_message;
+  uint8_t       msg_hash[MAX_HASH_SIZE];   // the message it carries: pkt_hash, but the
+                                           // first try's for a retry of a direct message
+  char          chat[32];      // contact or channel the message is stored under, "" = none
+  bool          is_message;    // carries a stored message
   bool          is_dm;
-  int8_t        channel_idx;
-  char          peer[32];
+  // Packets we sent. All zero in the others.
+  bool          own;
+  bool          airing;        // queued, the radio has not reported on it yet
+  bool          aired;         // left the radio at least once
+  bool          wait_echo;     // waits for a repeat, until echo_until
+  bool          wait_ack;      // waits for its ACK, until ack_until
+  uint8_t       outcome;       // MsgOutcome, the same in every packet of a message
+  uint32_t      ack;           // the ACK it asks for, 0 = none
+  uint32_t      ui_ack;        // the ACK the UI knows the message by: the first try's
+  unsigned long sent_ms;       // when it last went out
+  unsigned long echo_until;
+  unsigned long ack_until;
+
+  uint8_t       path_count;
   ObservedPath  paths[MAX_PATHS_PER_MSG];
+};
+
+// What is known about a message we sent (PunkMesh::getSentStatus).
+struct SentStatus {
+  int  status;             // 0 not in the list, 1 Message Repeat sends it again,
+                           // 2 repeats heard, 3 none heard, 4 waiting for one
+  int  remaining;          // status 1: re-sends still to go...
+  int  total;              // ...of this many
+  int  count;              // repeats heard, over all tries of a direct message
+  bool open;               // any of this can still change
+  const char* delivery;    // "waiting" for the ACK, "delivered", "failed", or null
+  int  try_no;             // a direct message's current try...
+  int  tries;              // ...of this many
 };
 
 
@@ -123,26 +170,20 @@ struct ContactPathHistory {
 // 6 slots: the send retry ladder can register a repeat per attempt (up to 5)
 // on top of concurrent channel sends; 4 evicted too eagerly.
 #define MAX_PENDING_REPEATS 6
-#define MAX_REPEAT_HISTORY  8
 
 struct PendingRepeat {
+  MsgPathEntry* entry;        // the packet's entry, waiting for a repeat; null = free slot
   uint8_t header;
   uint8_t payload[MAX_PACKET_PAYLOAD];
   uint16_t payload_len;
-  uint8_t pkt_hash[MAX_HASH_SIZE];
-  uint8_t attempts_remaining;
-  unsigned long next_retry_time;
-  bool active;
+  uint16_t region_code;       // the first send's transport code, 0 = sent without one
+  uint8_t attempts;           // re-sends in all...
+  uint8_t attempts_remaining; // ...and still to go
   // Direct-routed packets re-air via sendDirect and need their route kept
   // (the payload doesn't carry it). direct=false → re-air as flood.
   bool direct;
   uint8_t path_len;
   uint8_t path[MAX_PATH_SIZE];
-};
-
-struct RepeatOutcome {
-  uint8_t pkt_hash[MAX_HASH_SIZE];
-  uint8_t status; // 2=confirmed, 3=exhausted
 };
 
 // Raw packet capture moved to src/radio/radio_capture.h (rcap::) — the ring
@@ -348,6 +389,9 @@ public:
   void recordPathFailure(const uint8_t* pub_key);
 
   // ── Per-message multi-path tracking ─────────────────────────────
+  // One entry per packet heard or sent. A message we sent has one per try and
+  // re-uses it when Message Repeat sends the packet again. All of it is used
+  // under MESH_LOCK.
   uint8_t       _last_pkt_hash[MAX_HASH_SIZE];
   uint8_t       _last_tx_hash[MAX_HASH_SIZE];   // hash of last packet sent via sendFloodScoped
   MsgPathEntry  _msg_paths[MAX_MSG_PATH_ENTRIES];
@@ -355,29 +399,52 @@ public:
   int           _msg_path_count = 0;
 
   MsgPathEntry* findMsgPaths(const uint8_t* hash);
+  bool          msgPathHeld(const MsgPathEntry& e) const;
+  MsgPathEntry* newMsgPaths(const uint8_t* hash, bool own);
   MsgPathEntry* recordMsgPath(const uint8_t* hash, uint16_t path_len,
                               const uint8_t* path, float snr, float rssi,
                               bool is_direct);
-  void persistExtraPath(const uint8_t* hash, const ObservedPath& op);
-  void preRegisterSentHash(const uint8_t* hash, bool is_dm, int8_t channel_idx, const char* peer);
+  // The packet just received carries a message stored under `chat`.
+  void markMsgStored(bool is_dm, const char* chat);
+  bool msgLogPath(const MsgPathEntry& e, char* out, int out_sz);
+  void persistExtraPath(const MsgPathEntry& e, const ObservedPath& op);
+  // The k-th route (from 0) a stored message was heard by, over all its
+  // packets in the list. False past the last one.
+  bool getMsgRoute(const uint8_t* msg_hash, int k, ObservedPath& out);
+
+  // ── What becomes of a message we sent ───────────────────────────
+  // Each packet waits for a repeat (from the moment it has left the radio) and,
+  // when it asks for one, for its ACK. stepSentPackets ends the waits that have
+  // run out. The result goes into the entries and, as one word, into the
+  // chat's .paths file (setMsgOutcome).
+  MsgPathEntry* trackSentPacket(const uint8_t* hash);
+  // hash = the packet's, msg_hash = the stored message's (the same but for a
+  // retry), chat = the name it is stored under. ack 0 = asks for none.
+  void trackSentMessage(const uint8_t* hash, const uint8_t* msg_hash, bool is_dm,
+                        const char* chat, uint32_t ack = 0, uint32_t ui_ack = 0,
+                        uint32_t ack_wait_ms = 0);
+  void sentPacketDone(const mesh::Packet* pkt, bool aired);
+  bool setMsgOutcome(const uint8_t* msg_hash, uint8_t outcome);
+  void queueAckEvent(uint32_t ui_ack, int32_t rtt);   // rtt < 0 = no ACK came
+  unsigned long _sent_step_at = 0;                    // when loop() calls the step next
+  void stepSentPackets();
+  void endEchoWait(MsgPathEntry& e);
+  void endAckWait(MsgPathEntry& e);
+  void getSentStatus(const uint8_t* msg_hash, SentStatus& st);
 
   // ── Message repeat (retransmit until echo heard) ────────────────
+  // A slot belongs to an entry that waits for a repeat. When that wait ends
+  // without one, the packet goes out again (endEchoWait).
   PendingRepeat  _pending_repeats[MAX_PENDING_REPEATS];
-  RepeatOutcome  _repeat_history[MAX_REPEAT_HISTORY];
-  int            _repeat_history_next = 0;
 
   // path != nullptr registers a DIRECT repeat (re-aired via sendDirect on
-  // the saved route); nullptr = flood repeat (the original behavior).
+  // the saved route); nullptr = flood repeat.
   void registerPendingRepeat(const uint8_t* hash, uint8_t header,
                              const uint8_t* payload, uint16_t payload_len,
+                             uint16_t region_code,
                              const uint8_t* path = nullptr, uint8_t path_len = 0);
-  void checkPendingRepeats();
-  // Returns the repeat-until-heard status of a sent packet: 1 = actively
-  // repeating, 2 = echo heard (confirmed), 3 = exhausted (never heard), 0 =
-  // untracked. For an active repeat (1) the optional out-params report the
-  // progress the UI shows as "repeating N/M": *remaining = re-airs still to go,
-  // *total = the configured max (msg_repeat_max); both 0 for other states.
-  int  getRepeatStatus(const uint8_t* hash, int* remaining = nullptr, int* total = nullptr);
+  PendingRepeat* findPendingRepeat(const MsgPathEntry& e);
+  void resendPacket(PendingRepeat& pr);
 
   // Read paths. Each pushes a Lua table (array of message tables) and
   // returns 1 (the number of Lua stack values). Safe to call even if
@@ -458,6 +525,8 @@ public:
   struct PendingSend {
     bool     active = false;
     uint8_t  recipient_pub[PUB_KEY_SIZE];
+    char     peer[32];        // the contact's name the message is stored under
+    uint8_t  msg_hash[MAX_HASH_SIZE];   // the stored message's packet hash
     uint32_t orig_ack;        // the ack the Lua UI indexed at send time
     uint32_t timestamp;       // original msg timestamp (reused on resends)
     char     text[160];
@@ -477,9 +546,9 @@ public:
     unsigned long deadline;
   };
   PendingSend _pending_send;
-  void armPendingSend(const ContactInfo& recipient, uint32_t orig_ack,
-                      uint32_t timestamp, const char* text, bool sent_direct,
-                      uint32_t est_timeout_ms);
+  void armPendingSend(const ContactInfo& recipient, const SendResult& sent,
+                      uint32_t timestamp, const char* text);
+  bool onSendLadder(const uint8_t* msg_hash) const;   // is it the DM on the ladder?
   void failPendingSend();   // queue failed-ACK event for orig_ack + clear
   void pendingSendLadderStep();   // deadline passed: retry or declare failed
 
@@ -690,8 +759,13 @@ protected:
   // Flood through a transport scope (region key) when one applies, else an
   // unscoped flood. Applies the multi-byte path size. key_override (16 bytes)
   // replaces the default scope key for this send; nullptr = default scope.
-  void sendFloodWithScope(mesh::Packet* pkt, uint32_t delay_millis,
-                          const uint8_t* key_override = nullptr);
+  // Returns the transport code it was sent with, 0 = without one.
+  uint16_t sendFloodWithScope(mesh::Packet* pkt, uint32_t delay_millis,
+                              const uint8_t* key_override = nullptr);
+  uint32_t echoWaitMs() const {
+    return _prefs.msg_repeat_enabled ? _prefs.msg_repeat_interval_secs * 1000UL
+                                     : ECHO_WAIT_MS;
+  }
   void logRx(mesh::Packet *pkt, int len, float score) override;
   // Every frame the radio hands up, before parsing — so the monitor also sees
   // frames tryParsePacket rejects and frames dropped for an empty packet pool.

@@ -7,9 +7,8 @@
    its input-section assignments are made before the default script's.
 
    Listed: mc_loop (loraproto_ops.loop) and the functions it calls on a pass
-   that neither receives nor sends a packet, plus
-   PunkMesh::checkPendingRepeats, which PunkMesh::loop calls while
-   msg_repeat_enabled is set.
+   that neither receives nor sends a packet. Not listed: what PunkMesh::loop
+   calls on a timer (PunkMesh::stepSentPackets, twice a second).
 
    build.ps1 fails the build when a listed function is not in the section.
 
@@ -23,7 +22,6 @@ SECTIONS
     /* package entry + PunkMesh */
     *(.text._ZL7mc_loopv)
     *(.text._ZN8PunkMesh4loopEv)
-    *(.text._ZN8PunkMesh19checkPendingRepeatsEv)
     /* lib/MeshCore: BaseChatMesh, Mesh, Dispatcher */
     *(.text._ZN12BaseChatMesh4loopEv)
     *(.text._ZN12BaseChatMesh16checkConnectionsEv)

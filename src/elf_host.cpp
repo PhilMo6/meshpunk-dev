@@ -1237,6 +1237,9 @@ extern "C" int  mcs_messages_dir_path(char* out, int out_sz);
 extern "C" void mcs_append_extra_path(const char* msg_log_path,
                                       const uint8_t* hash,
                                       const ObservedPath* op);
+extern "C" void mcs_append_msg_outcome(const char* msg_log_path,
+                                       const uint8_t* hash,
+                                       const char* word);
 extern "C" int  mcs_read_one_stored_msg(const char* path, uint32_t offset,
                                         StoredMsg* m);
 
@@ -1411,6 +1414,7 @@ static const elf_symbol_t proto_exports[] = {
     { "mcs_dm_msg_path",          (void*)mcs_dm_msg_path },
     { "mcs_messages_dir_path",    (void*)mcs_messages_dir_path },
     { "mcs_append_extra_path",    (void*)mcs_append_extra_path },
+    { "mcs_append_msg_outcome",   (void*)mcs_append_msg_outcome },
     { "mcs_read_one_stored_msg",  (void*)mcs_read_one_stored_msg },
     // meshtastic-lite crypto seam (src/radio/proto_crypto.cpp): the vendor
     // headers' software-fallback externs, implemented host-side with the
@@ -2394,6 +2398,14 @@ extern "C" void mcs_append_extra_path(const char* msg_log_path,
                                       const ObservedPath* op) {
     if (!msg_log_path || !hash || !op) return;
     mstore::append_extra_path(String(msg_log_path), hash, *op);
+}
+// What became of a message the protocol sent: `word` is saved for the chat
+// views (mesh_store.h append_msg_outcome).
+extern "C" void mcs_append_msg_outcome(const char* msg_log_path,
+                                       const uint8_t* hash,
+                                       const char* word) {
+    if (!msg_log_path || !hash || !word) return;
+    mstore::append_msg_outcome(String(msg_log_path), hash, word);
 }
 extern "C" int mcs_read_one_stored_msg(const char* path, uint32_t offset,
                                        StoredMsg* m) {

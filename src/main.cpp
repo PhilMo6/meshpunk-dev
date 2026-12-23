@@ -5233,19 +5233,23 @@ void setupLuaVGL() {
   lua_register(L, "_store_dm_threads", [](lua_State *L) -> int {
     return mstore::push_dm_thread_names(L);
   });
+  // The optional fifth argument is our node name: our own messages on the page
+  // then carry `repeats` and `outcome` (mesh_store.h push_chat_page).
   lua_register(L, "_store_chat_page_channel", [](lua_State *L) -> int {
     const char* name = luaL_checkstring(L, 1);
     int mode        = (int)luaL_optinteger(L, 2, 0);
     uint32_t cursor = (uint32_t)luaL_optinteger(L, 3, 0);
     int count       = (int)luaL_optinteger(L, 4, 20);
-    return mstore::push_chat_page_channel(L, name, mode, cursor, count);
+    const char* me  = luaL_optstring(L, 5, nullptr);
+    return mstore::push_chat_page(L, true, name, mode, cursor, count, me);
   });
   lua_register(L, "_store_chat_page_dm", [](lua_State *L) -> int {
     const char* peer = luaL_checkstring(L, 1);
     int mode        = (int)luaL_optinteger(L, 2, 0);
     uint32_t cursor = (uint32_t)luaL_optinteger(L, 3, 0);
     int count       = (int)luaL_optinteger(L, 4, 20);
-    return mstore::push_chat_page_dm(L, peer, mode, cursor, count);
+    const char* me  = luaL_optstring(L, 5, nullptr);
+    return mstore::push_chat_page(L, false, peer, mode, cursor, count, me);
   });
   lua_register(L, "_store_unread_channel", [](lua_State *L) -> int {
     const char* name = luaL_checkstring(L, 1);

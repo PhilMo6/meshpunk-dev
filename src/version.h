@@ -1009,6 +1009,20 @@
 //                  back to the child that had it (on older firmware the
 //                  list under a box glides to its end, and the first child
 //                  in view gets the focus). `preserve` moves nothing.
+//                  ALSO this level: what became of a message we sent.
+//                  `_store_chat_page_channel` / `_store_chat_page_dm` take
+//                  our node name as an optional fifth argument; each of our
+//                  own messages on the page then carries `repeats` (repeats
+//                  heard, 0 included; nil on older firmware) and `outcome`
+//                  (the last word saved for it, absent without one). A
+//                  protocol package saves the word with the new export
+//                  `mcs_append_msg_outcome`; MeshCore's are "not_heard",
+//                  "delivered" and "failed". `_mesh_get_repeat_status` of
+//                  the MeshCore package can also answer 4 (waiting for a
+//                  repeat) and gained five more values: repeats heard,
+//                  whether that can still change, the delivery ("waiting",
+//                  "delivered", "failed" or nil), the try and the number of
+//                  tries.
 #define MESHPUNK_FW_API 17
 
 // BLE companion protocol identity (reported in the DEVICE_INFO frame — see

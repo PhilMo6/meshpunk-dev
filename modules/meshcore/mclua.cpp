@@ -65,8 +65,13 @@ static void prepare_outgoing_text(const char *raw, char *out, size_t outlen) {
   if (lead - 1 + need > w) out[lead - 1] = '\0';   // drop the partial tail
 }
 
+// The send bindings return false and a reason the chat shows. This one: the
+// contact or channel is there, but every packet buffer is in use.
+static const char *const SEND_BUSY = "Radio busy, try again";
+
 // Send a public/group channel message from Lua
 // Usage from Lua: _mesh_send_public("Hello mesh!")
+// Returns: true, hash hex; or false, reason.
 static int lua_mesh_send_public(lua_State *L) {
   const char *raw = luaL_checkstring(L, 1);
   // Normalize smart quotes so both the wire message and the local echo
@@ -97,7 +102,7 @@ static int lua_mesh_send_public(lua_State *L) {
     mesh::Utils::toHex(hex, tx_hash, MAX_HASH_SIZE);
     lua_pushstring(L, hex);
   } else {
-    lua_pushnil(L);
+    lua_pushstring(L, SEND_BUSY);
   }
   return 2;
 }
@@ -126,14 +131,13 @@ static int lua_mesh_send_direct(lua_State *L) {
     // Track this send in the retry ladder (3 tries via path, then the path
     // resets and 2 more go flooded). Device-UI sends only — BLE sends run
     // the phone app's own retry logic.
-    the_mesh->armPendingSend(*recipient, r.expected_ack, timestamp, text,
-                             r.code == MSG_SEND_SENT_DIRECT, r.est_timeout);
+    the_mesh->armPendingSend(*recipient, r, timestamp, text);
   }
   MESH_UNLOCK();
 
   if (r.code == MSG_SEND_FAILED) {
     lua_pushboolean(L, 0);
-    lua_pushstring(L, "Send failed");
+    lua_pushstring(L, SEND_BUSY);
     return 2;
   }
 
@@ -1019,8 +1023,36 @@ static int lua_mesh_set_contact_path(lua_State *L) {
   return 1;
 }
 
-// Get all observed paths for a message by hash.
-// Tries RAM buffer first; falls back to persisted log file.
+static void push_observed_path(lua_State *L, const ObservedPath &op) {
+  lua_newtable(L);
+
+  uint8_t hash_size = (op.path_len >> 6) + 1;
+  uint8_t hop_count = op.path_len & 63;
+  lua_newtable(L);
+  char hex[7];
+  for (int j = 0; j < hop_count && (j + 1) * hash_size <= MAX_PATH_SIZE; j++) {
+    mesh::Utils::toHex(hex, &op.path[j * hash_size], hash_size);
+    lua_pushstring(L, hex);
+    lua_rawseti(L, -2, j + 1);
+  }
+  lua_setfield(L, -2, "path");
+
+  lua_pushinteger(L, hop_count);
+  lua_setfield(L, -2, "hops");
+
+  lua_pushboolean(L, op.is_direct);
+  lua_setfield(L, -2, "direct");
+
+  lua_pushnumber(L, op.snr);
+  lua_setfield(L, -2, "snr");
+
+  lua_pushnumber(L, op.rssi);
+  lua_setfield(L, -2, "rssi");
+}
+
+// Get all observed paths for a message by hash; for a direct message we sent,
+// those of all its tries.
+// Tries the list in RAM first; falls back to the chat's files.
 // Usage: _mesh_get_message_paths(hash_hex)                     -- RAM only
 //        _mesh_get_message_paths(hash_hex, channel_idx)        -- RAM → channel file
 //        _mesh_get_message_paths(hash_hex, -1, peer_name)      -- RAM → DM file
@@ -1036,49 +1068,22 @@ static int lua_mesh_get_message_paths(lua_State *L) {
   uint8_t hash[MAX_HASH_SIZE];
   mesh::Utils::fromHex(hash, MAX_HASH_SIZE, hash_hex);
 
-  MESH_LOCK();
-
-  // Try RAM buffer first
-  MsgPathEntry *e = the_mesh->findMsgPaths(hash);
-  if (e && e->path_count > 0) {
-    lua_newtable(L);
-    for (int i = 0; i < e->path_count; i++) {
-      ObservedPath &op = e->paths[i];
-      lua_newtable(L);
-
-      uint8_t hash_size = (op.path_len >> 6) + 1;
-      uint8_t hop_count = op.path_len & 63;
-      lua_newtable(L);
-      char hex[7];
-      for (int j = 0; j < hop_count && (j + 1) * hash_size <= MAX_PATH_SIZE; j++) {
-        mesh::Utils::toHex(hex, &op.path[j * hash_size], hash_size);
-        lua_pushstring(L, hex);
-        lua_rawseti(L, -2, j + 1);
-      }
-      lua_setfield(L, -2, "path");
-
-      lua_pushinteger(L, hop_count);
-      lua_setfield(L, -2, "hops");
-
-      lua_pushboolean(L, op.is_direct);
-      lua_setfield(L, -2, "direct");
-
-      lua_pushnumber(L, op.snr);
-      lua_setfield(L, -2, "snr");
-
-      lua_pushnumber(L, op.rssi);
-      lua_setfield(L, -2, "rssi");
-
-      lua_rawseti(L, -2, i + 1);
-    }
+  // One route at a time: the Lua pushes run without the mesh lock.
+  lua_newtable(L);
+  int n = 0;
+  for (;;) {
+    ObservedPath op;
+    MESH_LOCK();
+    bool found = the_mesh->getMsgRoute(hash, n, op);
     MESH_UNLOCK();
-    return 1;
+    if (!found) break;
+    push_observed_path(L, op);
+    lua_rawseti(L, -2, ++n);
   }
+  if (n > 0) return 1;
 
-  // RAM miss — fall back to persisted log file
-  int r = the_mesh->lookupPersistedPaths(L, hash_hex, channel_idx, peer);
-  MESH_UNLOCK();
-  return r;
+  // None in RAM. The files are read without the mesh lock too.
+  return the_mesh->lookupPersistedPaths(L, hash_hex, channel_idx, peer);
 }
 
 // Send self advertisement
@@ -1341,9 +1346,12 @@ static int lua_mesh_send_channel(lua_State *L) {
   prepare_outgoing_text(raw, text, sizeof(text));
 
   MESH_LOCK();
+  ChannelDetails cd;
+  bool known = the_mesh->getChannel(ch_idx, cd) && cd.name[0] != '\0';
   uint32_t timestamp = the_mesh->getRTCClock()->getCurrentTime();
   uint8_t tx_hash[MAX_HASH_SIZE];
-  bool ok = the_mesh->sendAndPersistChannelMsg(ch_idx, timestamp, text, strlen(text), tx_hash);
+  bool ok = known &&
+            the_mesh->sendAndPersistChannelMsg(ch_idx, timestamp, text, strlen(text), tx_hash);
   MESH_UNLOCK();
 
   lua_pushboolean(L, ok ? 1 : 0);
@@ -1352,7 +1360,7 @@ static int lua_mesh_send_channel(lua_State *L) {
     mesh::Utils::toHex(hex, tx_hash, MAX_HASH_SIZE);
     lua_pushstring(L, hex);
   } else {
-    lua_pushnil(L);
+    lua_pushstring(L, known ? SEND_BUSY : "Channel not found");
   }
   return 2;
 }
@@ -1599,14 +1607,14 @@ static int lua_mesh_send_command(lua_State *L) {
     the_mesh->appendDMMessage(c->name, the_mesh->_prefs.node_name, text, timestamp,
                               0, 0, 0, result == MSG_SEND_SENT_DIRECT,
                               0, nullptr, the_mesh->_last_tx_hash);
-    the_mesh->preRegisterSentHash(the_mesh->_last_tx_hash, true, -1, c->name);
+    the_mesh->trackSentMessage(the_mesh->_last_tx_hash, the_mesh->_last_tx_hash, true, c->name);
     mesh::Utils::toHex(hash_hex, the_mesh->_last_tx_hash, MAX_HASH_SIZE);
   }
   MESH_UNLOCK();
 
   if (result == MSG_SEND_FAILED) {
     lua_pushboolean(L, 0);
-    lua_pushstring(L, "Command send failed");
+    lua_pushstring(L, SEND_BUSY);
     return 2;
   }
 
@@ -1955,6 +1963,16 @@ static int lua_mesh_set_msg_repeat(lua_State *L) {
   return 0;
 }
 
+// What is known about a message this node sent, by its packet hash.
+// Usage: local status, remaining, total, count, open, delivery, try, tries =
+//            _mesh_get_repeat_status(hash_hex)
+//   status      0 = not known (or no longer), 1 = Message Repeat sends it
+//               again, 2 = repeats heard, 3 = none heard, 4 = waiting for one
+//   remaining   status 1: re-sends still to go, of `total`; else both 0
+//   count       repeats heard, over all tries of a direct message
+//   open        true while any of this can still change
+//   delivery    "waiting" (for the ACK), "delivered", "failed" or nil
+//   try, tries  a direct message's current try, and how many it gets
 static int lua_mesh_get_repeat_status(lua_State *L) {
   const char *hex = luaL_checkstring(L, 1);
   uint8_t hash[MAX_HASH_SIZE];
@@ -1964,17 +1982,20 @@ static int lua_mesh_get_repeat_status(lua_State *L) {
     char hb[3] = { hex[i*2], hex[i*2+1], 0 };
     hash[i] = (uint8_t)strtoul(hb, NULL, 16);
   }
-  int remaining = 0, total = 0;
+  SentStatus st;
   MESH_LOCK();
-  int status = the_mesh->getRepeatStatus(hash, &remaining, &total);
+  the_mesh->getSentStatus(hash, st);
   MESH_UNLOCK();
-  // (status, remaining, total): remaining = re-airs still to go, total =
-  // configured max; both 0 unless status==1 (actively repeating). The Messenger
-  // renders "repeating N/M" from these (N = total - remaining + 1).
-  lua_pushinteger(L, status);
-  lua_pushinteger(L, remaining);
-  lua_pushinteger(L, total);
-  return 3;
+  lua_pushinteger(L, st.status);
+  lua_pushinteger(L, st.remaining);
+  lua_pushinteger(L, st.total);
+  lua_pushinteger(L, st.count);
+  lua_pushboolean(L, st.open ? 1 : 0);
+  if (st.delivery) lua_pushstring(L, st.delivery);
+  else             lua_pushnil(L);
+  lua_pushinteger(L, st.try_no);
+  lua_pushinteger(L, st.tries);
+  return 8;
 }
 
 // ── Persistent message history bridge ────────────────────────────

@@ -16,6 +16,9 @@ int  mcs_dm_msg_path(const char* peer, char* out, int out_sz);
 int  mcs_messages_dir_path(char* out, int out_sz);
 void mcs_append_extra_path(const char* msg_log_path, const uint8_t* hash,
                            const ObservedPath* op);
+// What became of a message we sent, one word (mstore::append_msg_outcome).
+void mcs_append_msg_outcome(const char* msg_log_path, const uint8_t* hash,
+                            const char* word);
 int  mcs_read_one_stored_msg(const char* path, uint32_t offset, StoredMsg* m);
 }
 

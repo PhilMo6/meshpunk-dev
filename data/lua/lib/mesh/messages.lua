@@ -27,13 +27,14 @@ local M = {
     __onDirectMessageFirst = nil,
     __onMessageMention = nil,
     __onMessageMentionFirst = nil,
-    __onAck = nil,         -- fires when a sent DM is delivered or fails
+    __onAck = nil,         -- fires when a sent DM is retried, delivered or fails
     __onRoomMessage = nil, -- room server post (msg.room = thread key, msg.from = author)
     __onLoginResult = nil, -- (name, ok, perms, keepalive_secs) after _mesh_login
     __onCliResponse = nil, -- repeater CLI reply (msg.from = repeater name)
     __onStatusText = nil,  -- (name, text) decoded GET_STATUS response
     __onConnectionLost = nil, -- (name) keep-alive session to a server expired
-    __ack_index = {},      -- [expected_ack_crc] = sent msg (latest send only)
+    __ack_index = {},      -- [expected_ack_crc] = sent msg, the last ACK_KEEP DMs
+    __ack_order = {},      -- their expected_ack_crc, oldest first
     __dm_threads = {},     -- grouped by contact name: {[name] = {msg, msg, ...}}
     __channel_history = {}, -- grouped by channel idx: {[idx] = {msg, msg, ...}}
     -- The two grouped tables above hold ONLY the open conversation's history
@@ -46,6 +47,10 @@ local M = {
                            -- loadSummaries() (i.e. while the Messenger is closed)
     __open_thread = nil,   -- {kind="channel"|"dm", key=idx|name}: the loaded bucket
 }
+
+-- How many sent DMs an answer is matched to. It can come after a newer DM went
+-- out, and after the DM was reported as failed.
+local ACK_KEEP = 8
 
 -- Device RTC epoch (UTC). os.time() is NOT synced to the RTC on this firmware, so
 -- never use it for message timestamps — the C side persists our sent messages with
@@ -134,7 +139,7 @@ function M:closeThread()
 end
 
 -- Drop everything a Messenger session loaded: the open bucket, the summaries
--- and the ack ref. Called on Messenger exit so nothing big stays resident in
+-- and the ack refs. Called on Messenger exit so nothing big stays resident in
 -- the Lua arena; it all rebuilds from disk on the next open. The unread
 -- counters live C-side (they survive Messenger close AND full Lua teardown),
 -- so closing the Messenger never wrongly clears unread state.
@@ -142,6 +147,7 @@ function M:freePersisted()
     M.__channel_history = {}
     M.__dm_threads = {}
     M.__ack_index = {}
+    M.__ack_order = {}
     M.__summaries = nil
     M.__open_thread = nil
     collectgarbage("collect")
@@ -198,8 +204,9 @@ function M:onContactUpdate(cb)
     M.__onContactUpdate = cb
 end
 
--- Register a callback for DM delivery results (delivered / failed). The
--- callback receives the sent msg table (with .status and .rtt updated).
+-- Register a callback for what becomes of a sent DM (retrying / delivered /
+-- failed; delivered can follow failed). The callback receives the sent msg
+-- table (with .status and .rtt updated).
 function M:onAck(cb)
     M.__onAck = cb
 end
@@ -242,13 +249,16 @@ function M:onConnectionLost(cb)
     M.__onConnectionLost = cb
 end
 
+-- Every send (broadcast, sendDirect, sendToChannel, sendCommand) returns true,
+-- or false and the reason (nil when the protocol package gave none).
+
 -- Send a public channel message via MeshCore
 function M:broadcast(text)
     print("Broadcasting message: " .. text)
     local ok, hash_hex = _mesh_send_public(text)
     if not ok then
         print("Failed to send public message: " .. tostring(hash_hex))
-        return false
+        return false, hash_hex
     end
 
     -- Local echo: MeshCore doesn't loop back our own group messages, and
@@ -287,12 +297,12 @@ function M:sendDirect(name_prefix, text)
     local ok, route, ack, hash_hex = _mesh_send_direct(name_prefix, text)
     if not ok then
         print("Failed to send DM: " .. tostring(route))
-        return false
+        return false, route
     end
 
     -- Local echo — C++ side already persisted it. `ack` is the expected-ack
     -- CRC the firmware waits for; the delivery result arrives later via
-    -- __dispatch_ack. hash_hex is only set for flood-routed DMs.
+    -- __dispatch_ack.
     local info = _mesh_get_node_info()
     local msg = {
         from = info and info.name or "me",
@@ -317,10 +327,15 @@ function M:sendDirect(name_prefix, text)
         trim_list(list)
     end
     summary_touch_dm(name_prefix, msg)
-    -- Firmware tracks one outstanding ack, so only the latest send can be
-    -- confirmed; index just this one (bounded, no stale build-up).
-    M.__ack_index = {}
-    if ack and ack ~= 0 then M.__ack_index[ack] = msg end
+    if ack and ack ~= 0 then
+        if not M.__ack_index[ack] then
+            table.insert(M.__ack_order, ack)
+            if #M.__ack_order > ACK_KEEP then
+                M.__ack_index[table.remove(M.__ack_order, 1)] = nil
+            end
+        end
+        M.__ack_index[ack] = msg
+    end
     if M.__onDirectMessage then M.__onDirectMessage(msg) end
     if M.__onAnyMessage then M.__onAnyMessage(msg) end
 
@@ -333,7 +348,7 @@ function M:sendToChannel(ch_idx, text)
     local ok, hash_hex = _mesh_send_channel(ch_idx, text)
     if not ok then
         print("Failed to send to channel: " .. tostring(hash_hex))
-        return false
+        return false, hash_hex
     end
 
     -- Local echo — C++ side already persisted it.
@@ -434,11 +449,10 @@ function M:sendCommand(name_prefix, text)
     local ok, route, hash_hex = _mesh_send_command(name_prefix, text)
     if not ok then
         print("Failed to send command: " .. tostring(route))
-        return false
+        return false, route
     end
 
-    -- Local echo — C++ side already persisted it. The hash feeds the chat's
-    -- repeat-until-heard indicator ("repeating…"/"repeated").
+    -- Local echo — C++ side already persisted it.
     local info = _mesh_get_node_info()
     local msg = {
         from = info and info.name or "me",
@@ -561,11 +575,11 @@ end
 
 -- Called from C++ when a sent DM is confirmed (rtt >= 0, round-trip ms) or
 -- times out with no ack (rtt < 0). Correlated to the sent message by the
--- expected-ack CRC returned from _mesh_send_direct.
+-- expected-ack CRC returned from _mesh_send_direct. The message stays in the
+-- index: a late answer can follow the timeout.
 function M.__dispatch_ack(ack, rtt)
     local msg = M.__ack_index[ack]
     if not msg then return end
-    M.__ack_index[ack] = nil
     if rtt and rtt >= 0 then
         msg.status = "delivered"
         msg.rtt = rtt
@@ -634,8 +648,7 @@ function M.__dispatch_login(name, ok, perms, keepalive_secs)
 end
 
 -- Called from C++ when the retry ladder resends a tracked DM (attempt n of
--- total). Keyed by the ORIGINAL expected-ack; the index entry stays live —
--- the final delivered/failed __dispatch_ack still needs it.
+-- total). Keyed by the ORIGINAL expected-ack, as __dispatch_ack.
 function M.__dispatch_retry(ack, n, total)
     local msg = M.__ack_index[ack]
     if not msg then return end

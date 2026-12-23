@@ -395,6 +395,8 @@ static void put_path_hex(RecSink& s, uint16_t path_len, const uint8_t* path) {
 // Append-only "<hash_hex> <pathhex>;snr;rssi;direct" records, joined back to
 // messages by hash on read (see read_msg_text_file). Keeps extra-path
 // persistence O(1) instead of rewriting the whole message log per repeat heard.
+// "<hash_hex> <word>" lines in the same file say what became of a message we
+// sent (fill_outcome).
 static String paths_sidecar_for(const String& msg_log_path) {
     if (msg_log_path.endsWith(".log"))
         return msg_log_path.substring(0, msg_log_path.length() - 4) + ".paths";
@@ -620,7 +622,8 @@ static void append_msg_text(fs::FS* storage, const String& prefix,
 // When a stored message is heard again via a NEW route, record that path here.
 // One append is O(1); the old approach rewrote the whole message log per repeat,
 // churning large PSRAM blocks and fragmenting the heap. Joined to messages by
-// hash on read (read_msg_text_file).
+// hash on read (read_msg_text_file). What became of a message we sent is a line
+// in the same file.
 static const size_t PATHS_FILE_SAFETY_BYTES = 256 * 1024;  // sidecar size backstop
 
 // Keep only the most-recent tail of an oversized sidecar. Streamed in fixed
@@ -648,33 +651,51 @@ static void trim_paths_sidecar(fs::FS* storage, const String& spath) {
         SLog.printf("[STORAGE] paths sidecar trim rename failed: %s\n", spath.c_str());
 }
 
-// One .paths line: "<hash_hex> <pathhex>;snr;rssi;direct".
-static void put_path_line(RecSink& s, const uint8_t* hash, const ObservedPath& op) {
+// The start of every .paths line: the message's hash in hex and a space.
+static void put_line_hash(RecSink& s, const uint8_t* hash) {
     char hash_hex[MSTORE_HASH_SIZE * 2 + 1];
     mstore_to_hex(hash_hex, hash, MSTORE_HASH_SIZE);
     s.puts(hash_hex);
     s.puts(" ");
-    put_path_hex(s, op.path_len, op.path);
-    s.printf(";%.2f;%.2f;%d\n", op.snr, op.rssi, op.is_direct ? 1 : 0);
 }
 
+// A route line, one repeat heard: "<hash_hex> <pathhex>;snr;rssi;direct".
 struct PathRec { const uint8_t* hash; const ObservedPath* op; };
 
 static void fill_path(RecSink& s, const void* ctx) {
     const PathRec* p = (const PathRec*)ctx;
-    put_path_line(s, p->hash, *p->op);
+    put_line_hash(s, p->hash);
+    put_path_hex(s, p->op->path_len, p->op->path);
+    s.printf(";%.2f;%.2f;%d\n", p->op->snr, p->op->rssi, p->op->is_direct ? 1 : 0);
 }
 
-// Append one observed path for `hash` to the conversation's .paths sidecar.
-// Self-locks the SD bus.
-static void append_path_record(fs::FS* storage, const String& msg_log_path,
-                               const uint8_t* hash, const ObservedPath& op) {
+// An outcome line, what became of a message we sent: "<hash_hex> <word>". It
+// has no ';', so the route readers pass over it. A message can get several;
+// the last one counts.
+struct OutcomeRec { const uint8_t* hash; const char* word; };
+
+static bool outcome_ok(const char* w) {
+    size_t n = 0;
+    for (; w[n]; n++)
+        if (!((w[n] >= 'a' && w[n] <= 'z') || w[n] == '_')) return false;
+    return n >= 1 && n <= MSTORE_OUTCOME_MAX;
+}
+
+static void fill_outcome(RecSink& s, const void* ctx) {
+    const OutcomeRec* r = (const OutcomeRec*)ctx;
+    put_line_hash(s, r->hash);
+    s.puts(r->word);
+    s.puts("\n");
+}
+
+// Append one line to the conversation's .paths sidecar. Self-locks the SD bus.
+static void append_paths_line(fs::FS* storage, const String& msg_log_path,
+                              WbFill fill, const void* ctx) {
     if (!storage) return;
     bool is_sd = (storage != &LittleFS);
     if (is_sd) sd_spi_take();
     String spath = paths_sidecar_for(msg_log_path);
-    PathRec pr = { hash, &op };
-    if (!wb_put(storage, spath, WB_PATHS, false, fill_path, &pr)) {
+    if (!wb_put(storage, spath, WB_PATHS, false, fill, ctx)) {
         size_t size0 = 0, n = 0;
         bool ok = false;
         File f = storage->open(spath.c_str(), "a", true);
@@ -682,7 +703,7 @@ static void append_path_record(fs::FS* storage, const String& msg_log_path,
             size0 = f.size();
             RecSink s;
             s.f = &f;
-            put_path_line(s, hash, op);
+            fill(s, ctx);
             n = s.len;
             ok = file_finish(f, size0 + n) && !s.err;
         }
@@ -1505,7 +1526,18 @@ void append_dm_message(const char* peer, const char* from, const char* text,
 
 void append_extra_path(const String& msg_log_path, const uint8_t* hash,
                        const ObservedPath& op) {
-    append_path_record(SS().storage, msg_log_path, hash, op);
+    PathRec pr = { hash, &op };
+    append_paths_line(SS().storage, msg_log_path, fill_path, &pr);
+}
+
+void append_msg_outcome(const String& msg_log_path, const uint8_t* hash,
+                        const char* word) {
+    if (!outcome_ok(word)) {
+        SLog.printf("[STORE] FAIL: \"%s\" is no outcome word, not saved\n", word);
+        return;
+    }
+    OutcomeRec r = { hash, word };
+    append_paths_line(SS().storage, msg_log_path, fill_outcome, &r);
 }
 
 static void str_tolower_buf(char* s) { for (; *s; ++s) if (*s >= 'A' && *s <= 'Z') *s += 32; }
@@ -2672,12 +2704,79 @@ static uint32_t chat_find_back_start(File& f, bool is_sd, uint32_t end_off, int 
     return ring[rhead];                           // full ring: rhead is the oldest entry
 }
 
+// The first route of a record written for a message we sent: no hops and no
+// signal values. It is not a repeat that was heard (a received record's rssi is
+// never 0).
+static bool route_is_filler(const ObservedPath& rp) {
+    return (rp.path_len & 63) == 0 && rp.snr == 0.0f && rp.rssi == 0.0f;
+}
+
+// Our own messages on one chat page and what the .paths sidecar says about
+// them. The rows live in a Lua userdata: the UI task's stack is 16 KB.
+struct OwnRef {
+    uint8_t  hash[MSTORE_HASH_SIZE];
+    uint16_t at;                               // its index in the page's list
+    uint16_t repeats;                          // repeats heard
+    char     outcome[MSTORE_OUTCOME_MAX + 1];  // the last word saved, "" = none
+};
+struct OwnRefs {
+    const char* me;                            // our node name
+    int         n;
+    OwnRef      ref[CHAT_PAGE_MAX];            // the userdata holds `count` of them
+};
+
+static void own_add(OwnRefs* own, const StoredMsg& m, int at) {
+    if (!m.has_hash || strcmp(m.from, own->me) != 0) return;
+    // Received from another node of the same name: its first route is a real one.
+    if (m.rpath_count == 0 || !route_is_filler(m.rpaths[0])) return;
+    OwnRef& o = own->ref[own->n++];
+    memset(&o, 0, sizeof(o));
+    memcpy(o.hash, m.pkt_hash, MSTORE_HASH_SIZE);
+    o.at = (uint16_t)at;
+    o.repeats = m.rpath_count - 1;   // an old log can hold repeats in the record
+}
+
+// One pass over the sidecar for all own messages of the page. Takes the SD
+// lock and lets go of it every 100 lines, as the other readers do.
+static void own_read_sidecar(fs::FS* storage, const String& spath, OwnRefs* own) {
+    bool is_sd = (storage != &LittleFS);
+    wb_flush_path(storage, spath);   // queued lines first
+    if (is_sd) sd_spi_take();
+    if (storage->exists(spath.c_str())) {
+        File f = storage->open(spath.c_str(), "r");
+        if (f) {
+            const int HEX_LEN = MSTORE_HASH_SIZE * 2;
+            BlockLineReader lr(&f);
+            char line[256];
+            int len, lc = 0;
+            while ((len = lr.next(line, sizeof(line))) >= 0) {
+                if (is_sd && ++lc % 100 == 0) { sd_spi_release(); vTaskDelay(1); sd_spi_take(); }
+                if (len <= HEX_LEN || line[HEX_LEN] != ' ') continue;
+                line[HEX_LEN] = '\0';
+                uint8_t hash[MSTORE_HASH_SIZE];
+                if (!mstore_from_hex(hash, MSTORE_HASH_SIZE, line)) continue;
+                const char* val = line + HEX_LEN + 1;
+                for (int i = 0; i < own->n; i++) {
+                    OwnRef& o = own->ref[i];
+                    if (memcmp(o.hash, hash, MSTORE_HASH_SIZE) != 0) continue;
+                    if (strchr(val, ';')) o.repeats++;
+                    else if (outcome_ok(val)) strcpy(o.outcome, val);
+                }
+            }
+            f.close();
+        }
+    }
+    if (is_sd) sd_spi_release();
+}
+
 // Read up to `count` complete records forward from `start_off`, pushing each as a
 // msg table (annotated off0/off1) into the array at stack index `list_idx`. Stops
 // early if a record ends past `limit_off` (0 = read to EOF). *idx is the running
-// 1-based array index. Caller holds the SD lock.
+// 1-based array index. `own` (null = not asked for) collects our own messages.
+// Caller holds the SD lock.
 static void chat_read_forward(lua_State* L, int list_idx, int* idx, File& f, bool is_sd,
-                              uint32_t start_off, int count, uint32_t limit_off) {
+                              uint32_t start_off, int count, uint32_t limit_off,
+                              OwnRefs* own) {
     if (!f.seek(start_off)) return;
     CountingLineReader lr(&f, start_off);
     StoredMsg m;
@@ -2690,6 +2789,7 @@ static void chat_read_forward(lua_State* L, int list_idx, int* idx, File& f, boo
         if (len == 3 && line[0] == '-' && line[1] == '-' && line[2] == '-') {
             uint32_t rec_end = lr.consumed;
             if (limit_off && rec_end > limit_off) break;   // past the requested window
+            if (own) own_add(own, m, *idx);
             push_stored_msg_table(L, m);                   // msgtbl on top
             lua_pushinteger(L, (lua_Integer)rec_start); lua_setfield(L, -2, "off0");
             lua_pushinteger(L, (lua_Integer)rec_end);   lua_setfield(L, -2, "off1");
@@ -2705,10 +2805,20 @@ static void chat_read_forward(lua_State* L, int list_idx, int* idx, File& f, boo
 
 // mode 0 tail (newest count) / 1 older (count before cursor) / 2 newer (from cursor).
 // Pushes ONE table { list = { <msg w/ off0,off1>, ... }, size = <file bytes> }.
+// With `me`, each message from that name also gets `repeats` and, when one is
+// saved, `outcome`.
 static int read_chat_page(lua_State* L, fs::FS* storage, const String& fpath,
-                          int mode, uint32_t cursor, int count) {
+                          int mode, uint32_t cursor, int count, const char* me) {
     if (count < 1) count = 1;
     if (count > CHAT_PAGE_MAX) count = CHAT_PAGE_MAX;
+
+    OwnRefs* own = nullptr;
+    if (me && me[0]) {
+        own = (OwnRefs*)lua_newuserdatauv(
+            L, offsetof(OwnRefs, ref) + (size_t)count * sizeof(OwnRef), 0);
+        own->me = me;
+        own->n = 0;
+    }
 
     lua_newtable(L);                       // list (filled below, index-stable)
     int list_idx = lua_gettop(L);
@@ -2734,11 +2844,27 @@ static int read_chat_page(lua_State* L, fs::FS* storage, const String& fpath,
                 } else {                            // tail: newest `count`
                     start_off = chat_find_back_start(f, is_sd, fsize, count);
                 }
-                if (ok) chat_read_forward(L, list_idx, &idx, f, is_sd, start_off, count, limit_off);
+                if (ok) chat_read_forward(L, list_idx, &idx, f, is_sd, start_off, count, limit_off,
+                                          own);
                 f.close();
             }
         }
         if (is_sd) sd_spi_release();
+    }
+
+    if (own && own->n > 0) {
+        own_read_sidecar(storage, paths_sidecar_for(fpath), own);
+        for (int i = 0; i < own->n; i++) {
+            const OwnRef& o = own->ref[i];
+            lua_rawgeti(L, list_idx, o.at);
+            lua_pushinteger(L, o.repeats);
+            lua_setfield(L, -2, "repeats");
+            if (o.outcome[0]) {
+                lua_pushstring(L, o.outcome);
+                lua_setfield(L, -2, "outcome");
+            }
+            lua_pop(L, 1);
+        }
     }
 
     lua_newtable(L);                       // result
@@ -2747,6 +2873,7 @@ static int read_chat_page(lua_State* L, fs::FS* storage, const String& fpath,
     lua_pushinteger(L, (lua_Integer)fsize);
     lua_setfield(L, -2, "size");
     lua_remove(L, list_idx);               // drop the bare list; leave result on top
+    if (own) lua_remove(L, list_idx - 1);  // and the own rows, pushed before the list
     return 1;
 }
 
@@ -2759,18 +2886,23 @@ static int push_empty_page(lua_State* L) {
 
 // Call WITHOUT MESH_LOCK held (same contract as push_channel_messages);
 // channel name resolution happens in the caller.
+int push_chat_page(lua_State* L, bool channel, const char* name, int mode,
+                   uint32_t cursor, int count, const char* me) {
+    if (!name || !name[0]) return push_empty_page(L);
+    return read_chat_page(L, SS().storage,
+                          channel ? channel_msg_path(SS().prefix, name)
+                                  : dm_msg_path(SS().prefix, name),
+                          mode, cursor, count, me);
+}
+
 int push_chat_page_channel(lua_State* L, const char* ch_name, int mode,
                            uint32_t cursor, int count) {
-    if (!ch_name || !ch_name[0]) return push_empty_page(L);
-    return read_chat_page(L, SS().storage, channel_msg_path(SS().prefix, ch_name),
-                          mode, cursor, count);
+    return push_chat_page(L, true, ch_name, mode, cursor, count, nullptr);
 }
 
 int push_chat_page_dm(lua_State* L, const char* peer, int mode,
                       uint32_t cursor, int count) {
-    if (!peer || peer[0] == '\0') return push_empty_page(L);
-    return read_chat_page(L, SS().storage, dm_msg_path(SS().prefix, peer),
-                          mode, cursor, count);
+    return push_chat_page(L, false, peer, mode, cursor, count, nullptr);
 }
 
 int lookup_persisted_paths(lua_State* L, const char* hash_hex,
@@ -2819,7 +2951,7 @@ int lookup_persisted_paths(lua_State* L, const char* hash_hex,
                     char rval[256];
                     strncpy(rval, line + 6, sizeof(rval) - 1);
                     rval[sizeof(rval) - 1] = '\0';
-                    if (parse_rpath_value(rval, rp)) {
+                    if (parse_rpath_value(rval, rp) && !route_is_filler(rp)) {
                         push_one_rpath_entry(L, rp);
                         lua_rawseti(L, -2, rpath_idx++);
                     }
