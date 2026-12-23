@@ -742,6 +742,17 @@ local function type_badge(entry)
     return (entry.type == "elf") and "[ELF]" or "[Lua]"
 end
 
+-- A dialog's second line: the kind, the version and who made it. One too long
+-- for the box rolls by once; firmware without that long mode clips it.
+local function maker_line(box, kind, entry)
+    box:Label {
+        text = kind .. "  v" .. tostring(entry.version)
+            .. (entry.author and ("  by " .. entry.author) or ""),
+        w = lvgl.PCT(100), h = 16,
+        long_mode = lvgl.LABEL_CONST.LONG_SCROLL_ONCE or lvgl.LABEL_CONST.LONG_CLIP,
+    }
+end
+
 -- A catalog row: `name` over `sub`, `state` at the right (nil: none). A text
 -- too long for its place scrolls while the row is selected; firmware without
 -- that long mode clips it. h = 52 fits two label lines in the themes' fonts.
@@ -1590,11 +1601,7 @@ local function proto_menu(pe)
     local active = active_proto()
     modal({}, function(box, close)
         box:Label { text = pe.name, w = lvgl.PCT(100), h = 18 }
-        box:Label {
-            text = "[Protocol]  v" .. tostring(pe.version)
-                .. (pe.author and ("  by " .. pe.author) or ""),
-            w = lvgl.PCT(100), h = 16,
-        }
+        maker_line(box, "[Protocol]", pe)
         if pe.description then
             box:Label { text = pe.description, w = lvgl.PCT(100) }
         end
@@ -1855,11 +1862,7 @@ local function theme_menu(te, inst)
     modal({}, function(box, close)
         box:Label { text = name, w = lvgl.PCT(100), h = 18 }
         if te then
-            box:Label {
-                text = "[Theme]  v" .. tostring(te.version)
-                    .. (te.author and ("  by " .. te.author) or ""),
-                w = lvgl.PCT(100), h = 16,
-            }
+            maker_line(box, "[Theme]", te)
             if te.description then
                 box:Label { text = te.description, w = lvgl.PCT(100) }
             end
@@ -2015,11 +2018,7 @@ local function app_menu(entry, inst)
     modal({}, function(box, close)
         box:Label { text = name, w = lvgl.PCT(100), h = 18 }
         if entry then
-            box:Label {
-                text = type_badge(entry) .. "  v" .. tostring(entry.version)
-                    .. (entry.author and ("  by " .. entry.author) or ""),
-                w = lvgl.PCT(100), h = 16,
-            }
+            maker_line(box, type_badge(entry), entry)
             if entry.description then
                 box:Label { text = entry.description, w = lvgl.PCT(100) }
             end
