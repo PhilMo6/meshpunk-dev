@@ -994,6 +994,13 @@
 //                  older firmware; every scroll mode rests 1.5 s at each
 //                  start, runs at 40 px/s and shows dots at rest; LVGL's
 //                  animations stand still while the screen is dark.
+//                  ALSO this level: boxes scroll. A scope given to
+//                  `_nav_push` that is centred and as high as its content
+//                  gets a max height of the screen less 4 px, unless it
+//                  has one; with a single button it opens at its top. In
+//                  every scope that scrolls, the keys bring what lies above
+//                  the topmost focusable child, and below the lowest, into
+//                  view.
 #define MESHPUNK_FW_API 17
 
 // BLE companion protocol identity (reported in the DEVICE_INFO frame — see

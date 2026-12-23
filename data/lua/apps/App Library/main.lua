@@ -467,7 +467,9 @@ local function swap_view(builder)
     if old then apps.delete_view(old) end
 end
 
--- Dimmed overlay + centered box as its own nav scope (Files-app pattern).
+-- Dimmed overlay + centered box as its own nav scope (Files-app pattern). One
+-- that outgrows the screen scrolls: nav.push limits every box's height, and
+-- max_height does so on older firmware, which this app must run on as well.
 local function modal(box_opts, build)
     local overlay = root:Object {
         w = W, h = H, x = 0, y = 0,
@@ -479,7 +481,7 @@ local function modal(box_opts, build)
 
     local box = overlay:Object {
         w = box_opts.w or (W - 70),
-        h = box_opts.h or lvgl.SIZE_CONTENT,
+        h = box_opts.h or lvgl.SIZE_CONTENT, max_height = H - 4,
         align = lvgl.ALIGN.CENTER,
         radius = 6, border_width = 1, pad_all = 8,
         flex = { flex_direction = "column", flex_wrap = "nowrap" },

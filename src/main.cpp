@@ -1414,10 +1414,13 @@ static int l_screen_hold(lua_State* L) {
 // { back = fn }, run by dispatch_back): a reference in the Lua registry,
 // always > 0 (luaL_ref); 0 = none. Every way a scope leaves the stack
 // releases it (nav_back_release); luaTearDown drops them all with the state.
+// `opening`: a box just pushed, whose content is made after the push
+// (nav_box_opened).
 struct NavScope {
     lv_obj_t *cont;
     lv_gridnav_ctrl_t flags;
     bool armed;
+    bool opening;
     int back_ref;
 };
 #define NAV_STACK_MAX 6
@@ -1499,6 +1502,33 @@ static lv_obj_t *nav_find_visible_child(lv_obj_t *cont) {
     return NULL;
 }
 
+// A box (centred, as high as its content) can outgrow a small screen: it gets a
+// height limit, the screen less 2 px above and below it, and scrolls. One with a
+// limit of its own keeps it. Pushed scopes that grow with their content and are
+// no boxes (a list in a page, a panel) are not centred. True for a box.
+static bool nav_fit_box(lv_obj_t *cont) {
+    if (lv_obj_get_style_height(cont, LV_PART_MAIN) != LV_SIZE_CONTENT) return false;
+    if (lv_obj_get_style_align(cont, LV_PART_MAIN) != LV_ALIGN_CENTER) return false;
+    if (lv_obj_get_style_max_height(cont, LV_PART_MAIN) == LV_COORD_MAX)
+        lv_obj_set_style_max_height(cont, lv_display_get_vertical_resolution(NULL) - 4, LV_PART_MAIN);
+    lv_obj_add_flag(cont, LV_OBJ_FLAG_SCROLLABLE);
+    return true;
+}
+
+// Once a pushed box has its content: gridnav brought its first button into view
+// as that was made. A box with one (a text and its Close button) goes back to
+// its top, to be read from there; the keys scroll it (lv_gridnav.c). With more
+// buttons the first one stays in view: Enter would press it unseen.
+static void nav_box_opened(lv_obj_t *box) {
+    int stops = 0;
+    for (uint32_t i = 0; i < lv_obj_get_child_count(box); i++) {
+        lv_obj_t *child = lv_obj_get_child(box, i);
+        if (!lv_obj_has_flag(child, LV_OBJ_FLAG_HIDDEN) &&
+            lv_obj_has_flag(child, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_CLICK_FOCUSABLE))) stops++;
+    }
+    if (stops == 1) lv_obj_scroll_to_y(box, 0, LV_ANIM_OFF);
+}
+
 // Arm a scope: add it to the focus group, focus it, and attach gridnav. This is
 // the exact, proven sequence the old _nav_setup used. preserve_scroll matters
 // when re-entering a scrolled list (resume / row-select): add to the group and
@@ -1551,6 +1581,11 @@ static int lua_nav_reset(lua_State *L) {
 void nav_input_tick_begin(void) {
   flush_pending_gridnav();
   nav_check_valid();
+  NavScope *top = nav_top();
+  if (top && top->opening) {
+    top->opening = false;
+    nav_box_opened(top->cont);
+  }
 }
 
 // ── Re-enable gridnav on trackball input (top scope only) ──
@@ -6185,6 +6220,7 @@ void setupLuaVGL() {
     top->cont = lobj->obj;
     top->flags = (lv_gridnav_ctrl_t)flags;
     top->armed = false;
+    top->opening = false;
     top->back_ref = back_ref;
     nav_install(top, preserve_scroll);
 
@@ -6227,6 +6263,7 @@ void setupLuaVGL() {
     s->flags = (lv_gridnav_ctrl_t)flags;
     s->armed = false;
     s->back_ref = back_ref;
+    s->opening = nav_fit_box(s->cont);
     nav_install(s, preserve_scroll);
     if (fobj && fobj->obj && lv_obj_is_valid(fobj->obj))
       lv_gridnav_set_focused(s->cont, fobj->obj, LV_ANIM_OFF);

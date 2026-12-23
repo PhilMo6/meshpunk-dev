@@ -151,6 +151,6 @@ void input_ui_ignore_click_until_release(void);
 // callbacks reach them only through these seams.
 void firmware_note_activity(void);      // bump the inactivity timer
 void firmware_wake_restore(void);       // un-dim screen/kbd if timed out
-void nav_input_tick_begin(void);        // flush pending gridnav + drop dead scopes
+void nav_input_tick_begin(void);        // flush pending gridnav, drop dead scopes, settle a box just opened
 void nav_rearm_on_trackball(void);      // re-arm gridnav on the top scope
 void nav_disarm_on_touch(void);         // disarm gridnav so the finger scrolls

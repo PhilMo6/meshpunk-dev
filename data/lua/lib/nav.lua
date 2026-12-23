@@ -18,6 +18,13 @@
 -- inside an event handler — the controller defers the unsafe gridnav bits to a
 -- safe point.
 --
+-- A box given to nav.push (centred, h = lvgl.SIZE_CONTENT) never outgrows the
+-- screen: it gets a max_height of the screen less 4 px, unless it has one, and
+-- scrolls. It opens with its first button in view; with a single button (a text
+-- and Close) at its top. The keys stop at focusable children (buttons, fields)
+-- only; in any scope that scrolls, the topmost of them brings what lies above it
+-- into view and the lowest what lies below, and Up or Down past them scrolls on.
+--
 -- Back (Esc, or Shift+Backspace on the board's own keyboard) is resolved by
 -- the controller (main.cpp dispatch_back) for the top scope: it runs the
 -- scope's `back` when one was given, else presses the button marked with

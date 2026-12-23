@@ -54,6 +54,9 @@ static lv_obj_t * find_last_focusable(lv_obj_t * obj);
 static bool obj_is_focusable(lv_obj_t * obj);
 static int32_t get_x_center(lv_obj_t * obj);
 static int32_t get_y_center(lv_obj_t * obj);
+static bool scrolls_vertically(lv_obj_t * cont);
+static void scroll_to_focused(lv_obj_t * cont, lv_obj_t * child);
+static bool scroll_past_edge(lv_obj_t * cont, bool down);
 
 /**********************
  *  STATIC VARIABLES
@@ -201,7 +204,7 @@ bool lv_gridnav_focus_step(lv_obj_t * cont, bool forward)
         lv_obj_send_event(dsc->focused_obj, LV_EVENT_DEFOCUSED, lv_indev_active());
         lv_obj_add_state(guess, LV_STATE_FOCUSED | LV_STATE_FOCUS_KEY);
         lv_obj_send_event(guess, LV_EVENT_FOCUSED, lv_indev_active());
-        lv_obj_scroll_to_view(guess, LV_ANIM_ON);
+        scroll_to_focused(cont, guess);
         dsc->focused_obj = guess;
     }
     return true;
@@ -276,7 +279,7 @@ static void gridnav_event_cb(lv_event_t * e)
             }
             else {
                 guess = find_chid(obj, dsc->focused_obj, FIND_BOTTOM);
-                if(guess == NULL) {
+                if(guess == NULL && !scroll_past_edge(obj, true)) {
                     if(dsc->ctrl & LV_GRIDNAV_CTRL_ROLLOVER) {
                         guess = find_chid(obj, dsc->focused_obj, FIND_FIRST_ROW);
                     }
@@ -295,7 +298,7 @@ static void gridnav_event_cb(lv_event_t * e)
             }
             else {
                 guess = find_chid(obj, dsc->focused_obj, FIND_TOP);
-                if(guess == NULL) {
+                if(guess == NULL && !scroll_past_edge(obj, false)) {
                     if(dsc->ctrl & LV_GRIDNAV_CTRL_ROLLOVER) {
                         guess = find_chid(obj, dsc->focused_obj, FIND_LAST_ROW);
                     }
@@ -316,7 +319,7 @@ static void gridnav_event_cb(lv_event_t * e)
             lv_obj_send_event(dsc->focused_obj, LV_EVENT_DEFOCUSED, lv_indev_active());
             lv_obj_add_state(guess, LV_STATE_FOCUSED | LV_STATE_FOCUS_KEY);
             lv_obj_send_event(guess, LV_EVENT_FOCUSED, lv_indev_active());
-            lv_obj_scroll_to_view(guess, LV_ANIM_ON);
+            scroll_to_focused(obj, guess);
             dsc->focused_obj = guess;
         }
     }
@@ -478,6 +481,55 @@ static int32_t get_x_center(lv_obj_t * obj)
 static int32_t get_y_center(lv_obj_t * obj)
 {
     return obj->coords.y1 + lv_area_get_height(&obj->coords) / 2;
+}
+
+static bool scrolls_vertically(lv_obj_t * cont)
+{
+    return lv_obj_has_flag(cont, LV_OBJ_FLAG_SCROLLABLE) && (lv_obj_get_scroll_dir(cont) & LV_DIR_VER);
+}
+
+/* MESHPUNK: the keys stop at focusable children only, so a title or a text above the topmost one or
+ * below the lowest one has no stop of its own. With the focus on one of these two rows the container
+ * scrolls on to its start or its end, as far as the focused child stays in view. */
+static void scroll_to_focused(lv_obj_t * cont, lv_obj_t * child)
+{
+    if(scrolls_vertically(cont)) {
+        lv_area_t view;
+        lv_obj_get_content_coords(cont, &view);
+        if(find_chid(cont, child, FIND_TOP) == NULL) {
+            int32_t up = LV_MIN(lv_obj_get_scroll_top(cont), view.y2 - child->coords.y2);
+            if(up > 0) {
+                lv_obj_scroll_by(cont, 0, up, LV_ANIM_ON);
+                return;
+            }
+        }
+        else if(find_chid(cont, child, FIND_BOTTOM) == NULL) {
+            int32_t down = LV_MIN(lv_obj_get_scroll_bottom(cont), child->coords.y1 - view.y1);
+            if(down > 0) {
+                lv_obj_scroll_by(cont, 0, -down, LV_ANIM_ON);
+                return;
+            }
+        }
+    }
+    lv_obj_scroll_to_view(child, LV_ANIM_ON);
+}
+
+/* MESHPUNK: Up on the topmost row and Down on the lowest: a part of the container still out of view
+ * there scrolls in, a quarter of its height at a time, before the focus rolls over or leaves.
+ * Counted from where a scroll under way will stop. False when nothing is left there. */
+static bool scroll_past_edge(lv_obj_t * cont, bool down)
+{
+    if(!scrolls_vertically(cont)) return false;
+
+    lv_point_t end;
+    lv_obj_get_scroll_end(cont, &end);
+    int32_t moving = end.y - lv_obj_get_scroll_y(cont);     /* > 0: still on its way down */
+    int32_t left = down ? lv_obj_get_scroll_bottom(cont) - moving : lv_obj_get_scroll_top(cont) + moving;
+    if(left <= 0) return false;
+
+    int32_t d = LV_MAX(lv_obj_get_height(cont) / 4, 1);
+    lv_obj_scroll_by_bounded(cont, 0, (down ? -d : d) - moving, LV_ANIM_ON);
+    return true;
 }
 
 #endif /*LV_USE_GRIDNAV*/
