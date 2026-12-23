@@ -33,8 +33,10 @@
 // Commands from apps (_usb_drv_write("udl", text)), for bring-up and the
 // USB Host app: "mirror", "picture", "mode pref|640|720|1080", "reload",
 // "copy dst|src|off", "speed <bytes a transfer> <seconds>", "blank", "edid",
-// "stats". The latest result line is published (_usb_drv_read("udl")) and
-// logged. The picture's line gives the time from its first command encoded
+// "stats". A job's start publishes what the monitor shows, its name and the
+// mode (_usb_drv_read("udl"); the USB Host app has it on the adapter's
+// line), "no monitor" when none answers. The latest result line replaces it
+// and is logged. The picture's line gives the time from its first command encoded
 // to its last and the rest taken in it; a speed run sends two buffers,
 // encoded once, again and again (the link's rate, not the encoder's).
 // "stats" logs the mirror's latest and largest burst (rows, bytes, ms; a
@@ -453,7 +455,9 @@ static void edid_parse(void) {
         if (d[0] || d[1]) { edid_dtd(d); continue; }
         if (d[3] == 0xFC) {                                        // monitor name
             int k = 0;
-            for (; k < 13 && d[5 + k] != 0x0A; k++) s_mon_name[k] = (char)d[5 + k];
+            for (; k < 13 && d[5 + k] != 0x0A; k++)                // a byte outside ASCII reads '?'
+                s_mon_name[k] = d[5 + k] >= 0x20 && d[5 + k] < 0x7F ? (char)d[5 + k] : '?';
+            while (k > 0 && s_mon_name[k - 1] == ' ') k--;
             s_mon_name[k] = 0;
         }
     }
@@ -498,7 +502,10 @@ static void edid_restart(void) {
 }
 
 static void no_monitor(void) {
-    if (!s_nomon_said) result("no monitor (EDID empty or unreadable)");
+    if (!s_nomon_said) {
+        ulog("udl: the EDID is empty or unreadable");
+        result("no monitor");
+    }
     s_nomon_said = true;
     s_state = ST_NOMON;
     s_nomon_at = s_hapi->ticks_ms() + NOMON_POLL_MS;
@@ -918,10 +925,18 @@ static bool mode_set(int m) {
         return false;
     }
     s_mode = (int8_t)m;
-    char t[40];
-    snprintf(t, sizeof(t), "mode %ux%u@%lu", v->w, v->h, (unsigned long)mode_hz(v));
-    result(t);
+    ulog("udl: mode %ux%u@%lu", v->w, v->h, (unsigned long)mode_hz(v));
     return true;
+}
+
+// What the monitor shows, published as a job starts: "<monitor>, <mode>",
+// the mode alone when the monitor gives no name.
+static void publish_mode(void) {
+    const VMode* v = &s_modes[s_mode];
+    char t[48];
+    snprintf(t, sizeof(t), "%s%s%ux%u@%lu", s_mon_name, s_mon_name[0] ? ", " : "",
+             v->w, v->h, (unsigned long)mode_hz(v));
+    s_hapi->publish(&usbdrv_ops, t, (uint32_t)strlen(t));
 }
 
 static void blank(void) {
@@ -965,6 +980,7 @@ static void run(int m, uint8_t next) {
         return;
     }
     if (m != s_mode && !mode_set(m)) return;
+    publish_mode();
     if (next == JOB_MIRROR) {
         mirror_geometry();
         stats_reset();

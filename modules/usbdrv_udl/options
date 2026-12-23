@@ -1,8 +1,10 @@
-# udl: the options the USB Host app shows for this driver and saves to its
-# conf file. An option is "<conf key> = <label>" with its choices indented
-# under it, "<value> = <label>" each; the first choice is the default and
-# writes no conf line. "live": the running driver takes "reload". "status":
-# the line the driver publishes is a status text.
+# udl: what the USB Host app shows for this driver. "kind": what its devices
+# are, in the device list. "live": the running driver takes "reload".
+# "status": the line the driver publishes is a status text. Then the options,
+# saved to the driver's conf file: "<conf key> = <label>" with its choices
+# indented under it, "<value> = <label>" each; the first choice is the default
+# and writes no conf line.
+kind display
 live
 status
 mode = Screen mode

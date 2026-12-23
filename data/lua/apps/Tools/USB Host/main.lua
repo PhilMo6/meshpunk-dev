@@ -60,6 +60,11 @@ local function drivers_scan()
     return out
 end
 
+-- What the installed drivers' `options` files hold (Driver options, below):
+-- opts.known = the parsed files by driver name. nil = to be read again, which
+-- is set wherever the installed drivers may have changed.
+local opts = {}
+
 -- ── Driver offers ────────────────────────────────────────────────────────────
 -- An attached device the catalog has a driver for, while that driver is not
 -- installed: the page offers the install. A device no driver serves, while
@@ -568,6 +573,7 @@ offer_btn:onClicked(function()
     driver_install(e, o.it, function(err)
         if err then status.text = tostring(err) return end
         offers.installed, offers.sig = nil, nil     -- worked out again at the next status tick
+        opts.known = nil
         set_offer(nil)
         local started = _usb_rescan and _usb_rescan()
         status.text = "Driver " .. (e.name or e.id) .. " " .. e.version .. " installed."
@@ -599,14 +605,50 @@ local function drive_note(d)
     return ""
 end
 
+-- The parsed `options` file of the installed driver `name`, false without one.
+-- Read once a driver: the status timer asks every second.
+function opts.about(name)
+    opts.known = opts.known or {}
+    if opts.known[name] == nil then
+        opts.known[name] = false
+        for _, b in ipairs(DRV_BASES) do
+            local text = fileman.read(b.dir .. "/" .. name .. "/options")
+            if text then
+                opts.known[name] = opts.parse(text)
+                break
+            end
+        end
+    end
+    return opts.known[name]
+end
+
+-- What the drivers serving device `e` say about it: the kind of device (nil =
+-- they name none) and their status lines ("" = none).
+local function driver_says(e)
+    local kind, status = nil, ""
+    for name in (e.drivers or ""):gmatch("[^,]+") do
+        local o = opts.about(name)
+        if o then
+            kind = kind or o.kind
+            local now = o.status and _usb_drv_read and _usb_drv_read(name)
+            if type(now) == "string" and now ~= "" then status = status .. "  " .. now end
+        end
+    end
+    return kind, status
+end
+
 -- One entry of _usb_device().devices: product [kind] (its drivers), with the
 -- audio adapter's stream format and the thumb drive's size on their lines.
+-- The kind is what the device's driver calls it, else what the firmware makes
+-- of its USB class ("other" for a class of the maker's own); a driver's status
+-- line follows (a display adapter's: the monitor and its mode).
 -- e.waiting: a driver of the device waits for a free USB channel.
 local function device_line(e, d)
-    local s = string.format("%s [%s]", (e.product ~= "" and e.product) or "device", e.kind)
+    local kind, says = driver_says(e)
+    local s = string.format("%s [%s]", (e.product ~= "" and e.product) or "device", kind or e.kind)
     local drv = e.drivers or ""
     if drv == "" then return s .. "  (no driver)" end
-    s = s .. "  (" .. drv .. (e.waiting and ": waits for a USB channel" or "") .. ")"
+    s = s .. "  (" .. drv .. (e.waiting and ": waits for a USB channel" or "") .. ")" .. says
     local list = "," .. drv .. ","
     if list:find(",audio,", 1, true) and (e.rate or 0) > 0 then
         s = s .. string.format("  %dHz/%dbit%s", e.rate, e.bits, d.streaming and "  >>USB" or "")
@@ -616,13 +658,14 @@ local function device_line(e, d)
 end
 
 -- What the devices page shows, as one string: the attached devices, their
--- drivers and whether one waits for a channel, how many are switched off,
--- and how many channels are in use (d = _usb_device()).
+-- drivers, whether one waits for a channel and what they say, how many are
+-- switched off, and how many channels are in use (d = _usb_device()).
 local function devices_sig(d)
     if not (d and d.devices) then return _usb_running() and "empty" or "off" end
     local s = {}
     for _, e in ipairs(d.devices) do
-        s[#s + 1] = string.format("%d:%s%s", e.addr or 0, e.drivers or "", e.waiting and "?" or "")
+        local _, says = driver_says(e)
+        s[#s + 1] = string.format("%d:%s%s", e.addr or 0, e.drivers or "", e.waiting and "?" or "") .. says
     end
     return table.concat(s, " ") .. "|off " .. #(d.off or {}) .. "|ch " .. tostring(d.channels and d.channels.in_use)
 end
@@ -684,8 +727,10 @@ local function drivers_close()
     content:clear_flag(lvgl.FLAG.HIDDEN)
     nav.replace(content, { flags = nav.ROLLOVER + nav.SCROLL_FIRST })
     if drv_view then drv_view:delete(); drv_view = nil end
-    -- The installed drivers may have changed: the offer is worked out again.
+    -- The installed drivers may have changed: the offer is worked out again,
+    -- and their options files are read again.
     offers.installed, offers.sig = nil, nil
+    opts.known = nil
 end
 
 local function drivers_live()
@@ -715,7 +760,9 @@ local drv_cat = nil
 
 -- ── Driver options ───────────────────────────────────────────────────────────
 -- A driver's package may hold an `options` file: the settings this app shows
--- for it and saves to the `conf` file in its folder. The file is data:
+-- for it and saves to the `conf` file in its folder, and what the driver says
+-- about its devices. The file is data:
+--   kind <text>                 what its devices are, in the device list
 --   <conf key> = <label>        an option
 --     <value> = <label>         a choice of it (indented); the first one is
 --                               the default and writes no conf line
@@ -725,9 +772,8 @@ local drv_cat = nil
 --   # ...                       a comment
 -- Other lines are passed over. A save replaces the option's conf line and
 -- keeps every other line of the file.
-local opts = {}
 
--- The file's text as { live, status, list = { { key, label, choices = {
+-- The file's text as { kind, live, status, list = { { key, label, choices = {
 -- { value, label }, ... } }, ... } }; an option without a choice is left out.
 function opts.parse(text)
     local o = { live = false, status = false, list = {} }
@@ -744,6 +790,7 @@ function opts.parse(text)
                 local word = line:match("^(%a+)%s*$")
                 if word == "live" then o.live = true end
                 if word == "status" then o.status = true end
+                o.kind = line:match("^kind%s+(.-)%s*$") or o.kind
             end
         end
     end
