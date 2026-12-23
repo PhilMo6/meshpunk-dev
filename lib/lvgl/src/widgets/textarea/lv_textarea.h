@@ -160,7 +160,7 @@ void lv_textarea_set_one_line(lv_obj_t * obj, bool en);
 /**
  * Set a list of characters. Only these characters will be accepted by the text area
  * @param obj       pointer to a text area object
- * @param list      list of characters. Only the pointer is saved. E.g. "+-.,0123456789"
+ * @param list      list of characters. MESHPUNK: a copy is saved. E.g. "+-.,0123456789"
  */
 void lv_textarea_set_accepted_chars(lv_obj_t * obj, const char * list);
 

@@ -610,7 +610,18 @@ void lv_textarea_set_accepted_chars(lv_obj_t * obj, const char * list)
 
     lv_textarea_t * ta = (lv_textarea_t *)obj;
 
-    ta->accepted_chars = list;
+    /* MESHPUNK: the object keeps its own copy. Upstream keeps the caller's
+     * pointer; luavgl passes a Lua string's memory, which Lua frees once
+     * nothing refers to the string, and the text area then refused every
+     * character. */
+    char * copy = NULL;
+    if(list != NULL) {
+        copy = lv_strdup(list);
+        LV_ASSERT_MALLOC(copy);
+        if(copy == NULL) return;
+    }
+    lv_free(ta->accepted_chars);
+    ta->accepted_chars = copy;
 }
 
 void lv_textarea_set_max_length(lv_obj_t * obj, uint32_t num)
@@ -986,6 +997,11 @@ static void lv_textarea_destructor(const lv_obj_class_t * class_p, lv_obj_t * ob
     if(ta->placeholder_txt != NULL) {
         lv_free(ta->placeholder_txt);
         ta->placeholder_txt = NULL;
+    }
+    /* MESHPUNK: its own copy (lv_textarea_set_accepted_chars) */
+    if(ta->accepted_chars != NULL) {
+        lv_free(ta->accepted_chars);
+        ta->accepted_chars = NULL;
     }
 }
 

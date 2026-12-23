@@ -34,7 +34,7 @@ struct lv_textarea_t {
     char * placeholder_txt;      /**< Place holder label. only visible if text is an empty string */
     char * pwd_tmp;              /**< Used to store the original text in password mode */
     char * pwd_bullet;           /**< Replacement characters displayed in password mode */
-    const char * accepted_chars; /**< Only these characters will be accepted. NULL: accept all */
+    char * accepted_chars;       /**< Only these characters will be accepted. NULL: accept all. MESHPUNK: a copy */
     uint32_t max_length;         /**< The max. number of characters. 0: no limit */
     uint32_t pwd_show_time;      /**< Time to show characters in password mode before change them to '*' */
     struct {

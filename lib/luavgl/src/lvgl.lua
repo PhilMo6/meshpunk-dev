@@ -1394,7 +1394,7 @@ end
 --- @field password_mode boolean enable password
 --- @field one_line boolean enable one line mode
 --- @field password_bullet string Set the replacement characters to show in password mode
---- @field accepted_chars string DO NOT USE. Set a list of characters. Only these characters will be accepted by the text area E.g. "+-.,0123456789"
+--- @field accepted_chars string Set a list of characters. Only these characters will be accepted by the text area E.g. "+-.,0123456789"
 --- @field max_length integer Set max length of a Text Area.
 --- @field password_show_time integer Set how long show the password before changing it to '*'
 
