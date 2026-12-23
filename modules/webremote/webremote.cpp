@@ -35,9 +35,12 @@
 //     04 sync:      w u16, h u16, generation u32 (a new picture: clear)
 //     05 bye:       why (text)
 //     06 pong
-//     07 field:     selected (1, or 0: no text field is selected), id u16,
-//                   then the selected text field's text (UTF-8) for the
-//                   page's text box; sent at the login and at each change
+//     07 field:     selected (0 no text field, 1 with its text, 2 its text
+//                   stays on the device), id u16, then the selected text
+//                   field's text (UTF-8) for the page's text box; sent at
+//                   the login and at each change
+//     08 field at:  the field's id u16, then its place on the screen: x1, y1,
+//                   x2, y2 s16; after each field message, and when it moves
 //   page -> device
 //     11 auth:      HMAC-SHA256(PIN, nonce)[32]
 //     12 keys:      modifier byte, count, the usages held (at most 16)
@@ -51,6 +54,8 @@
 //     18 field set: flags (1 first chunk, 2 last chunk), the field's id
 //                   u16, then a chunk of the text that replaces the
 //                   field's (UTF-8, kFieldMax bytes in all)
+//     19 lifted:    a phone's finger left the picture: an on-screen keyboard
+//                   it opened on the device closes (the phone has its own)
 // Keys and touches are applied through a queue that keeps each state at
 // least 40 ms (input pacing, below), so text and holds are timed here, not
 // by the network.
@@ -67,19 +72,22 @@
 //   awake 0|1         -> "ok": at once, also for the viewer logged in
 //   status            -> the status line
 //   field -           (no answer) no text field is selected
+//   field <id> -      (no answer) one is, and its text stays with the app
 //   field <id> <first><last> <bytes>
 //                     (no answer) the selected text field's text in chunks
 //                     (first and last are 0 or 1); the app's service.lua
 //                     watches the focus and sends it at each change
+//   at <id> <x1> <y1> <x2> <y2>
+//                     (no answer) that field's place on the screen
 // Unloading the plugin (_plugin_unload) stops the service: the viewer gets
 // "bye stopped".
 // Results the worker publishes on its own (events only: a closed app's
 // queue fills and drops them): "listening <address> <port>", "viewer
 // <address>", "viewer gone <why>", "locked", "error <why>". Also "set <id>
 // <first><last> <bytes>": the page's text for field <id>, in chunks the app
-// puts into the field; these are kept until the queue takes them. The
-// status line (_plugin_status) says what runs now, with the viewer's
-// rects/s and KB/s.
+// puts into the field, and "lifted": a phone's finger left the picture (not
+// in a game); these are kept until the queue takes them. The status line
+// (_plugin_status) says what runs now, with the viewer's rects/s and KB/s.
 
 #include <cstdarg>
 #include <cstdint>
@@ -116,9 +124,9 @@ constexpr uint32_t kSetChunk   = 960;      // of a "set" result (PLUGIN_RESULT_M
 
 enum : uint8_t {
     MSG_CHALLENGE = 0x01, MSG_HELLO = 0x02, MSG_RECT = 0x03, MSG_SYNC = 0x04,
-    MSG_BYE = 0x05, MSG_PONG = 0x06, MSG_FIELD = 0x07,
+    MSG_BYE = 0x05, MSG_PONG = 0x06, MSG_FIELD = 0x07, MSG_FIELD_AT = 0x08,
     MSG_AUTH = 0x11, MSG_KEYS = 0x12, MSG_TOUCH = 0x13, MSG_WHEEL = 0x14, MSG_PING = 0x15,
-    MSG_TEXT = 0x16, MSG_HOLD = 0x17, MSG_FIELD_SET = 0x18,
+    MSG_TEXT = 0x16, MSG_HOLD = 0x17, MSG_FIELD_SET = 0x18, MSG_LIFTED = 0x19,
 };
 
 enum { PIC_AUTO = 0, PIC_SHARP, PIC_FAST, PIC_FASTEST };
@@ -236,12 +244,19 @@ uint32_t stats_t0, stats_rects, stats_bytes;
 char     viewer_ip[16];
 
 // The device's selected text field, as the app reports it ("field"
-// commands): its text for the page's text box. field_whole is false while
-// its chunks still come in; field_news = the viewer has not been sent it.
+// commands): its text for the page's text box (field_hidden: the app keeps
+// the text). field_whole is false while its chunks still come in; field_news
+// = the viewer has not been sent it.
 char     field[kFieldMax];
 uint32_t field_len;
 uint16_t field_id;
-bool     field_on, field_whole, field_news;
+bool     field_on, field_hidden, field_whole, field_news;
+
+// That field's place on the screen ("at" commands): x1, y1, x2, y2; at_news =
+// the viewer has not been sent it. It goes out after its field message.
+int16_t  field_at[4];
+uint16_t at_id;
+bool     at_news;
 
 // The page's text for that field (MSG_FIELD_SET chunks), then on its way to
 // the app as "set" results from set_sent on.
@@ -249,6 +264,7 @@ char     set_buf[kFieldMax];
 uint32_t set_len, set_sent;
 uint16_t set_id;
 bool     set_open, set_ready;
+bool     lifted_news;   // MSG_LIFTED, on its way to the app as "lifted"
 
 void conn_close(Conn* c) {
     if (c->state != C_FREE) api->net_close(c->sock);
@@ -605,18 +621,27 @@ void send_band() {
 
 // ── The text box ─────────────────────────────────────────────────────────────
 
-// The selected field's text (or that none is selected) into the send queue.
+// The selected field and its text (or that none is selected, or that the app
+// keeps its text) into the send queue.
 void send_field() {
-    const uint32_t n = field_on ? field_len : 0;
+    const uint32_t n = field_on && !field_hidden ? field_len : 0;
     if (!tx_room(n + 14)) return;
     uint8_t* p = tx + txlen;
     const int hs = ws_header(p, n + 4);
     p[hs] = MSG_FIELD;
-    p[hs + 1] = field_on ? 1 : 0;
+    p[hs + 1] = !field_on ? 0 : field_hidden ? 2 : 1;
     put16(p + hs + 2, field_id);
     if (n) memcpy(p + hs + 4, field, n);
     txlen += (uint32_t)hs + 4 + n;
     field_news = false;
+}
+
+// The selected field's place into the send queue.
+void send_at() {
+    uint8_t m[10];
+    put16(m, at_id);
+    for (int i = 0; i < 4; i++) put16(m + 2 + 2 * i, (uint16_t)field_at[i]);
+    if (tx_msg(MSG_FIELD_AT, m, sizeof(m))) at_news = false;
 }
 
 // The page's text to the app, as many "set" results as its queue takes now.
@@ -634,27 +659,34 @@ void publish_set() {
     }
 }
 
-// "field -": no text field is selected. "field <id> <first><last> <bytes>":
-// the selected field's text, in chunks. A text over kFieldMax counts as no
-// field.
+// "field -": no text field is selected. "field <id> -": one is, and its text
+// stays with the app. "field <id> <first><last> <bytes>": the selected
+// field's text, in chunks. A text over kFieldMax counts as no field.
 void set_field(const char* a, uint32_t n) {
     if (n == 1 && a[0] == '-') {
         field_on = false;
         field_whole = field_news = true;
+        at_news = false;
         return;
     }
     const char* end = a;
     uint32_t v = 0;
     while (*end >= '0' && *end <= '9') v = v * 10 + (uint32_t)(*end++ - '0');
     const uint16_t id = (uint16_t)v;
-    if (end == a || end[0] != ' ' || (end[1] != '0' && end[1] != '1') ||
-        (end[2] != '0' && end[2] != '1') || end[3] != ' ') return;
+    if (end == a || end[0] != ' ') return;
+    if (end[1] == '-') {
+        field_id = id;
+        field_on = field_hidden = field_whole = field_news = true;
+        return;
+    }
+    if ((end[1] != '0' && end[1] != '1') || (end[2] != '0' && end[2] != '1') || end[3] != ' ') return;
     const char* text = end + 4;
     const uint32_t k = n - (uint32_t)(text - a);
     if (end[1] == '1') {
         field_len = 0;
         field_id = id;
         field_on = true;
+        field_hidden = false;
         field_whole = false;
     } else if (field_whole || field_id != id) {
         return;   // a chunk of a text whose start did not come
@@ -667,6 +699,20 @@ void set_field(const char* a, uint32_t n) {
     memcpy(field + field_len, text, k);
     field_len += k;
     if (end[2] == '1') field_whole = field_news = true;
+}
+
+// "at <id> <x1> <y1> <x2> <y2>": the selected field's place on the screen.
+void set_at(const char* a) {
+    long v[5];
+    for (int i = 0; i < 5; i++) {
+        char* end;
+        v[i] = strtol(a, &end, 10);
+        if (end == a) return;
+        a = end;
+    }
+    at_id = (uint16_t)v[0];
+    for (int i = 0; i < 4; i++) field_at[i] = (int16_t)v[i + 1];
+    at_news = true;
 }
 
 // ── The viewer ───────────────────────────────────────────────────────────────
@@ -725,6 +771,7 @@ void viewer_live() {
     memcpy(m + 12, board, nb);
     if (!tx_msg(MSG_HELLO, m, 12 + nb)) { viewer_close("no room"); return; }
     field_news = true;   // this viewer has not seen the selected field
+    at_news = field_on;
     stats_t0 = api->ticks_ms();
     stats_rects = stats_bytes = 0;
 }
@@ -746,6 +793,7 @@ void viewer_close(const char* why) {
     if (awake_held) api->awake(false);
     awake_held = false;
     set_open = false;
+    lifted_news = false;
     // A last word when the queue has room; whatever the socket takes now.
     if (tx_msg(MSG_BYE, why, (uint32_t)strlen(why))) {
         while (txlen) {
@@ -855,6 +903,10 @@ void handle_message(const uint8_t* p, int n) {
             }
             break;
         }
+        case MSG_LIFTED:
+            // In a game no Lua runs to take the result, and lib/osk is closed.
+            lifted_news = !api->input_module_active();
+            break;
         default:
             break;
     }
@@ -1144,6 +1196,7 @@ uint32_t service() {
     const uint32_t now = api->ticks_ms();
     if (locked_until && (int32_t)(now - locked_until) >= 0) locked_until = 0;
     publish_set();
+    if (lifted_news && api->publish("lifted", 6)) lifted_news = false;
     if (!api->net_up()) {
         if (lsock >= 0) {
             close_all("link lost");
@@ -1181,7 +1234,10 @@ uint32_t service() {
         hid_kbd_tick(&kbd, &kSink);
         drain();
         if (!viewer) return 20;
+        // A running game has no text field; the app reports anew after it.
+        if (field_on && api->input_module_active()) set_field("-", 1);
         if (!txlen && field_news && field_whole) send_field();
+        if (!txlen && at_news && !field_news) send_at();
         if (!txlen && marked) send_band();
         // stats_t0 can be later than now: the login set it in this pass.
         if ((int32_t)(now - stats_t0) >= (int32_t)kStatsMs) {
@@ -1284,6 +1340,8 @@ void start(char* args) {
 void handle_command(char* cmd, uint32_t n) {
     if (!strncmp(cmd, "field ", 6)) {
         set_field(cmd + 6, n - 6);
+    } else if (!strncmp(cmd, "at ", 3)) {
+        set_at(cmd + 3);
     } else if (!strncmp(cmd, "start ", 6)) {
         start(cmd + 6);
     } else if (!strncmp(cmd, "pin ", 4)) {
