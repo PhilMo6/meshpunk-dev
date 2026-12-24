@@ -13,6 +13,8 @@ idf_component_register(
     SRCS "meshpunk_p4_updater.cpp"
          "${MESHPUNK_SRC}/updater/main_updater.cpp"
          "${MESHPUNK_SRC}/meshpunk_sync.cpp"
+         # SLog's call into the crash record, which the updater does not keep
+         "${MESHPUNK_SRC}/updater/panic_record_updater.cpp"
          "${MESHPUNK_SRC}/boards/tdisplay_p4_board.cpp"
          "${MESHPUNK_SRC}/display/display_tdisplay_p4.cpp"
          # the panel backend's feed calls of the screen copy, which the

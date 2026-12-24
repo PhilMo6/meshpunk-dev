@@ -15,7 +15,9 @@ set(MESHPUNK_LIB "${CMAKE_CURRENT_LIST_DIR}/../../../lib")
 set(UPDATER_SRCS
     "meshpunk_s3_updater.cpp"
     "${MESHPUNK_SRC}/updater/main_updater.cpp"
-    "${MESHPUNK_SRC}/meshpunk_sync.cpp")
+    "${MESHPUNK_SRC}/meshpunk_sync.cpp"
+    # SLog's call into the crash record, which the updater does not keep
+    "${MESHPUNK_SRC}/updater/panic_record_updater.cpp")
 if(MESHPUNK_BOARD STREQUAL "tdeck")
     # The card on the FSPI bus the panel and the radio share, through lib/SD.
     list(APPEND UPDATER_SRCS "${MESHPUNK_SRC}/storage/sd_spi.cpp")
