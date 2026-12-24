@@ -51,6 +51,7 @@ your hardware.
 - Web Remote (Tools, from the App Library): the device's screen in any web browser on the same network, games included, with the browser's keyboard, mouse, touch and wheel as the device's own input. A PIN guards it; it is plain HTTP, so use it on a network you trust.
 - Lua games! Comes with Flappy Bird, Snake, and Scorched Earth (all games are in progress of development)
 - LoRaGotchi DX (Games, from the App Library): a virtual pet fed by the messages, delivery receipts and adverts that reach your device. Pets can visit each other's tanks over the mesh. It needs MeshCore. Ported with permission from LoRaGotchi DX by Robert Rayner (M0YNW) and others, see [Credits](#credits).
+- Chess (Games, from the App Library): play a contact over the mesh, the computer at six levels, or a second player on the same device. TinyPawn, a small neural network, is one more opponent, see [Credits](#credits). Games over the mesh need MeshCore; each move is one short message, so a game can go on for days.
 - Elf file loader
 - Doom! Now with music and sound effects! you must provide your own .wad files. PWADs require a valid IWAD. Place doom wads onto SD card.
 - Pico8 emulator, same as doom you must provide your own .p8 or .png pico8 carts. (thanks to https://github.com/mintylinux)
@@ -500,6 +501,8 @@ MIT
 - LoRaGotchi DX, the virtual pet, ported with permission https://github.com/DarkButterfly85/LoRagotchi-DX (MIT)
    by Robert Rayner (M0YNW), DrToxic, DarkButterfly85, flackrat, pelgraine, Aries Thorne,
    Todd Steinhauer and Wolf Reactive Systems / FEAR REACTIVE
+- TinyPawn, the neural network opponent in Chess https://github.com/Xtardy/tinypawn (MIT)
+   by Xavier Tardy, after "pawn" by Deven Joshi https://github.com/d3xvn/pawn
 - USB display driver: its DisplayLink protocol handling follows Pico_USB_Disp by Hideto Kikuchi (PJラボ) https://github.com/htlabnet/Pico_USB_Disp (MIT)
 - LR2021 patch RAM (PRAM) by Semtech, from https://github.com/Lora-net/usp (The Clear BSD License, notice below)
 
