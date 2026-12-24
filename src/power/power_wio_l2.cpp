@@ -129,8 +129,10 @@ uint16_t power_dev_battery_mv(void) {
 // USB_SRC_DETACH_MS (the Type-C detach debounce) means the sink's Rd is gone:
 // OTG_EN goes low and VBUS is discharged.
 // Outside host mode the chip is at its reset defaults, Rd on both CC pins: a
-// sink, which is what a charger needs before it supplies the board. The chip
-// keeps its registers across an ESP32 reset, so boot and power-off reset it.
+// sink, which is what a charger needs before it supplies the board. Its VBUS
+// comparator is switched on besides (aw35615_vbus_watch): that is outside
+// power (power_dev_external_power). The chip keeps its registers across an
+// ESP32 reset, so boot and power-off reset it.
 //
 // State changes print to serial (SLog) and to the Tools/USB Host log
 // (usb_ulog): in host mode the port no longer carries USB serial.
@@ -169,6 +171,8 @@ static void usb_port_boot(void) {
   else
     SLog.printf("[USBC] FAIL: AW35615 at 0x%02X %s (vendor 0x%04X)\n", WIO_L2_TYPEC_ADDR,
                 vendor ? "reports another vendor ID" : "not answering", vendor);
+  if (s_usbc_ok && !aw35615_vbus_watch())
+    SLog.println("[USBC] FAIL: AW35615 write (VBUS check on): outside power is not seen");
 }
 
 // OTG_EN low, then the 660 ohm discharge until VBUSOK clears (500 ms cap).
@@ -430,7 +434,7 @@ void power_dev_usb_host_end(void) {
   s_usb_cc    = 0;
   uint16_t vendor = 0;
   uint8_t  id     = 0;
-  if (aw35615_reset(Wire, WIO_L2_TYPEC_ADDR, &vendor, &id))
+  if (aw35615_reset(Wire, WIO_L2_TYPEC_ADDR, &vendor, &id) && aw35615_vbus_watch())
     usbc_log("port power off: USB-C port back to a sink (charging)");
   else
     usbc_log("FAIL: AW35615 reset to sink after host mode");

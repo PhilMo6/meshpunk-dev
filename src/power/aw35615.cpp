@@ -42,6 +42,7 @@
 // POWER (3:0): bandgap + wake, receiver + measure current references,
 // measure block, internal oscillator.
 #define POWER_ALL       0x0F
+#define POWER_VBUSOK    0x07   // all but the oscillator: what VBUSOK needs
 
 #define RESET_SW_RES    0x01
 
@@ -97,6 +98,8 @@ bool aw35615_reset(TwoWire& wire, uint8_t addr, uint16_t* vendor_id, uint8_t* de
   delay(1);   // the datasheet gives no reset time
   return true;
 }
+
+bool aw35615_vbus_watch(void) { return wr(REG_POWER, POWER_VBUSOK); }
 
 // TOGGLE is cleared before it is set (the Linux fusb302 driver's restart
 // order), so the write that sets it is a 0 -> 1 change whether or not the

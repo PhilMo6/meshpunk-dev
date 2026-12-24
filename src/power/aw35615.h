@@ -23,6 +23,12 @@ class TwoWire;
 // answer at `addr` or the vendor ID differs; no reset is written then.
 bool aw35615_reset(TwoWire& wire, uint8_t addr, uint16_t* vendor_id, uint8_t* device_id);
 
+// The VBUS comparator on while the port is a sink: POWER 0x07 (bandgap,
+// current references, measure block). VBUSOK is specified with that value and
+// a reset leaves 0x01, where it stays 0 with VBUS up. About 53 uA (datasheet
+// Iidle_SNK). aw35615_source_detect() powers it as well.
+bool aw35615_vbus_watch(void);
+
 // Source-role detection: every analog block powered (POWER 0x0F), Rp at
 // default USB current (HOST_CUR 01), CC switches cleared, toggling
 // restarted in SRC mode; the toggle stops only on an Rd termination
