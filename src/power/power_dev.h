@@ -34,20 +34,19 @@ bool power_dev_external_power(uint16_t mv);
 //              board is not sourcing it itself. T-Display P4: the gauge's
 //              current is zero or positive.
 //   "voltage"  the battery reading's level: a cable holds it above what the
-//              cell gives without one. T-Deck: a fixed level. Heltec: a level
-//              the board learns.
-//   "learning" that level is not learned yet (Heltec): outside power is seen
-//              only while a computer is on the USB port. A minute on a
-//              computer teaches it, or a minute on a charger after a rise of
-//              100 mV (a plug in below about 70 %).
+//              cell gives without one. T-Deck.
+//   "usb"      the USB data lines show the cable. Heltec. A cable without
+//              data wires, or one whose charger lost its power, is told by
+//              the battery reading, which a full battery can take minutes to
+//              show.
 // NULL when the board cannot tell (the chip did not answer at boot);
 // power_dev_external_power() is false then.
 const char* power_dev_external_power_kind(void);
 
-// The battery reading a cable holds, on a board that learns it (Heltec); 0
-// when it is not learned and on the other boards. main.cpp hands the stored
-// one over before the first reading and stores it again when _unsaved() says
-// it moved; _unsaved() is true once per move.
+// The battery reading a charger holds near full, on a board that learns it
+// (Heltec); 0 when it is not learned and on the other boards. main.cpp hands
+// the stored one over before the first reading and stores it again when
+// _unsaved() says it moved; _unsaved() is true once per move.
 uint16_t power_dev_cable_level(void);
 void     power_dev_cable_level_set(uint16_t mv);
 bool     power_dev_cable_level_unsaved(void);

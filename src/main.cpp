@@ -4984,7 +4984,7 @@ void setupLuaVGL() {
     lua_setfield(L, -2, "audio");
     lua_pushboolean(L, battery_pct() >= 0);          lua_setfield(L, -2, "battery");
     // absent = the board cannot tell outside power, else how it does:
-    // "sensor", "voltage" or "learning" (power/power_dev.h)
+    // "sensor", "voltage" or "usb" (power/power_dev.h)
     const char* ext_kind = power_dev_external_power_kind();
     if (ext_kind) { lua_pushstring(L, ext_kind); lua_setfield(L, -2, "outside_power"); }
     lua_pushboolean(L, power_dev_usb_port_power()); lua_setfield(L, -2, "usb_power");

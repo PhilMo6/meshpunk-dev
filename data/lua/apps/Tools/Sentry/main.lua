@@ -39,10 +39,10 @@
   reading with it arms the trigger; the first one without it after that fires
   it, and it waits to be plugged in again. The trigger looks from POWER_LAG
   seconds after Arm was pressed: by then the reading shows every plug and
-  unplug from before. _device_caps().outside_power says how the board tells;
-  "learning" is a board that has not learned its battery reading with a cable
-  in yet (power_dev.h). Absent: the board or its firmware cannot tell, and the
-  trigger is shown as not available.
+  unplug from before. _device_caps().outside_power says how the board tells
+  (power_dev.h); "usb" is one that sees the cable's data wires. Absent: the
+  board or its firmware cannot tell, and the trigger is shown as not
+  available.
 
   MeshCore delivers a DM to the first contact whose name STARTS with the
   given name (searchContactsByPrefix, in contact list order); the picker
@@ -976,9 +976,9 @@ show_trigger = function(key)
         elseif key == "power" and not why then
             c:Label { text = "It arms once the device is plugged in and fires within about 20 s after it is unplugged.",
                       w = lvgl.PCT(100) }
-            if _device_caps().outside_power == "learning" then
-                c:Label { text = "This device still has to learn what plugged in looks like: leave it plugged into a computer for a minute, or into a charger when its battery is below about 70%.",
-                          text_color = "#ff8844", w = lvgl.PCT(100) }
+            if _device_caps().outside_power == "usb" then
+                c:Label { text = "With a charge-only cable, or when the charger itself loses power, it can take a few minutes on a full battery.",
+                          w = lvgl.PCT(100) }
             end
         elseif key == "touch" then
             local hint

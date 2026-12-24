@@ -85,7 +85,7 @@ local function dev_snapshot()
         screen_h  = d.screen_h or 0,
         usb_power = d.usb_power or false, -- host mode powers the accessory (FW_API 15)
         outside_power = d.outside_power,  -- how the board tells it is plugged in: "sensor",
-                                          --   "voltage" or "learning"; nil = it cannot (FW_API 17)
+                                          --   "voltage" or "usb"; nil = it cannot (FW_API 17)
         mic       = d.mic ~= nil,         -- the board has a microphone (FW_API 16); on a board
                                           --   without one, a build that takes USB ones (FW_API 17)
         mic_kind  = d.mic,                -- its chip's name, or "usb": none on the board (FW_API 17)

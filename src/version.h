@@ -977,11 +977,11 @@
 //                  measurement) and outside power seen. `_device_caps().
 //                  outside_power` says how the board tells it: "sensor" (a
 //                  chip: Wio L2, T-Display P4), "voltage" (the reading's
-//                  level: T-Deck, Heltec), "learning" (Heltec, until it has
-//                  learned that level: only a computer on the USB port is
-//                  seen), absent when it cannot. `_battery_limits_
-//                  get()` -> warn %, power-off %; `_battery_limits_set(warn,
-//                  off)` -> true, or false + why (warn 5-50, power off 0-30
+//                  level: T-Deck), "usb" (the USB data lines, and the reading
+//                  for a cable without them: Heltec), absent when it cannot.
+//                  `_battery_limits_get()` -> warn %, power-off %;
+//                  `_battery_limits_set(warn, off)` -> true, or false + why
+//                  (warn 5-50, power off 0-30
 //                  with 0 = never, warn at least 5 above). At the warn level
 //                  a notification; at the power-off level for a minute a
 //                  60 s countdown (outside power or charging ends it), a

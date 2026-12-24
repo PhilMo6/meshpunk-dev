@@ -24,6 +24,8 @@
 #include <driver/usb_serial_jtag.h>   // usb_serial_jtag_is_connected
 #include <esp_sleep.h>
 #include <esp_system.h>      // esp_reset_reason
+#include <soc/rtc_cntl_struct.h>          // which USB core has the port
+#include <soc/usb_serial_jtag_struct.h>   // the level of a USB data line
 #include <stdlib.h>          // abs
 #include <string.h>          // memmove
 
@@ -64,17 +66,27 @@ uint16_t power_dev_battery_mv(void) {
 // No fuel gauge.
 int power_dev_battery_soc(void) { return -1; }
 
-// No charger or VBUS signal reaches the ESP32-S3, but a cable holds the
-// battery reading at one level, whatever the load and the charge, above what
-// the cell gives without it: read on one board, 4067 to 4096 mV with a cable
-// and 4032 mV at most without. Each board's ADC puts that level a few percent
+// No charger or VBUS signal reaches the ESP32-S3. Two things tell a cable:
+//
+// The USB data lines (usb_wires). A computer pulls D- down, a charger ties it
+// to D+ (which the chip pulls up) or holds it at 2 V and more, and with
+// nothing connected it follows the pad's own weak pull. A charge-only cable
+// looks like nothing connected, and a cable whose charger lost its power
+// still looks like a cable: those two take the battery reading.
+//
+// The battery reading. With a cable in, Q1 takes the battery off the board's
+// supply: it carries no load and reads what the charger (U4) makes of it.
+// While it fills, that is a step up when the cable goes in and a step down
+// when it comes out: 166 to 259 mV on one board, where a change of load makes
+// 78 mV at most without a cable, and 54 mV with one on a weak port. Near full
+// the charger holds one level: 4067 to 4101 mV on that board, and 4032 mV at
+// most without a cable. Each board's ADC puts that level a few percent
 // elsewhere, so the board learns its own (learn_cable_level) and main.cpp
 // keeps it in firmware_prefs.
-//
-// Outside power is two readings in a row at most CABLE_BELOW_MV under that
-// level, or a computer on the USB port.
-#define CABLE_BELOW_MV  40
-#define CABLE_RISE_MV   100    // a cable going in; a load change makes 69 mV at most
+#define CABLE_BELOW_MV  40     // at the level: at most this far under it
+#define CABLE_RISE_MV   120    // the step of a cable going in
+#define CABLE_FALL_MV   100    // the step of power going while the battery fills
+#define CABLE_FULL      120    // readings at the level without a new high: it is held
 #define CABLE_DROP_MV   25     // the known level moves down by at most this at a time
 #define CABLE_FLAT_MV   15     // readings this close together are one level
 #define CABLE_MIN_MV    3990   // the charger's 4200 mV, read 5 % low ...
@@ -83,15 +95,44 @@ int power_dev_battery_soc(void) { return -1; }
 #define CABLE_MINUTE    6      // readings in a minute (BATT_SAMPLE_MS)
 #define CABLE_HIST      8
 
-static uint16_t s_hist[CABLE_HIST];   // the last readings, the newest first
-static int      s_hist_n  = 0;
-static int      s_rise    = 0;        // readings left of the minute after a rise
-static int      s_certain = 0;        // readings in a row with a cable in for certain
-static bool     s_at      = false;    // the last reading was at the cable level
-static int      s_same    = 0;        // readings in a row on that side of it
-static uint16_t s_level   = 0;        // the cable level (0: not learned yet)
-static uint16_t s_stored  = 0;        // the one firmware_prefs has
-static bool     s_ext     = false;
+enum UsbWires { WIRES_LOOSE, WIRES_CABLE, WIRES_BUSY };
+
+static uint16_t s_hist[CABLE_HIST];     // the last readings, the newest first
+static int      s_hist_n    = 0;
+static UsbWires s_wires     = WIRES_LOOSE;   // the data lines at the last reading
+static bool     s_ext       = false;    // outside power
+static bool     s_in        = false;    // what the last reading alone says
+static int      s_same      = 0;        // readings in a row that say the same
+static bool     s_wired     = false;    // the cable that is in has data lines
+static bool     s_wires_off = false;    // power went with the cable in: the lines count
+                                        // again once they were loose
+static bool     s_level_off = false;    // power went at the level: it counts again once
+                                        // the reading was below it
+static uint16_t s_top       = 0;        // the highest reading while the battery fills
+                                        // (0: at the level, or no cable)
+static int      s_top_age   = 0;        // readings at the level since s_top rose
+static int      s_certain   = 0;        // readings in a row with a cable in for certain
+static uint16_t s_level     = 0;        // the cable level (0: not learned yet)
+static uint16_t s_stored    = 0;        // the one firmware_prefs has
+
+// What is on the USB data lines, from D- with the pad's weak pull (45K) each
+// way; the pull lasts 220 us and is too weak for a computer to see.
+// WIRES_BUSY: USB host or drive mode has the port, whose own pulls hide what
+// is connected.
+static UsbWires usb_wires(void) {
+  if (RTCCNTL.usb_conf.sw_hw_usb_phy_sel && RTCCNTL.usb_conf.sw_usb_phy_sel) return WIRES_BUSY;
+  const gpio_num_t dm = GPIO_NUM_19;
+  gpio_pulldown_en(dm);
+  delayMicroseconds(100);
+  gpio_pulldown_dis(dm);
+  delayMicroseconds(20);
+  const bool held_up = USB_SERIAL_JTAG.test.test_rx_dm;
+  gpio_pullup_en(dm);
+  delayMicroseconds(100);
+  const bool held_down = !USB_SERIAL_JTAG.test.test_rx_dm;
+  gpio_pullup_dis(dm);
+  return held_up || held_down ? WIRES_CABLE : WIRES_LOOSE;
+}
 
 // The lowest and the highest of the readings `from` to `to` - 1.
 static void hist_range(int from, int to, uint16_t* lo, uint16_t* hi) {
@@ -105,8 +146,9 @@ static void hist_range(int from, int to, uint16_t* lo, uint16_t* hi) {
 
 // A minute of readings on one level is the cable level: the first one, or one
 // at most CABLE_DROP_MV under the known one, only with a cable in for certain
-// (a computer, or a rise no load makes); a higher one whenever outside power
-// is seen, since the cell alone never reads above the cable level.
+// (its data lines, or a step no load makes); a higher one whenever outside
+// power is seen, since the cell alone never reads above the cable level. While
+// the battery fills the level follows the climbing reading up.
 static void learn_cable_level(void) {
   if (s_hist_n < CABLE_MINUTE) return;
   uint16_t lo, hi;
@@ -114,10 +156,12 @@ static void learn_cable_level(void) {
   if (hi - lo > CABLE_FLAT_MV || lo < CABLE_MIN_MV || hi > CABLE_MAX_MV) return;
   const uint16_t mid = (uint16_t)((lo + hi) / 2);
   const bool certain = s_certain >= CABLE_MINUTE && mid + CABLE_DROP_MV >= s_level;
-  const bool higher  = s_level && s_ext && s_at && s_same >= CABLE_MINUTE && mid > s_level;
+  const bool higher  = s_level && s_ext && s_same >= CABLE_MINUTE && mid > s_level;
   if (certain || higher) s_level = mid;
 }
 
+// Outside power is two readings in a row that say so; a computer on the port,
+// or a step up over two readings, says it at once.
 bool power_dev_external_power(uint16_t mv) {
   if (mv == 0) return s_ext;
   memmove(&s_hist[1], &s_hist[0], (CABLE_HIST - 1) * sizeof(s_hist[0]));
@@ -125,7 +169,7 @@ bool power_dev_external_power(uint16_t mv) {
   if (s_hist_n < CABLE_HIST) s_hist_n++;
 
   // A rise: the two newest readings CABLE_RISE_MV above every one of the
-  // minute before them. Its minute is certain, the first of the two included.
+  // minute before them.
   bool rise = false;
   if (s_hist_n == CABLE_HIST) {
     uint16_t lo, hi, before_lo, before_hi;
@@ -133,25 +177,61 @@ bool power_dev_external_power(uint16_t mv) {
     hist_range(2, CABLE_HIST, &before_lo, &before_hi);
     rise = lo >= before_hi + CABLE_RISE_MV;
   }
-  if (rise) {
-    s_rise = CABLE_MINUTE - 1;
-    if (s_certain == 0) s_certain = 1;
-  }
-  const bool pc = usb_serial_jtag_is_connected();
-  s_certain = (pc || s_rise > 0) ? s_certain + 1 : 0;
-  if (s_rise > 0) s_rise--;
+  const bool     pc    = usb_serial_jtag_is_connected();
+  const UsbWires wires = pc ? WIRES_CABLE : usb_wires();
+  const bool     at    = s_level && mv + CABLE_BELOW_MV >= s_level;
+  if (wires == WIRES_LOOSE) s_wires_off = false;
+  if (!at)                  s_level_off = false;
 
-  const bool at = s_level && mv + CABLE_BELOW_MV >= s_level;
-  s_same = at == s_at ? s_same + 1 : 1;
-  s_at = at;
-  if (pc)               s_ext = true;
-  else if (s_same >= 2) s_ext = at;
+  bool in;
+  if (pc || rise)                           in = true;
+  else if (!s_ext)                          in = (wires == WIRES_CABLE && !s_wires_off) ||
+                                                 (at && !s_level_off);
+  else if (s_wired && wires == WIRES_LOOSE) in = false;
+  else if (s_top)                           in = mv + CABLE_FALL_MV > s_top;
+  else                                      in = at;
+  s_same = in == s_in ? s_same + 1 : 1;
+  s_in   = in;
+
+  const bool was = s_ext;
+  if (pc || rise || s_same >= 2) s_ext = in;
+  if (s_ext && !was) {
+    s_wired   = false;
+    s_top     = at ? 0 : mv;
+    s_top_age = 0;
+  } else if (was && !s_ext) {
+    s_wires_off = wires == WIRES_CABLE;
+    s_level_off = at;
+    s_wired     = false;
+    s_top       = 0;
+    // The next rise is one over the readings since: a cable moved to another
+    // charger within the minute.
+    for (int i = 2; i < CABLE_HIST; i++) s_hist[i] = s_hist[1];
+    s_hist_n = CABLE_HIST;
+  }
+  if (s_ext) {
+    if (wires == WIRES_CABLE) {
+      if (s_wired && s_wires == WIRES_LOOSE) {   // out for one reading: maybe a weaker charger now
+        s_top     = at ? 0 : mv;
+        s_top_age = 0;
+      }
+      s_wired = true;
+    }
+    if (s_top && mv > s_top) {
+      s_top     = mv;
+      s_top_age = 0;
+    } else if (s_top && at && ++s_top_age >= CABLE_FULL) {
+      s_top = 0;
+    }
+  }
+  s_wires   = wires;
+  s_certain = s_ext && (s_wired || s_top) ? s_certain + 1 : 0;
 
   learn_cable_level();
   return s_ext;
 }
 
-const char* power_dev_external_power_kind(void) { return s_level ? "voltage" : "learning"; }
+const char* power_dev_external_power_kind(void) { return "usb"; }
 
 uint16_t power_dev_cable_level(void) { return s_level; }
 

@@ -17,8 +17,8 @@ if not dev.outside_power then
     power = "Power: not available; this device or its firmware cannot tell whether it is plugged in."
 else
     power = "Power: fires within about 20 seconds after the device is unplugged from its charger or computer. It arms once the device is plugged in; until then the armed screen says to plug it in."
-    if dev.outside_power == "learning" then
-        power = power .. " This device still has to learn once what plugged in looks like: leave it plugged into a computer for a minute, or into a charger when its battery is below about 70%."
+    if dev.outside_power == "usb" then
+        power = power .. " With a charge-only cable (one without data wires), or when the charger itself loses power, it can take a few minutes on a full battery."
     end
 end
 
