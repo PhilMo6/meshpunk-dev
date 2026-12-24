@@ -24,12 +24,11 @@
 #include <driver/usb_serial_jtag.h>   // usb_serial_jtag_is_connected
 #include <esp_sleep.h>
 #include <esp_system.h>      // esp_reset_reason
-#include <soc/rtc_cntl_struct.h>          // which USB core has the port
-#include <soc/usb_serial_jtag_struct.h>   // the level of a USB data line
 #include <stdlib.h>          // abs
 #include <string.h>          // memmove
 
 #include "power_dev.h"
+#include "usb_wires.h"
 #include "../boards/punk_heltec_board.h"   // PunkHeltecBoard, board
 #include "../boards/board_pins.h"   // PIN_BOOT_BTN
 #include "../meshpunk_sync.h"   // SLog
@@ -68,11 +67,8 @@ int power_dev_battery_soc(void) { return -1; }
 
 // No charger or VBUS signal reaches the ESP32-S3. Two things tell a cable:
 //
-// The USB data lines (usb_wires). A computer pulls D- down, a charger ties it
-// to D+ (which the chip pulls up) or holds it at 2 V and more, and with
-// nothing connected it follows the pad's own weak pull. A charge-only cable
-// looks like nothing connected, and a cable whose charger lost its power
-// still looks like a cable: those two take the battery reading.
+// The USB data lines (usb_wires.h), at any charge. A charge-only cable and a
+// charger that lost its power do not show there and take the battery reading.
 //
 // The battery reading. With a cable in, Q1 takes the battery off the board's
 // supply: it carries no load and reads what the charger (U4) makes of it.
@@ -95,8 +91,6 @@ int power_dev_battery_soc(void) { return -1; }
 #define CABLE_MINUTE    6      // readings in a minute (BATT_SAMPLE_MS)
 #define CABLE_HIST      8
 
-enum UsbWires { WIRES_LOOSE, WIRES_CABLE, WIRES_BUSY };
-
 static uint16_t s_hist[CABLE_HIST];     // the last readings, the newest first
 static int      s_hist_n    = 0;
 static UsbWires s_wires     = WIRES_LOOSE;   // the data lines at the last reading
@@ -114,25 +108,6 @@ static int      s_top_age   = 0;        // readings at the level since s_top ros
 static int      s_certain   = 0;        // readings in a row with a cable in for certain
 static uint16_t s_level     = 0;        // the cable level (0: not learned yet)
 static uint16_t s_stored    = 0;        // the one firmware_prefs has
-
-// What is on the USB data lines, from D- with the pad's weak pull (45K) each
-// way; the pull lasts 220 us and is too weak for a computer to see.
-// WIRES_BUSY: USB host or drive mode has the port, whose own pulls hide what
-// is connected.
-static UsbWires usb_wires(void) {
-  if (RTCCNTL.usb_conf.sw_hw_usb_phy_sel && RTCCNTL.usb_conf.sw_usb_phy_sel) return WIRES_BUSY;
-  const gpio_num_t dm = GPIO_NUM_19;
-  gpio_pulldown_en(dm);
-  delayMicroseconds(100);
-  gpio_pulldown_dis(dm);
-  delayMicroseconds(20);
-  const bool held_up = USB_SERIAL_JTAG.test.test_rx_dm;
-  gpio_pullup_en(dm);
-  delayMicroseconds(100);
-  const bool held_down = !USB_SERIAL_JTAG.test.test_rx_dm;
-  gpio_pullup_dis(dm);
-  return held_up || held_down ? WIRES_CABLE : WIRES_LOOSE;
-}
 
 // The lowest and the highest of the readings `from` to `to` - 1.
 static void hist_range(int from, int to, uint16_t* lo, uint16_t* hi) {

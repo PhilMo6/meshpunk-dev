@@ -19,10 +19,12 @@
 #include <Arduino.h>
 #include <driver/gpio.h>     // gpio_hold_en (standby pad holds)
 #include <driver/rtc_io.h>
+#include <driver/usb_serial_jtag.h>   // usb_serial_jtag_is_connected
 #include <esp_sleep.h>
 #include <esp_system.h>      // esp_reset_reason
 
 #include "power_dev.h"
+#include "usb_wires.h"
 #include "../utilities.h"   // BOARD_POWERON, BOARD_BOOT_PIN
 #include "../boards/board_pins.h"   // PIN_BAT_ADC
 
@@ -65,12 +67,58 @@ uint16_t power_dev_battery_mv(void) {
 // No fuel gauge.
 int power_dev_battery_soc(void) { return -1; }
 
-// No charger or VBUS signal reaches the ESP32-S3, but a USB cable lifts the
-// battery divider's node: 4364 to 4618 mV read with a cable in, against the
-// 4200 mV a lithium cell gives at most.
+// No charger or VBUS signal reaches the ESP32-S3. Two things tell a cable:
+//
+// The battery reading. A USB cable lifts the battery divider's node: 4340 to
+// 4654 mV read with a cable in on one board, against the 4200 mV a lithium
+// cell gives at most. It tells at once, both ways, on a board that reads
+// true; one that reads 2 % high takes a full cell for a cable.
+//
+// The USB data lines (usb_wires.h), whatever the reading: a cable that has
+// them is out once they were loose for two readings, and in once they showed
+// it for two. While they show the cable, a reading back at the cell's level
+// (its charger lost power, or a dip under load) counts the second time.
 #define TDECK_USB_MV 4250
 
-bool power_dev_external_power(uint16_t mv)      { return mv >= TDECK_USB_MV; }
+static bool     s_ext       = false;        // outside power
+static bool     s_wired     = false;        // the cable that is in has data lines
+static bool     s_lifted    = false;        // the reading was lifted since it went in
+static bool     s_low       = false;        // the last reading was not lifted
+static bool     s_wires_off = false;        // power went with the cable in: the lines count
+                                            // again once they were loose
+static bool     s_high_off  = false;        // the cable went with the reading still lifted:
+                                            // that counts again once it was not
+static UsbWires s_wires     = WIRES_LOOSE;  // the data lines at the last reading
+
+bool power_dev_external_power(uint16_t mv) {
+  if (mv == 0) return s_ext;
+  const bool     pc    = usb_serial_jtag_is_connected();
+  const UsbWires wires = pc ? WIRES_CABLE : usb_wires();
+  const bool     twice = wires == s_wires;
+  const bool     high  = mv >= TDECK_USB_MV;
+  if (wires == WIRES_LOOSE) s_wires_off = false;
+  if (!high)                s_high_off  = false;
+
+  if (!s_ext) {
+    s_ext    = pc || (high && !s_high_off) || (wires == WIRES_CABLE && twice && !s_wires_off);
+    s_wired  = false;
+    s_lifted = false;
+  } else if (!pc) {
+    const bool loose = s_wired && wires == WIRES_LOOSE && twice;
+    const bool fell  = s_lifted && !high && (wires == WIRES_LOOSE || s_low);
+    if (loose || fell) {
+      s_ext       = false;
+      s_wires_off = wires == WIRES_CABLE;
+      s_high_off  = high;
+    }
+  }
+  if (s_ext && wires == WIRES_CABLE) s_wired = true;
+  if (s_ext && high)                 s_lifted = true;
+  s_wires = wires;
+  s_low   = !high;
+  return s_ext;
+}
+
 const char* power_dev_external_power_kind(void) { return "voltage"; }
 
 // The level is fixed (TDECK_USB_MV): nothing to learn or store.

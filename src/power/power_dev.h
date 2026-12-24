@@ -34,7 +34,8 @@ bool power_dev_external_power(uint16_t mv);
 //              board is not sourcing it itself. T-Display P4: the gauge's
 //              current is zero or positive.
 //   "voltage"  the battery reading's level: a cable holds it above what the
-//              cell gives without one. T-Deck.
+//              cell gives without one. T-Deck; the USB data lines settle it
+//              where that board reads high or low.
 //   "usb"      the USB data lines show the cable. Heltec. A cable without
 //              data wires, or one whose charger lost its power, is told by
 //              the battery reading, which a full battery can take minutes to
